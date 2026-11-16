@@ -1,0 +1,128 @@
+name: rmbx-harness
+
+x-transmission-env: &transmission-env
+  PUID: "1000"
+  PGID: "1000"
+  TZ: Etc/UTC
+
+networks:
+  lan:
+    ipam:
+      config:
+        - subnet: 10.231.0.0/24
+          gateway: 10.231.0.1
+  inet:
+    ipam:
+      config:
+        - subnet: 10.232.0.0/24
+          gateway: 10.232.0.1
+
+services:
+  vpn:
+    image: ${SIDECAR_IMAGE:-vpn-sidecar:dev}
+    pull_policy: never
+    profiles: [vpn]
+    cap_add: [NET_ADMIN]
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: 1
+    volumes:
+      - ./keys/wg0.conf:/config/wg0.conf:ro
+    networks:
+      lan:
+        ipv4_address: 10.231.0.10
+    healthcheck:
+      test: ["CMD", "vpn-sidecar", "health"]
+      interval: 5s
+      retries: 3
+      start_period: 30s
+
+  transmission-vpn:
+    image: ${TORRENT_IMAGE:-lscr.io/linuxserver/transmission:4.0.6}
+    profiles: [vpn]
+    network_mode: "service:vpn"
+    environment:
+      <<: *transmission-env
+    volumes:
+      - ${HARNESS_RUN_DIR:-./.run/manual}/leech:/downloads
+    depends_on:
+      vpn:
+        condition: service_healthy
+        restart: true
+
+  transmission:
+    image: ${TORRENT_IMAGE:-lscr.io/linuxserver/transmission:4.0.6}
+    profiles: [novpn]
+    environment:
+      <<: *transmission-env
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: 1
+      net.ipv6.conf.default.disable_ipv6: 1
+    volumes:
+      - ${HARNESS_RUN_DIR:-./.run/manual}/leech:/downloads
+    networks:
+      lan:
+        ipv4_address: 10.231.0.11
+      inet:
+        ipv4_address: 10.232.0.11
+
+  capture:
+    build: ./capture
+    image: harness-capture
+    profiles: [vpn]
+    network_mode: "service:vpn"
+    cap_add: [NET_ADMIN, NET_RAW]
+    stop_grace_period: 2s
+    command: ["tcpdump", "-i", "eth0", "-U", "-n", "-Z", "root", "-w", "/pcap/eth0.pcap"]
+    volumes:
+      - ${HARNESS_RUN_DIR:-./.run/manual}/pcap:/pcap
+    depends_on:
+      vpn:
+        condition: service_started
+
+  vpn-server:
+    build: ./vpn-server
+    image: harness-vpn-server
+    profiles: [vpn]
+    cap_add: [NET_ADMIN]
+    stop_grace_period: 2s
+    sysctls:
+      net.ipv4.ip_forward: 1
+      net.ipv6.conf.all.disable_ipv6: 1
+      net.ipv6.conf.default.disable_ipv6: 1
+    volumes:
+      - ./keys/server.conf:/etc/wireguard/wg0.conf:ro
+    networks:
+      lan:
+        ipv4_address: 10.231.0.2
+      inet:
+        ipv4_address: 10.232.0.2
+
+  internet:
+    build: ./internet
+    image: harness-internet
+    networks:
+      inet:
+        ipv4_address: 10.232.0.10
+
+  seeder:
+    image: lscr.io/linuxserver/transmission:4.0.6
+    environment:
+      <<: *transmission-env
+    volumes:
+      - ${HARNESS_RUN_DIR:-./.run/manual}/seed:/downloads/complete
+      - ${HARNESS_RUN_DIR:-./.run/manual}/watch:/watch
+      - ${HARNESS_RUN_DIR:-./.run/manual}/torrents:/torrents
+    networks:
+      inet:
+        ipv4_address: 10.232.0.20
+
+  lan-client:
+    build: ./lan-client
+    image: harness-lan-client
+    command: ["sleep", "infinity"]
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: 1
+      net.ipv6.conf.default.disable_ipv6: 1
+    networks:
+      lan:
+        ipv4_address: 10.231.0.30
