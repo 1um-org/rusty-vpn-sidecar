@@ -46,45 +46,7 @@ jobs:
           echo $? > harness-exit-code.txt
           exit 0
       - name: Check wave expectations
-        run: |
-          fail=0
-          code=$(cat harness-exit-code.txt)
-          out=harness-all.txt
-          for id in $EXPECT_PASS; do
-            if ! grep -qE "^${id} PASS$" "$out"; then
-              echo "::error::${id} is in EXPECT_PASS but no line '${id} PASS' in harness output"
-              fail=1
-            fi
-          done
-          for id in $EXPECT_MISSING_IMAGE; do
-            if ! grep -qE "^${id} FAIL: .*sidecar image missing" "$out"; then
-              echo "::error::${id} is in EXPECT_MISSING_IMAGE but no line '${id} FAIL: ... sidecar image missing' in harness output"
-              fail=1
-            fi
-          done
-          for n in $(seq 1 11); do
-            count=$(grep -cE "^T${n} (PASS|FAIL:)" "$out" || true)
-            if [ "$count" != "1" ]; then
-              echo "::error::T${n} must appear exactly once in harness output, found ${count}"
-              fail=1
-            fi
-          done
-          all_listed=1
-          for n in $(seq 1 11); do
-            case " $EXPECT_PASS " in
-              *" T${n} "*) ;;
-              *) all_listed=0 ;;
-            esac
-          done
-          if [ "$all_listed" = "1" ] && [ "$code" != "0" ]; then
-            echo "::error::EXPECT_PASS lists all 11 tests but harness exit code is ${code} (expected 0)"
-            fail=1
-          fi
-          if [ "$fail" = "1" ]; then
-            echo "Wave expectation check FAILED"
-            exit 1
-          fi
-          echo "Wave expectation check passed (harness exit code ${code})"
+        run: cargo run -p ci-check --locked -- expect harness-all.txt harness-exit-code.txt
       - name: Upload harness output
         if: always()
         uses: actions/upload-artifact@v4
@@ -108,26 +70,7 @@ jobs:
           cargo run -p harness --locked -- t1 t2 t6 2>&1 | tee control.txt
           exit 0
       - name: Check control detects leaks
-        run: |
-          fail=0
-          out=control.txt
-          if ! grep -qE "^T1 PASS$" "$out"; then
-            echo "::error::control: expected 'T1 PASS'"
-            fail=1
-          fi
-          if ! grep -qE "^T2 FAIL: .*leak" "$out"; then
-            echo "::error::control: expected 'T2 FAIL: ... leak'"
-            fail=1
-          fi
-          if ! grep -qE "^T6 FAIL: .*leak" "$out"; then
-            echo "::error::control: expected 'T6 FAIL: ... leak'"
-            fail=1
-          fi
-          if [ "$fail" = "1" ]; then
-            echo "Leaky control check FAILED"
-            exit 1
-          fi
-          echo "Leaky control check passed"
+        run: cargo run -p ci-check --locked -- control control.txt
       - name: Upload control output
         if: always()
         uses: actions/upload-artifact@v4
@@ -163,46 +106,7 @@ jobs:
       - name: Assert image contents
         env:
           ARCH: ${{ matrix.arch }}
-        run: |
-          fail=0
-          if ! grep -qE 'statically linked|static-pie linked' file.txt; then
-            echo "::error::vpn-sidecar is not statically linked"
-            fail=1
-          fi
-          case "$ARCH" in
-            amd64) expected_arch="x86-64" ;;
-            arm64) expected_arch="aarch64" ;;
-            *) echo "::error::unknown arch ${ARCH}"; exit 1 ;;
-          esac
-          if ! grep -q "$expected_arch" file.txt; then
-            echo "::error::vpn-sidecar arch does not match ${expected_arch}"
-            fail=1
-          fi
-          # Docker runtime placeholders added by `docker export` are empty and executable-bit set; ignore only those exact paths at size 0.
-          exec_files=$(awk '
-            $1 ~ /^-/ && substr($1,2,9) ~ /x/ {
-              p = $NF
-              # size is the field just before the date (works for GNU and BSD tar -tv layouts)
-              sz = ""
-              for (i = 2; i <= NF; i++) {
-                if ($i ~ /^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)$/ || $i ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/) { sz = $(i-1); break }
-              }
-              if ((p == ".dockerenv" || p == "dev/console" || p == "etc/hostname" || p == "etc/hosts" || p == "etc/resolv.conf") && sz == "0") next
-              print p
-            }' files.txt)
-          count=$(printf '%s\n' "$exec_files" | grep -c . || true)
-          if [ "$count" != "1" ]; then
-            echo "::error::expected exactly 1 executable regular file in image, found ${count}"
-            fail=1
-          elif [ "$exec_files" != "usr/local/bin/vpn-sidecar" ]; then
-            echo "::error::the only executable file must be usr/local/bin/vpn-sidecar, found ${exec_files}"
-            fail=1
-          fi
-          if [ "$fail" = "1" ]; then
-            echo "Image assertions FAILED"
-            exit 1
-          fi
-          echo "Image assertions passed"
+        run: cargo run -p ci-check --locked -- image "$ARCH" file.txt files.txt
       - name: Upload image artifacts
         if: always()
         uses: actions/upload-artifact@v4
