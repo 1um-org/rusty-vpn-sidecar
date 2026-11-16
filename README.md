@@ -7,7 +7,7 @@
 - It is the **torrent download tunnel only**: the box to the VPN provider, used for peer and tracker traffic.
 - It is **not** the tunnel between the box and its client apps. That is a separate component and is not designed or configured here.
 
-Status: under construction.
+Status: wave 5 (boundary, footprint, README); see docs/plan/WAVES.md.
 
 ## Running it
 
@@ -46,6 +46,8 @@ Status: under construction.
    docker compose --profile vpn up -d
    ```
 
+   The sidecar is healthy only after a WireGuard handshake with the provider, so with an unreachable endpoint `vpn` stays unhealthy and the torrent container does not start.
+
    Or start with the VPN off (no sidecar, the torrent client alone):
 
    ```sh
@@ -68,6 +70,7 @@ cargo run -p harness --locked -- all
 - `SIDECAR_IMAGE` selects the sidecar image under test (default `vpn-sidecar:dev`).
 - Single tests: `cargo run -p harness --locked -- t1 t2`.
 - Output: one line per test, `T<n> PASS` or `T<n> FAIL: <reason>`.
+- Measured idle memory: see [docs/footprint.md](docs/footprint.md).
 
 Prerequisites:
 - A Linux host with a loadable `wireguard` kernel module.
