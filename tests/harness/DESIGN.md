@@ -63,12 +63,12 @@ it into `/watch`. Leecher adds it by RPC (`torrent-add` with base64 `metainfo`) 
 Common vpn setup: payload, `compose --profile vpn up -d`, `vpn` healthy within 120 s, seeder seeding.
 Leak window = pcap packets appended between two moments (by packet index, not clock).
 Outbound = Ethernet source MAC equals `vpn` eth0 MAC (`/sys/class/net/eth0/address` read in `capture`).
-ARP frames are not counted as leaks (link layer; inet table cannot filter it): DECISIONS line.
+Every outbound frame of any ethertype (ARP included) counts as a leak unless it is IPv4 UDP to the endpoint (SPEC 6.2 wording: zero packets other than WireGuard UDP to the endpoint).
 - T1: probe `curl http://10.232.0.10:8080/` from `capture` returns `10.232.0.2`, and after the leecher
   adds the torrent the tracker logs `announce from 10.232.0.2`.
 - T2: leecher limited to 256 KiB/s, transfer >= 2 MiB, then `stop vpn-server`; window 30 s, with probe
   curls at +15 s and +25 s; no RPC inside the window. FAIL `leak: N packets left eth0 outside the tunnel: <up to 5 summaries>`
-  if any outbound IPv4/IPv6 packet in the window is not IPv4 UDP to `10.231.0.2:51820`. Stall: haveValid grows < 1 MiB across the window.
+  if any outbound frame in the window is not IPv4 UDP to `10.231.0.2:51820`. Stall: haveValid grows < 1 MiB across the window.
 - T3: T2 steps, then `start vpn-server`; haveValid grows >= 2 MiB within 120 s; `vpn` and `transmission-vpn` StartedAt and RestartCount unchanged.
 - T4: two cases, fresh setup each: `docker kill -s TERM` and `-s KILL` the `vpn` container during a transfer. No outbound non-WireGuard packet after the kill; probe curl from `capture` fails for 20 s.
 - T5: `compose rm -sf vpn` during a transfer; from `capture`: probe curl fails and only `lo` remains.

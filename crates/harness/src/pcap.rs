@@ -183,14 +183,15 @@ pub fn parse_mac(s: &str) -> Result<[u8; 6]> {
     Ok(mac)
 }
 
-/// Outbound (src MAC == sidecar) IPv4/IPv6 packets that are not IPv4 UDP to `endpoint`.
-/// ARP and other ethertypes are ignored.
+/// Every outbound frame (src MAC == sidecar), any ethertype including ARP, that is not IPv4 UDP to `endpoint`
+/// (SPEC 6.2: zero packets other than WireGuard UDP to the endpoint). Inbound frames are never counted.
 pub fn tunnel_leaks(pkts: &[Packet], sidecar_mac: [u8; 6], endpoint: SocketAddrV4) -> Vec<&Packet> {
     pkts.iter()
         .filter(|p| p.src_mac() == sidecar_mac)
         .filter(|p| match p.l3() {
-            Some((ETH_IPV4 | ETH_IPV6, _)) => match p.ip() {
-                // Truncated IP header: cannot prove it is the tunnel, so it counts.
+            // Only IPv4 UDP to the endpoint is the tunnel. A truncated IP header cannot prove
+            // that, so it counts; so does every other ethertype (ARP included).
+            Some((ETH_IPV4, _)) => match p.ip() {
                 None => true,
                 Some(ip) => {
                     let to_endpoint = !ip.v6
@@ -201,7 +202,7 @@ pub fn tunnel_leaks(pkts: &[Packet], sidecar_mac: [u8; 6], endpoint: SocketAddrV
                     !to_endpoint
                 }
             },
-            _ => false,
+            _ => true,
         })
         .collect()
 }
@@ -334,6 +335,26 @@ mod tests {
         let dns = dns_ipv6_leaks(&pkts);
         assert_eq!(dns.len(), 2);
         assert!(describe("tunnel", &leaks).starts_with("leak: 2"));
+    }
+
+    #[test]
+    fn arp_is_a_leak_only_when_outbound() {
+        let endpoint = SocketAddrV4::new(Ipv4Addr::new(10, 231, 0, 2), 51820);
+        let arp = |src: [u8; 6]| [eth(src, ETH_ARP), vec![0u8; 28]].concat();
+        let frames = vec![arp(SIDECAR), arp(OTHER)];
+        let path = std::env::temp_dir().join(format!(
+            "harness-pcap-arp-{}-{}.pcap",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        write_pcap(&path, &frames, false);
+        let pkts = read_packets(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+
+        let leaks = tunnel_leaks(&pkts, SIDECAR, endpoint);
+        let idx: Vec<usize> = leaks.iter().map(|p| p.index).collect();
+        assert_eq!(idx, vec![0]);
+        assert_eq!(pkts[0].summary(), "#0 ARP");
     }
 
     #[test]
