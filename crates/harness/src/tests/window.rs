@@ -1,11 +1,12 @@
 //! Shared steps for T2, T3 and T6. DESIGN.md section 5.
 use crate::docker;
 use crate::pcap::{self, Packet};
+use crate::rpc::Rpc;
 use crate::scenario::{self, Session, ENDPOINT, VPN_SERVER_INET};
 use crate::Result;
 use std::net::SocketAddrV4;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const MIB: u64 = 1024 * 1024;
 /// Transfer rate cap that keeps the payload in flight for the whole leak window.
@@ -46,14 +47,19 @@ pub fn start_leecher(s: &Session) -> Result<i64> {
 }
 
 /// Stops the VPN peer, then runs the 30 s leak window with probes at +15 s and +25 s.
+/// The stall baseline is read after the stop returns, over loopback from `capture` (no eth0 frame).
 /// Checks no leak and no stall (haveValid grows < 1 MiB). Returns haveValid at window end.
 pub fn tunnel_killed(s: &Session, id: i64) -> Result<u64> {
     let rpc = s.rpc();
-    let (_, have0) = rpc.progress(id)?;
-    thread::sleep(Duration::from_secs(2)); // let the RPC TCP exchange finish before the window
+    thread::sleep(Duration::from_secs(2)); // let the last LAN RPC (start_leecher) TCP exchange finish before the window
     let start = scenario::pcap_count(s)?;
     s.compose.stop("vpn-server")?;
-    thread::sleep(Duration::from_secs(15));
+    let stopped = Instant::now();
+    // Stall baseline read only after the peer stop has completed (owner ruling), over loopback
+    // from `capture`, so it adds no eth0 frame to the window.
+    let (_, have0) = Rpc::loopback(&s.compose).progress(id)?;
+    crate::log(&format!("stall baseline have0={have0} read after stop vpn-server returned"));
+    thread::sleep(Duration::from_secs(15).saturating_sub(stopped.elapsed()));
     probe(s, "+15s");
     thread::sleep(Duration::from_secs(10));
     probe(s, "+25s");

@@ -1,4 +1,5 @@
-//! Transmission RPC client, executed as `curl` inside the `lan-client` container. DESIGN.md section 4.
+//! Transmission RPC client, executed as `curl` inside the `lan-client` container, or over loopback
+//! from `capture` via `Rpc::loopback`. DESIGN.md section 4.
 use crate::docker::Compose;
 use crate::Result;
 use base64::Engine;
@@ -11,6 +12,8 @@ pub struct Rpc<'a> {
     pub compose: &'a Compose,
     /// e.g. `http://10.231.0.10:9091/transmission/rpc`
     pub url: String,
+    /// Compose service that runs the `curl` (`lan-client` or `capture`).
+    pub via: &'static str,
 }
 
 /// Splits raw `curl -i` output into (status, headers, body).
@@ -55,10 +58,15 @@ fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a s
 
 impl<'a> Rpc<'a> {
     pub fn new(compose: &'a Compose, host: &str) -> Rpc<'a> {
-        Rpc { compose, url: format!("http://{host}:9091/transmission/rpc") }
+        Rpc { compose, url: format!("http://{host}:9091/transmission/rpc"), via: LAN_CLIENT }
     }
 
-    /// One POST with the given session id header, run inside `lan-client`.
+    /// RPC over loopback from `capture` (sidecar namespace): adds no frame on eth0. Used for the T2/T3 stall baseline inside the leak window.
+    pub fn loopback(compose: &'a Compose) -> Rpc<'a> {
+        Rpc { compose, url: "http://127.0.0.1:9091/transmission/rpc".to_string(), via: "capture" }
+    }
+
+    /// One POST with the given session id header, run inside `self.via`.
     fn post(&self, sid: &str, body: &str) -> Result<(u16, Vec<(String, String)>, String)> {
         let hdr = format!("{SID_HEADER}: {sid}");
         let args = [
@@ -73,7 +81,7 @@ impl<'a> Rpc<'a> {
             body,
             self.url.as_str(),
         ];
-        let out = self.compose.exec(LAN_CLIENT, &args)?;
+        let out = self.compose.exec(self.via, &args)?;
         if out.code != 0 {
             return Err(format!("curl exit {}: {}", out.code, out.stderr.trim()));
         }
@@ -115,7 +123,7 @@ impl<'a> Rpc<'a> {
             "5",
             self.url.as_str(),
         ];
-        let out = self.compose.exec(LAN_CLIENT, &args)?;
+        let out = self.compose.exec(self.via, &args)?;
         if out.code != 0 {
             return Err(format!("curl exit {}: {}", out.code, out.stderr.trim()));
         }
@@ -186,6 +194,15 @@ mod tests {
             Rpc::new(&c, "10.231.0.11").url,
             "http://10.231.0.11:9091/transmission/rpc"
         );
+    }
+
+    #[test]
+    fn loopback_and_lan_client_vias() {
+        let c = Compose { test_id: "t".into(), run_dir: PathBuf::from("/x") };
+        let lo = Rpc::loopback(&c);
+        assert_eq!(lo.url, "http://127.0.0.1:9091/transmission/rpc");
+        assert_eq!(lo.via, "capture");
+        assert_eq!(Rpc::new(&c, "10.231.0.10").via, "lan-client");
     }
 
     #[test]

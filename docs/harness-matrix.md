@@ -7,7 +7,7 @@ Command: `cargo run -p harness --locked -- all`
 | Test | product image `vpn-sidecar:dev` (absent in wave 1) | leaky control `vpn-sidecar-control:dev` (t1 t2 t6 only) | wave 4 local, image from main + sidecar ARP fix (Docker Desktop arm64, 2026-11-16) |
 |---|---|---|---|
 | T1 | FAIL: sidecar image missing: vpn-sidecar:dev | PASS | PASS |
-| T2 | FAIL: sidecar image missing: vpn-sidecar:dev | FAIL: leak: 11 packets left eth0 outside the tunnel (ARP, IPv4 TCP to 10.232.0.10:8080, ...) | PASS (3 of 3 runs, zero ARP in the window) |
+| T2 | FAIL: sidecar image missing: vpn-sidecar:dev (stall baseline read over loopback right after `stop vpn-server` returns; window still opens before the stop) | FAIL: leak: 11 packets left eth0 outside the tunnel (ARP, IPv4 TCP to 10.232.0.10:8080, ...) | PASS (3 of 3 runs, zero ARP in the window) |
 | T3 | FAIL: sidecar image missing: vpn-sidecar:dev | not run | PASS (3 of 3 runs) |
 | T4 | FAIL: sidecar image missing: vpn-sidecar:dev (probe curl runs in `transmission-vpn`, the torrent container, not `capture`: capture's tcpdump exits when eth0 disappears) | not run | PASS (3 of 3) |
 | T5 | FAIL: sidecar image missing: vpn-sidecar:dev (probe curl and interface listing run in `transmission-vpn`, not `capture`; asserts the probe fails and only `lo` remains in the torrent namespace) | not run | PASS (3 of 3) |

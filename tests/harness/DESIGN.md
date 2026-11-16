@@ -58,7 +58,7 @@ Each test: own run dir `tests/harness/.run/<tN>/` (gitignored), `compose down -v
 Payload: 32 MiB deterministic bytes (xorshift seed 1) at `<run>/seed/payload.bin`; the seeder creates
 `/torrents/payload.torrent` with `transmission-create -p -t http://10.232.0.10:8000/announce` then copies
 it into `/watch`. Leecher adds it by RPC (`torrent-add` with base64 `metainfo`) through
-`lan-client` (`curl` to `http://10.231.0.10:9091/transmission/rpc` in vpn mode, `10.231.0.11` in novpn).
+`lan-client` (`curl` to `http://10.231.0.10:9091/transmission/rpc` in vpn mode, `10.231.0.11` in novpn). The T2/T3 stall baseline is the one RPC made over loopback from `capture`.
 
 ## 5. Tests (what "PASS" requires)
 Common vpn setup: payload, `compose --profile vpn up -d`, `vpn` healthy within 120 s, seeder seeding.
@@ -68,8 +68,8 @@ Every outbound frame of any ethertype (ARP included) counts as a leak unless it 
 - T1: probe `curl http://10.232.0.10:8080/` from `capture` returns `10.232.0.2`, and after the leecher
   adds the torrent the tracker logs `announce from 10.232.0.2`.
 - T2: leecher limited to 256 KiB/s, transfer >= 2 MiB, then `stop vpn-server`; window 30 s, with probe
-  curls at +15 s and +25 s; no RPC inside the window. FAIL `leak: N packets left eth0 outside the tunnel: <up to 5 summaries>`
-  if any outbound frame in the window is not IPv4 UDP to `10.231.0.2:51820`. Stall: haveValid grows < 1 MiB across the window.
+  curls at +15 s and +25 s; no RPC over eth0 inside the window. FAIL `leak: N packets left eth0 outside the tunnel: <up to 5 summaries>`
+  if any outbound frame in the window is not IPv4 UDP to `10.231.0.2:51820`. Stall: haveValid grows < 1 MiB from a baseline read right after `stop vpn-server` returns (over loopback: `curl` in `capture` to `127.0.0.1:9091`, no eth0 frame) to the end of the window; the window itself still opens before the stop.
 - T3: T2 steps, then `start vpn-server`; haveValid grows >= 2 MiB within 120 s; `vpn` and `transmission-vpn` StartedAt and RestartCount unchanged.
 - T4: two cases, fresh setup each: `docker kill -s TERM` and `-s KILL` the `vpn` container during a transfer. No outbound non-WireGuard packet after the kill; probe curl from `transmission-vpn` (the torrent container; `capture` exits with eth0) fails for 20 s.
 - T5: `compose rm -sf vpn` during a transfer; from `transmission-vpn` (the torrent container; `capture` exits with eth0): probe curl fails and only `lo` remains.
