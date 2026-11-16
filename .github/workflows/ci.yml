@@ -168,7 +168,18 @@ jobs:
             echo "::error::vpn-sidecar arch does not match ${expected_arch}"
             fail=1
           fi
-          exec_files=$(awk '$1 ~ /^-/ && substr($1,2,9) ~ /x/ {print $NF}' files.txt)
+          # Docker runtime placeholders added by `docker export` are empty and executable-bit set; ignore only those exact paths at size 0.
+          exec_files=$(awk '
+            $1 ~ /^-/ && substr($1,2,9) ~ /x/ {
+              p = $NF
+              # size is the field just before the date (works for GNU and BSD tar -tv layouts)
+              sz = ""
+              for (i = 2; i <= NF; i++) {
+                if ($i ~ /^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)$/ || $i ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/) { sz = $(i-1); break }
+              }
+              if ((p == ".dockerenv" || p == "dev/console" || p == "etc/hostname" || p == "etc/hosts" || p == "etc/resolv.conf") && sz == "0") next
+              print p
+            }' files.txt)
           count=$(printf '%s\n' "$exec_files" | grep -c . || true)
           if [ "$count" != "1" ]; then
             echo "::error::expected exactly 1 executable regular file in image, found ${count}"
