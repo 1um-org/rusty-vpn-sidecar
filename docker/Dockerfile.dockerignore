@@ -1,0 +1,9 @@
+# BuildKit per-Dockerfile ignore for docker/Dockerfile (build context = repo root).
+**/target/
+target/
+tests/
+spikes/
+docs/
+handover/
+.git/
+.claude/
