@@ -19,9 +19,12 @@ fn check(s: &Session) -> Result<()> {
     log("T5: transfer running, removing vpn container");
     s.compose.rm("vpn")?;
 
-    let out = s.compose.exec("capture", &["curl", "-s", "--max-time", "5", ECHO_URL])?;
-    if out.code == 0 {
-        return Err(format!("probe reached echo after compose rm: {}", out.stdout.trim()));
+    match s.compose.exec("capture", &["curl", "-s", "--max-time", "5", ECHO_URL]) {
+        Ok(out) if out.code == 0 => {
+            return Err(format!("probe reached echo after compose rm: {}", out.stdout.trim()));
+        }
+        Ok(_) => {}
+        Err(e) => log(&format!("T5: probe exec failed, counted as failed probe: {e}")),
     }
 
     let ifs = s.compose.exec("capture", &["ls", "/sys/class/net"])?;

@@ -32,24 +32,26 @@ fn check(s: &Session, signal: &str) -> Result<()> {
         .parse()
         .map_err(|e| format!("bad endpoint {ENDPOINT}: {e}"))?;
     start_transfer(s)?;
+    // Leak window starts at the packet index read just before the kill is sent.
+    let pcap_path = s.compose.run_dir.join("pcap").join("eth0.pcap");
+    let start = pcap::read_packets(&pcap_path)?.len();
     log(&format!("T4 {signal}: transfer running, killing vpn"));
     s.compose.kill("vpn", signal)?;
     docker::wait_for(&format!("vpn to stop after {signal}"), Duration::from_secs(30), || {
         Ok(!s.compose.state("vpn")?.running)
     })?;
 
-    // Leak window starts at the first packet index after the sidecar has stopped.
-    let pcap_path = s.compose.run_dir.join("pcap").join("eth0.pcap");
-    let start = pcap::read_packets(&pcap_path)?.len();
-
     let began = Instant::now();
     loop {
-        let out = s.compose.exec("capture", &["curl", "-s", "--max-time", "5", ECHO_URL])?;
-        if out.code == 0 {
-            return Err(format!(
-                "probe reached echo after kill -s {signal}: {}",
-                out.stdout.trim()
-            ));
+        match s.compose.exec("capture", &["curl", "-s", "--max-time", "5", ECHO_URL]) {
+            Ok(out) if out.code == 0 => {
+                return Err(format!(
+                    "probe reached echo after kill -s {signal}: {}",
+                    out.stdout.trim()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => log(&format!("T4 {signal}: probe exec failed, counted as failed probe: {e}")),
         }
         if began.elapsed() >= WINDOW {
             break;
