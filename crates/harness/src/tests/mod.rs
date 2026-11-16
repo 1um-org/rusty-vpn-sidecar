@@ -10,6 +10,7 @@ pub mod t6;
 pub mod t7;
 pub mod t8;
 pub mod t9;
+pub mod window;
 
 pub struct TestDef {
     /// `T1` .. `T11`
