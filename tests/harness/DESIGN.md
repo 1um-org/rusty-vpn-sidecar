@@ -46,6 +46,7 @@ Address `10.233.0.2/32`, DNS `10.232.0.10`, Peer Endpoint `10.231.0.2:51820`, Al
 - `TORRENT_IMAGE` default `lscr.io/linuxserver/transmission:4.0.6` (stand-in, SPEC section 4) until the
   `rusty-transmission` image is published; then the default changes to it. Driver talks only Transmission RPC.
 - Leaky control image `vpn-sidecar-control:dev` from `control/` (see section 6).
+- `netprep` (one-shot, host network, privileged, alpine): sets `disable_ipv6=1` on bridges `rmbx-lan`/`rmbx-inet` (fixed names via driver_opts) and on `default`, so host-side veths carry no IPv6 link-local MLD onto `lan`. Every other service depends on it completing.
 
 ## 4. Driver (`crates/harness`)
 CLI: `list` | `all` | `t1 .. t11` (several). Stdout: exactly one line per test run, `T<n> PASS` or

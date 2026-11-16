@@ -7,17 +7,35 @@ x-transmission-env: &transmission-env
 
 networks:
   lan:
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.name: rmbx-lan
     ipam:
       config:
         - subnet: 10.231.0.0/24
           gateway: 10.231.0.1
   inet:
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.name: rmbx-inet
     ipam:
       config:
         - subnet: 10.232.0.0/24
           gateway: 10.232.0.1
 
 services:
+  # One-shot: no IPv6 on the harness bridges, and default=1 so veths created later are born without it.
+  # Host-side IPv6 link-local on the bridge/veth would emit MLD frames onto the lan segment.
+  netprep:
+    image: alpine:3.20
+    network_mode: host
+    privileged: true
+    command:
+      - sh
+      - -c
+      - "echo 1 > /proc/sys/net/ipv6/conf/rmbx-lan/disable_ipv6 && echo 1 > /proc/sys/net/ipv6/conf/rmbx-inet/disable_ipv6 && echo 1 > /proc/sys/net/ipv6/conf/default/disable_ipv6"
+    restart: "no"
+
   vpn:
     image: ${SIDECAR_IMAGE:-vpn-sidecar:dev}
     pull_policy: never
@@ -36,6 +54,9 @@ services:
       retries: 3
       start_period: 30s
 
+    depends_on:
+      netprep:
+        condition: service_completed_successfully
   transmission-vpn:
     image: ${TORRENT_IMAGE:-lscr.io/linuxserver/transmission:4.0.6}
     profiles: [vpn]
@@ -45,6 +66,8 @@ services:
     volumes:
       - ${HARNESS_RUN_DIR:-./.run/manual}/leech:/downloads
     depends_on:
+      netprep:
+        condition: service_completed_successfully
       vpn:
         condition: service_healthy
         restart: true
@@ -65,6 +88,9 @@ services:
       inet:
         ipv4_address: 10.232.0.11
 
+    depends_on:
+      netprep:
+        condition: service_completed_successfully
   capture:
     build: ./capture
     image: harness-capture
@@ -76,6 +102,8 @@ services:
     volumes:
       - ${HARNESS_RUN_DIR:-./.run/manual}/pcap:/pcap
     depends_on:
+      netprep:
+        condition: service_completed_successfully
       vpn:
         condition: service_started
 
@@ -97,6 +125,9 @@ services:
       inet:
         ipv4_address: 10.232.0.2
 
+    depends_on:
+      netprep:
+        condition: service_completed_successfully
   internet:
     build: ./internet
     image: harness-internet
@@ -104,6 +135,9 @@ services:
       inet:
         ipv4_address: 10.232.0.10
 
+    depends_on:
+      netprep:
+        condition: service_completed_successfully
   seeder:
     image: lscr.io/linuxserver/transmission:4.0.6
     environment:
@@ -116,6 +150,9 @@ services:
       inet:
         ipv4_address: 10.232.0.20
 
+    depends_on:
+      netprep:
+        condition: service_completed_successfully
   lan-client:
     build: ./lan-client
     image: harness-lan-client
@@ -126,3 +163,6 @@ services:
     networks:
       lan:
         ipv4_address: 10.231.0.30
+    depends_on:
+      netprep:
+        condition: service_completed_successfully
