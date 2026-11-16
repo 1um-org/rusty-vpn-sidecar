@@ -124,3 +124,70 @@ jobs:
         with:
           name: control
           path: control.txt
+
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build product image
+        run: |
+          set -o pipefail
+          docker buildx build --platform linux/${{ matrix.arch }} -f docker/Dockerfile -t vpn-sidecar:ci-${{ matrix.arch }} --load . 2>&1 | tee build.txt
+      - name: Inspect image
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          docker image ls "vpn-sidecar:ci-${ARCH}"
+          cid=$(docker create --platform "linux/${ARCH}" "vpn-sidecar:ci-${ARCH}")
+          docker export "$cid" | tar -tv | tee files.txt
+          docker cp "$cid":/usr/local/bin/vpn-sidecar ./vpn-sidecar
+          docker rm "$cid" >/dev/null
+          file ./vpn-sidecar | tee file.txt
+      - name: Assert image contents
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          fail=0
+          if ! grep -qE 'statically linked|static-pie linked' file.txt; then
+            echo "::error::vpn-sidecar is not statically linked"
+            fail=1
+          fi
+          case "$ARCH" in
+            amd64) expected_arch="x86-64" ;;
+            arm64) expected_arch="aarch64" ;;
+            *) echo "::error::unknown arch ${ARCH}"; exit 1 ;;
+          esac
+          if ! grep -q "$expected_arch" file.txt; then
+            echo "::error::vpn-sidecar arch does not match ${expected_arch}"
+            fail=1
+          fi
+          exec_files=$(awk '$1 ~ /^-/ && substr($1,2,9) ~ /x/ {print $NF}' files.txt)
+          count=$(printf '%s\n' "$exec_files" | grep -c . || true)
+          if [ "$count" != "1" ]; then
+            echo "::error::expected exactly 1 executable regular file in image, found ${count}"
+            fail=1
+          elif [ "$exec_files" != "usr/local/bin/vpn-sidecar" ]; then
+            echo "::error::the only executable file must be usr/local/bin/vpn-sidecar, found ${exec_files}"
+            fail=1
+          fi
+          if [ "$fail" = "1" ]; then
+            echo "Image assertions FAILED"
+            exit 1
+          fi
+          echo "Image assertions passed"
+      - name: Upload image artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-${{ matrix.arch }}
+          path: |
+            build.txt
+            files.txt
+            file.txt
