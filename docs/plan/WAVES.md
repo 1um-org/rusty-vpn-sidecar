@@ -30,6 +30,15 @@ Step A runs first, alone. Step B spikes then run in parallel. Spike code goes in
 
 **Exit:** spike reports merged; crate choices and T9 mechanism logged in `DECISIONS.md`; this file revised where findings contradict it. If S1 or S2 find that only a C library or a port would work: hard stop.
 
+**Wave 0 results (2026-11-16, COORD-1):** all four spikes passed; reports in `docs/spikes/`. Consequences for later waves:
+- 2.2 firewall: `rustables = "=0.9.0"` (`nf_tables` 0.1.0 lacks ct expressions). Its build.rs runs bindgen: build stage needs libclang on a glibc builder (build-time only, not shipped). Tighten the spike's output rule to `oifname eth0 tcp sport 9091 ct state established`; the spike's unrestricted `ct state established` rule is not the target.
+- 2.3/2.4 tunnel and routes: `rtnetlink = "0.24"` + `wireguard-uapi = "3"`, tokio `current_thread`. Policy rules must set `RuleAction::ToTable` (else endpoint UDP is silently dropped). `AllowedIp` needs `cidr_mask: Some(0)` for 0.0.0.0/0.
+- 2.4 DNS: write `/etc/resolv.conf` in place (O_TRUNC); rename fails with EBUSY (bind mount).
+- 2.5/5.3 arm64: cross-compile on the x86_64 runner to `aarch64-unknown-linux-musl` with rust-lld, no emulation (verify with rustables' bindgen step); native `ubuntu-24.04-arm` runner is the fallback.
+- T9 (4.4): CI-only separate job: `modprobe -r wireguard` + `install wireguard /bin/false` in `/etc/modprobe.d`; verified `ip link add ... type wireguard` then fails on host and in a container.
+- Minimum Compose: v2.17.0 (README, 5.4). CI runner has v5.1.3.
+- G3 observed: when the sidecar container stops or is removed, the torrent container keeps running with `lo` only. `depends_on.restart: true` did NOT restart it; it must be recreated (`compose up`). Not a test change; a README/operational note.
+
 ## 1. Wave 1: test harness
 
 No sidecar code yet. Lanes H and P.
