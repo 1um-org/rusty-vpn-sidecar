@@ -16,6 +16,9 @@ const RUNNER_IP: &str = "10.241.0.3";
 const KEYS_DIR: &str = "/src/tests/harness/keys";
 const HARNESS_IMAGE: &str = "harness-vpn-server";
 const RUNNER_IMAGE: &str = "vpn-sidecar-priv-runner";
+// Docker's embedded DNS adds a `table ip nat` to containers on user-defined networks,
+// and the firewall tests compare the full ruleset, so they run on the default bridge.
+const DEFAULT_BRIDGE_TARGETS: &[&str] = &["firewall"];
 
 /// Removes the peer container and network when dropped, on every exit path.
 struct Cleanup;
@@ -116,21 +119,30 @@ fn run(targets: &[String]) -> Result<bool, String> {
     let mut failed = false;
     for name in targets {
         println!("==> {name}");
-        let status = docker(&[
-            "run", "--rm", "--privileged",
-            "--network", NET, "--ip", RUNNER_IP,
-            "-v", &src_mount, "-w", "/src",
-            "-v", "sb-cargo:/usr/local/cargo/registry",
-            "-v", "sb-target:/target", "-e", "CARGO_TARGET_DIR=/target",
-            "-e", &format!("SB_PEER_ENDPOINT={endpoint}"),
-            "-e", &format!("SB_KEYS_DIR={KEYS_DIR}"),
-            RUNNER_IMAGE,
-            "cargo", "test", "-p", "vpn-sidecar", "--locked",
-            "--test", name, "--", "--include-ignored", "--test-threads=1",
-        ])
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status();
+        let mut args: Vec<String> = vec!["run".into(), "--rm".into(), "--privileged".into()];
+        if DEFAULT_BRIDGE_TARGETS.contains(&name.as_str()) {
+            args.extend(["--network", "bridge"].map(String::from));
+        } else {
+            args.extend(["--network", NET, "--ip", RUNNER_IP].map(String::from));
+        }
+        args.extend(
+            [
+                "-v", &src_mount, "-w", "/src",
+                "-v", "sb-cargo:/usr/local/cargo/registry",
+                "-v", "sb-target:/target", "-e", "CARGO_TARGET_DIR=/target",
+                "-e", &format!("SB_PEER_ENDPOINT={endpoint}"),
+                "-e", &format!("SB_KEYS_DIR={KEYS_DIR}"),
+                RUNNER_IMAGE,
+                "cargo", "test", "-p", "vpn-sidecar", "--locked",
+                "--test", name, "--", "--include-ignored", "--test-threads=1",
+            ]
+            .map(String::from),
+        );
+        let status = Command::new("docker")
+            .args(&args)
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status();
         if !status.map(|s| s.success()).unwrap_or(false) {
             eprintln!("FAILED: {name}");
             failed = true;
