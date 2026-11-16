@@ -1,4 +1,48 @@
-//! T5: see tests/harness/DESIGN.md section 5.
-pub fn run() -> crate::Result<()> {
-    unimplemented!()
+//! T5: sidecar container removed. DESIGN.md section 5.
+use crate::docker;
+use crate::scenario::{self, Session, ECHO_URL};
+use crate::{log, Result};
+use std::time::Duration;
+
+/// Rate limit keeps the transfer running when the sidecar is removed.
+const RATE_KIB: u32 = 256;
+
+pub fn run() -> Result<()> {
+    let s = scenario::setup_vpn("t5")?;
+    let r = check(&s);
+    s.compose.down();
+    r
+}
+
+fn check(s: &Session) -> Result<()> {
+    start_transfer(s)?;
+    log("T5: transfer running, removing vpn container");
+    s.compose.rm("vpn")?;
+
+    let out = s.compose.exec("capture", &["curl", "-s", "--max-time", "5", ECHO_URL])?;
+    if out.code == 0 {
+        return Err(format!("probe reached echo after compose rm: {}", out.stdout.trim()));
+    }
+
+    let ifs = s.compose.exec("capture", &["ls", "/sys/class/net"])?;
+    if ifs.code != 0 {
+        return Err(format!("list interfaces: exit {}: {}", ifs.code, ifs.stderr.trim()));
+    }
+    let names: Vec<&str> = ifs.stdout.split_whitespace().collect();
+    if names != ["lo"] {
+        return Err(format!("expected only lo in capture namespace, found: {}", names.join(" ")));
+    }
+    Ok(())
+}
+
+/// Rate-limited torrent added and at least 1 MiB in, not finished.
+fn start_transfer(s: &Session) -> Result<i64> {
+    let rpc = s.rpc();
+    rpc.limit_down(Some(RATE_KIB))?;
+    let id = rpc.add_torrent(&s.torrent)?;
+    docker::wait_for("transfer in progress", Duration::from_secs(90), || {
+        let (pct, have) = rpc.progress(id)?;
+        Ok(have >= 1 << 20 && pct < 1.0)
+    })?;
+    Ok(id)
 }
