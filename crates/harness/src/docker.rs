@@ -1,6 +1,7 @@
 //! Docker / Compose wrapper (shells out to the `docker` CLI). DESIGN.md sections 3-4.
 //! Paths are resolved from the workspace root (`env!("CARGO_MANIFEST_DIR")/../..`), not the cwd.
 use crate::{log, Result};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -96,9 +97,12 @@ impl Compose {
     /// Creates the run dir and subdirs pcap, seed, watch, torrents; runs `down` for a clean start.
     pub fn new(test_id: &str) -> Result<Compose> {
         let run_dir = workspace_root()?.join("tests/harness/.run").join(test_id);
-        for sub in ["pcap", "seed", "watch", "torrents"] {
+        for sub in ["pcap", "seed", "watch", "torrents", "leech"] {
             let dir = run_dir.join(sub);
             std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+            // The seeder runs as uid 1000 and must be able to write /watch and friends.
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777))
+                .map_err(|e| format!("chmod {}: {e}", dir.display()))?;
         }
         let c = Compose { test_id: test_id.to_string(), run_dir };
         c.down();
