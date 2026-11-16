@@ -5,6 +5,9 @@ use std::time::SystemTime;
 
 use crate::config::WgConfig;
 
+pub mod kernel;
+pub use kernel::KernelTunnel;
+
 #[allow(async_fn_in_trait)]
 pub trait Tunnel {
     async fn up(&mut self, cfg: &WgConfig) -> Result<(), TunnelError>;
