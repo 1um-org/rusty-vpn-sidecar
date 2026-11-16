@@ -141,11 +141,30 @@ impl Compose {
         self.run_compose(&[profile], args)
     }
     /// `up -d --build [services]`; Err on non-zero exit (stderr in message).
+    /// Registry rate limits (`error from registry`, `toomanyrequests`, `429 Too Many Requests`) are
+    /// a known CI flake while pulling base images: such a failure is retried up to 4 attempts in
+    /// total with a linear backoff (10 s * attempt). The final `up` must still succeed, so nothing
+    /// is weakened; any other failure, or the last attempt failing, returns the error unchanged.
     pub fn up(&self, profile: &str, services: &[&str]) -> Result<()> {
+        const MAX_ATTEMPTS: u32 = 4;
         let mut args = vec!["up", "-d", "--build"];
         args.extend(services);
-        check(self.run_compose(&[profile], &args)?, "compose up")?;
-        Ok(())
+        let mut attempt = 1;
+        loop {
+            let out = self.run_compose(&[profile], &args)?;
+            let combined = format!("{}{}", out.stdout, out.stderr).to_lowercase();
+            let registry_limited = combined.contains("error from registry")
+                || combined.contains("toomanyrequests")
+                || combined.contains("429 too many requests");
+            if out.code != 0 && registry_limited && attempt < MAX_ATTEMPTS {
+                log(&format!("compose up: registry error, retry {attempt}/{}", MAX_ATTEMPTS - 1));
+                std::thread::sleep(Duration::from_secs(10 * u64::from(attempt)));
+                attempt += 1;
+                continue;
+            }
+            check(out, "compose up")?;
+            return Ok(());
+        }
     }
     /// `down -v --remove-orphans` with both profiles. Best effort, never panics.
     pub fn down(&self) {
