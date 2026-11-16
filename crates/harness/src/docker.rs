@@ -1,10 +1,14 @@
 //! Docker / Compose wrapper (shells out to the `docker` CLI). DESIGN.md sections 3-4.
 //! Paths are resolved from the workspace root (`env!("CARGO_MANIFEST_DIR")/../..`), not the cwd.
-use crate::Result;
-use std::path::PathBuf;
-use std::time::Duration;
+use crate::{log, Result};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
 
 pub const PROJECT: &str = "rmbx-harness";
+
+/// Every profile, so that services of both the `vpn` and `novpn` sets can be addressed.
+const ALL_PROFILES: &[&str] = &["vpn", "novpn"];
 
 pub struct Output {
     pub code: i32,
@@ -25,77 +29,251 @@ pub struct Compose {
     pub run_dir: PathBuf,
 }
 
+fn workspace_root() -> Result<PathBuf> {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .map_err(|e| format!("workspace root: {e}"))
+}
+
+/// Runs a program with the given args and extra env; never fails on non-zero exit.
+fn run_cmd(program: &str, args: &[String], envs: &[(&str, String)]) -> Result<Output> {
+    log(&format!("{program} {}", args.join(" ")));
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().map_err(|e| format!("cannot run {program}: {e}"))?;
+    Ok(Output {
+        code: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    })
+}
+
+/// Turns a non-zero exit into an Err that carries stderr.
+fn check(out: Output, what: &str) -> Result<Output> {
+    if out.code != 0 {
+        return Err(format!("{what} failed (exit {}): {}", out.code, out.stderr.trim()));
+    }
+    Ok(out)
+}
+
+fn to_args(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| s.to_string()).collect()
+}
+
 /// `SIDECAR_IMAGE` or `vpn-sidecar:dev`.
 pub fn sidecar_image() -> String {
-    unimplemented!()
+    std::env::var("SIDECAR_IMAGE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "vpn-sidecar:dev".to_string())
 }
 /// `TORRENT_IMAGE` or `lscr.io/linuxserver/transmission:4.0.6`.
 pub fn torrent_image() -> String {
-    unimplemented!()
+    std::env::var("TORRENT_IMAGE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "lscr.io/linuxserver/transmission:4.0.6".to_string())
 }
 /// `docker image inspect <name>` succeeds.
-pub fn image_exists(_name: &str) -> bool {
-    unimplemented!()
+pub fn image_exists(name: &str) -> bool {
+    matches!(run_cmd("docker", &to_args(&["image", "inspect", name]), &[]), Ok(o) if o.code == 0)
 }
 /// `Err("sidecar image missing: <name>")` when the sidecar image does not exist.
 pub fn require_sidecar() -> Result<()> {
-    unimplemented!()
+    let name = sidecar_image();
+    if image_exists(&name) {
+        Ok(())
+    } else {
+        Err(format!("sidecar image missing: {name}"))
+    }
 }
 
 impl Compose {
     /// Creates the run dir and subdirs pcap, seed, watch, torrents; runs `down` for a clean start.
-    pub fn new(_test_id: &str) -> Result<Compose> {
-        unimplemented!()
+    pub fn new(test_id: &str) -> Result<Compose> {
+        let run_dir = workspace_root()?.join("tests/harness/.run").join(test_id);
+        for sub in ["pcap", "seed", "watch", "torrents"] {
+            let dir = run_dir.join(sub);
+            std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+        }
+        let c = Compose { test_id: test_id.to_string(), run_dir };
+        c.down();
+        Ok(c)
     }
+
+    fn envs(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("SIDECAR_IMAGE", sidecar_image()),
+            ("TORRENT_IMAGE", torrent_image()),
+            ("HARNESS_RUN_DIR", self.run_dir.to_string_lossy().into_owned()),
+        ]
+    }
+
+    /// Runs `docker compose -f <file> -p <project> --profile <p>... <args>` with the harness env.
+    fn run_compose(&self, profiles: &[&str], args: &[&str]) -> Result<Output> {
+        let compose_file = workspace_root()?.join("tests/harness/compose.yaml");
+        let mut argv = vec![
+            "compose".to_string(),
+            "-f".to_string(),
+            compose_file.to_string_lossy().into_owned(),
+            "-p".to_string(),
+            PROJECT.to_string(),
+        ];
+        for p in profiles {
+            argv.push("--profile".to_string());
+            argv.push(p.to_string());
+        }
+        argv.extend(to_args(args));
+        run_cmd("docker", &argv, &self.envs())
+    }
+
     /// `docker compose -f tests/harness/compose.yaml -p rmbx-harness --profile <profile> <args..>` with env
     /// SIDECAR_IMAGE, TORRENT_IMAGE, HARNESS_RUN_DIR (absolute) set. Does not fail on non-zero exit.
-    pub fn compose(&self, _profile: &str, _args: &[&str]) -> Result<Output> {
-        unimplemented!()
+    pub fn compose(&self, profile: &str, args: &[&str]) -> Result<Output> {
+        self.run_compose(&[profile], args)
     }
     /// `up -d --build [services]`; Err on non-zero exit (stderr in message).
-    pub fn up(&self, _profile: &str, _services: &[&str]) -> Result<()> {
-        unimplemented!()
+    pub fn up(&self, profile: &str, services: &[&str]) -> Result<()> {
+        let mut args = vec!["up", "-d", "--build"];
+        args.extend(services);
+        check(self.run_compose(&[profile], &args)?, "compose up")?;
+        Ok(())
     }
     /// `down -v --remove-orphans` with both profiles. Best effort, never panics.
     pub fn down(&self) {
-        unimplemented!()
+        let _ = self.run_compose(ALL_PROFILES, &["down", "-v", "--remove-orphans", "-t", "2"]);
     }
-    pub fn stop(&self, _svc: &str) -> Result<()> {
-        unimplemented!()
+    pub fn stop(&self, svc: &str) -> Result<()> {
+        check(self.run_compose(ALL_PROFILES, &["stop", svc])?, "compose stop")?;
+        Ok(())
     }
-    pub fn start(&self, _svc: &str) -> Result<()> {
-        unimplemented!()
+    pub fn start(&self, svc: &str) -> Result<()> {
+        check(self.run_compose(ALL_PROFILES, &["start", svc])?, "compose start")?;
+        Ok(())
     }
     /// `rm -sf <svc>`
-    pub fn rm(&self, _svc: &str) -> Result<()> {
-        unimplemented!()
+    pub fn rm(&self, svc: &str) -> Result<()> {
+        check(self.run_compose(ALL_PROFILES, &["rm", "-sf", svc])?, "compose rm")?;
+        Ok(())
     }
     /// `docker kill -s <signal> <container id of svc>`
-    pub fn kill(&self, _svc: &str, _signal: &str) -> Result<()> {
-        unimplemented!()
+    pub fn kill(&self, svc: &str, signal: &str) -> Result<()> {
+        let id = self.container_id(svc)?;
+        check(run_cmd("docker", &to_args(&["kill", "-s", signal, &id]), &[])?, "docker kill")?;
+        Ok(())
     }
     /// `exec -T <svc> <args..>`
-    pub fn exec(&self, _svc: &str, _args: &[&str]) -> Result<Output> {
-        unimplemented!()
+    pub fn exec(&self, svc: &str, args: &[&str]) -> Result<Output> {
+        let mut all = vec!["exec", "-T", svc];
+        all.extend(args);
+        self.run_compose(ALL_PROFILES, &all)
     }
     /// `logs --no-color <svc>`, stdout and stderr concatenated.
-    pub fn logs(&self, _svc: &str) -> Result<String> {
-        unimplemented!()
+    pub fn logs(&self, svc: &str) -> Result<String> {
+        let out = self.run_compose(ALL_PROFILES, &["logs", "--no-color", svc])?;
+        Ok(format!("{}{}", out.stdout, out.stderr))
     }
     /// `ps -aq <svc>` first id.
-    pub fn container_id(&self, _svc: &str) -> Result<String> {
-        unimplemented!()
+    pub fn container_id(&self, svc: &str) -> Result<String> {
+        let out = check(self.run_compose(ALL_PROFILES, &["ps", "-aq", svc])?, "compose ps")?;
+        out.stdout
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| format!("no container for service {svc}"))
     }
-    pub fn state(&self, _svc: &str) -> Result<ContainerState> {
-        unimplemented!()
+    pub fn state(&self, svc: &str) -> Result<ContainerState> {
+        let id = self.container_id(svc)?;
+        let fmt = "{{.State.Running}} {{.State.ExitCode}} {{.State.StartedAt}} {{.RestartCount}}";
+        let out = check(run_cmd("docker", &to_args(&["inspect", "-f", fmt, &id]), &[])?, "docker inspect")?;
+        let parts: Vec<&str> = out.stdout.split_whitespace().collect();
+        if parts.len() != 4 {
+            return Err(format!("unexpected inspect output: {:?}", out.stdout.trim()));
+        }
+        Ok(ContainerState {
+            running: parts[0] == "true",
+            exit_code: parts[1].parse().map_err(|e| format!("exit code: {e}"))?,
+            started_at: parts[2].to_string(),
+            restart_count: parts[3].parse().map_err(|e| format!("restart count: {e}"))?,
+        })
     }
     /// Polls `docker inspect` health status until `healthy`; Err with last status and a logs tail on timeout.
-    pub fn wait_healthy(&self, _svc: &str, _timeout: Duration) -> Result<()> {
-        unimplemented!()
+    pub fn wait_healthy(&self, svc: &str, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        let fmt = "{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}";
+        let mut last = String::from("no container");
+        loop {
+            if let Ok(st) = self.state(svc) {
+                if !st.running {
+                    return Err(format!("{svc} exited (exit code {})", st.exit_code));
+                }
+            }
+            if let Ok(id) = self.container_id(svc) {
+                let out = run_cmd("docker", &to_args(&["inspect", "-f", fmt, &id]), &[])?;
+                if out.code == 0 {
+                    last = out.stdout.trim().to_string();
+                    if last == "healthy" {
+                        return Ok(());
+                    }
+                } else {
+                    last = out.stderr.trim().to_string();
+                }
+            }
+            if Instant::now() >= deadline {
+                let tail: Vec<String> = self
+                    .logs(svc)
+                    .unwrap_or_default()
+                    .lines()
+                    .rev()
+                    .take(20)
+                    .map(str::to_string)
+                    .collect();
+                let tail: Vec<String> = tail.into_iter().rev().collect();
+                return Err(format!(
+                    "{svc} not healthy within {timeout:?}: last status {last}; logs tail:\n{}",
+                    tail.join("\n")
+                ));
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
     }
 }
 
 /// Polls `f` every second until it returns Ok(true) or the timeout passes (Err names `what`).
-pub fn wait_for<F: FnMut() -> Result<bool>>(_what: &str, _timeout: Duration, _f: F) -> Result<()> {
-    unimplemented!()
+pub fn wait_for<F: FnMut() -> Result<bool>>(what: &str, timeout: Duration, mut f: F) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let last_err: Option<String> = match f() {
+            Ok(true) => return Ok(()),
+            Ok(false) => None,
+            Err(e) => Some(e),
+        };
+        if Instant::now() >= deadline {
+            let detail = last_err.map(|e| format!(": {e}")).unwrap_or_default();
+            return Err(format!("timed out waiting for {what} after {timeout:?}{detail}"));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_defaults_without_env() {
+        // Only checks the fallback shape; env may be set by the caller.
+        assert!(!sidecar_image().is_empty());
+        assert!(!torrent_image().is_empty());
+    }
+
+    #[test]
+    fn wait_for_succeeds_immediately() {
+        assert!(wait_for("always", Duration::from_secs(1), || Ok(true)).is_ok());
+    }
 }
