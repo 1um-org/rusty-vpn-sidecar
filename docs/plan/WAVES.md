@@ -138,6 +138,10 @@ Note for 5.4: T11 needs a README containing the word `non-Rust` that lists every
 
 Note for 5.1: T11 currently counts Docker's empty runtime placeholder files (`.dockerenv`, `dev/console`, `etc/hostname`, `etc/hosts`, `etc/resolv.conf`) as non-Rust executables. Before touching the image, examine whether the harness measures a container export instead of the image content (a measurement bug in the harness, then reported to the owner with evidence, as the harness is frozen). The assertion is not weakened.
 
+Note for 5.1 (from the wave 4 gate CI run 43957355144): the harness docker-save layer walker failed with a "layer ... is compressed, not supported" error. This is a harness measurement bug: the walker must handle compressed layers (e.g. gzip/zstd per the layer media type) and still inspect every file of every layer; no assertion may be weakened.
+
+Note for 5.4: T11 also needs the README to contain the non-Rust list (the list of non-Rust code files required by SPEC); add it in wave 5.
+
 ## 6. Wave 6: done gate
 
 One fresh COORD that has seen none of the earlier work.
