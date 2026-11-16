@@ -1,34 +1,11 @@
 //! vpn-sidecar entry point. No arguments: bring the tunnel up from
 //! /config/wg0.conf and stay running. `health`: check the tunnel and exit.
 
-/// Signal handler: only calls the async-signal-safe `_exit`.
-#[cfg(target_os = "linux")]
-extern "C" fn exit_on_signal(_sig: libc::c_int) {
-    unsafe { libc::_exit(0) }
-}
-
-/// Exit leaves the firewall, routes and wg0 in place (SPEC 4: never remove
-/// the rules, including on shutdown).
-#[cfg(target_os = "linux")]
-fn install_signal_handlers() {
-    unsafe {
-        let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = exit_on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
-        libc::sigemptyset(&mut sa.sa_mask);
-        for sig in [libc::SIGTERM, libc::SIGINT] {
-            if libc::sigaction(sig, &sa, std::ptr::null_mut()) != 0 {
-                eprintln!("vpn-sidecar: error: install handler for signal {sig} failed");
-                std::process::exit(1);
-            }
-        }
-    }
-}
-
 #[cfg(target_os = "linux")]
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    install_signal_handlers();
-
+    use tokio::signal::unix::{signal, SignalKind};
+    use vpn_sidecar::tunnel::{KernelTunnel, Tunnel};
     use vpn_sidecar::{health, run, startup};
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -47,20 +24,50 @@ async fn main() {
         }
     }
 
-    let mut steps = startup::LinuxSteps::new("/config/wg0.conf");
-    let mut log = |line: &str| eprintln!("vpn-sidecar: {line}");
-    let cfg = match startup::startup(&mut steps, &mut log).await {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            eprintln!("vpn-sidecar: error: {e}");
+    let (mut term, mut int) = match (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+    ) {
+        (Ok(t), Ok(i)) => (t, i),
+        _ => {
+            eprintln!("vpn-sidecar: error: install handler for SIGTERM/SIGINT failed");
             std::process::exit(1);
         }
     };
-    let Some(gateway) = steps.gateway() else {
-        eprintln!("vpn-sidecar: error: no IPv4 gateway recorded");
-        std::process::exit(1);
+
+    let session = async {
+        let mut steps = startup::LinuxSteps::new("/config/wg0.conf");
+        let mut log = |line: &str| eprintln!("vpn-sidecar: {line}");
+        let cfg = match startup::startup(&mut steps, &mut log).await {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                eprintln!("vpn-sidecar: error: {e}");
+                std::process::exit(1);
+            }
+        };
+        let Some(gateway) = steps.gateway() else {
+            eprintln!("vpn-sidecar: error: no IPv4 gateway recorded");
+            std::process::exit(1);
+        };
+        run::run(&cfg, gateway, &mut log).await
     };
-    run::run(&cfg, gateway, &mut log).await
+
+    let signalled = tokio::select! {
+        _ = session => false,
+        _ = term.recv() => true,
+        _ = int.recv() => true,
+    };
+    if signalled {
+        // Delete only the wg0 link. The firewall table is never touched
+        // (SPEC 4: never remove the firewall rules, including on shutdown).
+        // Routes via wg0 go with the link.
+        let mut tunnel = KernelTunnel::new("wg0");
+        match tunnel.down().await {
+            Ok(()) => eprintln!("vpn-sidecar: signal: wg0 deleted"),
+            Err(e) => eprintln!("vpn-sidecar: signal: wg0 delete failed: {e}"),
+        }
+        std::process::exit(0);
+    }
 }
 
 #[cfg(not(target_os = "linux"))]

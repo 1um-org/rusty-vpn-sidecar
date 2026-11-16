@@ -110,7 +110,7 @@ If only an extra nftables table (`arp`/`netdev`) works, that adds to SPEC sectio
 | ID | Goal | Files | Check |
 |---|---|---|---|
 | 4.1 | Reconnect loop: detect a stale handshake, re-establish, never touch the firewall | `src/run.rs` | T2, T3 green |
-| 4.2 | Signal handling: on SIGTERM/SIGINT exit without removing rules, routes or the interface | `src/run.rs` | T4 green |
+| 4.2 | Signal handling (amended by owner ruling): on SIGTERM/SIGINT delete the `wg0` link over netlink, then exit 0. The firewall table is never removed or loosened (SPEC 4: "Never remove the firewall rules, including on shutdown."); routes via wg0 go with the link. After SIGKILL wg0 may remain (T4 covers it). | `src/run.rs` | T4 and T5 green |
 | 4.3 | Container removal behaviour | none expected | T5 green; if not, see G3 |
 | 4.4 | No kernel WireGuard: clear message naming the cause, non-zero exit, firewall already applied | `src/main.rs`, `src/tunnel/**` | T9 green using the mechanism chosen in S3 |
 | 4.5 | T6 and T7 across every case above | lane H, fixes only | T6, T7 green in all cases |
