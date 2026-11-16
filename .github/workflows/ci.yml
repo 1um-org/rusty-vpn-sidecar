@@ -12,6 +12,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install libclang
         run: sudo apt-get update && sudo apt-get install -y libclang-dev
+      - name: Clippy
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy --manifest-path tests/harness/control/Cargo.toml --all-targets --locked -- -D warnings
+          cargo clippy --manifest-path tests/harness/internet/Cargo.toml --all-targets --locked -- -D warnings
       - name: Build
         run: cargo build --workspace --locked
       - name: Test
