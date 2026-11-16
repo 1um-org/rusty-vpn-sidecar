@@ -66,6 +66,12 @@ pub fn seed(compose: &Compose) -> Result<Vec<u8>> {
         std::thread::sleep(Duration::from_secs(2));
     }
 
+    // The torrent is written by the seeder (uid 1000); make it readable by the runner's uid.
+    let chmod = compose.exec(SEEDER, &["chmod", "0644", "/torrents/payload.torrent"])?;
+    if chmod.code != 0 {
+        return Err(format!("chmod torrent failed: {}", chmod.stderr.trim()));
+    }
+
     // Add the torrent over RPC: Transmission's watch dir is not reliable on every host (on Linux
     // it logs "Couldn't watch '/watch'"). Retry until the RPC answers.
     let deadline = Instant::now() + Duration::from_secs(60);
