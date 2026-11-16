@@ -55,10 +55,8 @@ fn walk_save_tar(save: &[u8]) -> Result<()> {
         let bytes = blobs
             .get(layer)
             .ok_or_else(|| format!("layer {layer} listed in manifest.json is missing from docker save output"))?;
-        if bytes.starts_with(&[0x1f, 0x8b]) {
-            return Err(format!("layer {layer} is compressed, not supported"));
-        }
-        walk_layer(bytes, &mut bad)?;
+        let tar_bytes = decompress_layer(layer, bytes)?;
+        walk_layer(&tar_bytes, &mut bad)?;
     }
     if bad.is_empty() {
         Ok(())
@@ -92,6 +90,27 @@ fn read_outer_entries(save: &[u8], want: impl Fn(&str) -> bool) -> Result<Blobs>
         found.insert(path, bytes);
     }
     Ok(found)
+}
+
+/// Returns the uncompressed tar bytes of a layer blob: gzip and zstd are decoded by magic
+/// bytes, anything else is taken as a plain tar. A decode failure is an error naming the layer.
+fn decompress_layer(layer: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        let mut out = Vec::new();
+        flate2::read::MultiGzDecoder::new(bytes)
+            .read_to_end(&mut out)
+            .map_err(|e| format!("layer {layer}: gzip decompression failed: {e}"))?;
+        Ok(out)
+    } else if bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        let mut out = Vec::new();
+        ruzstd::decoding::StreamingDecoder::new(bytes)
+            .map_err(|e| format!("layer {layer}: zstd decoder init failed: {e}"))?
+            .read_to_end(&mut out)
+            .map_err(|e| format!("layer {layer}: zstd decompression failed: {e}"))?;
+        Ok(out)
+    } else {
+        Ok(bytes.to_vec())
+    }
 }
 
 /// Walks one (uncompressed) layer tar, pushing the check_elf error of every bad exec file.
@@ -170,6 +189,7 @@ pub fn check_readme(text: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn readme_cases() {
@@ -201,6 +221,45 @@ mod tests {
         assert!(err.contains("bin/x"), "{err}");
         assert!(err.contains("not an ELF"), "{err}");
         assert!(!err.contains("etc/y"), "{err}");
+    }
+
+    fn script_save(layer: &[u8]) -> Vec<u8> {
+        let mut b = tar::Builder::new(Vec::new());
+        for (path, data) in [("manifest.json", &br#"[{"Layers":["blobs/l0"]}]"#[..]), ("blobs/l0", layer)] {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            h.set_entry_type(tar::EntryType::Regular);
+            b.append_data(&mut h, path, data).unwrap();
+        }
+        b.into_inner().unwrap()
+    }
+
+    #[test]
+    fn layer_walk_flags_gzip_exec_script() {
+        let mut b = tar::Builder::new(Vec::new());
+        for (path, mode, data) in [("bin/x", 0o755u32, &b"#!/bin/sh"[..]), ("etc/y", 0o644, &b"plain"[..])] {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(mode);
+            h.set_entry_type(tar::EntryType::Regular);
+            b.append_data(&mut h, path, data).unwrap();
+        }
+        let tar_bytes = b.into_inner().unwrap();
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(&tar_bytes).unwrap();
+        let gz = enc.finish().unwrap();
+        assert!(gz.starts_with(&[0x1f, 0x8b]));
+        let err = walk_save_tar(&script_save(&gz)).unwrap_err();
+        assert!(err.contains("bin/x"), "{err}");
+        assert!(err.contains("not an ELF"), "{err}");
+        assert!(!err.contains("etc/y"), "{err}");
+    }
+
+    #[test]
+    fn corrupt_gzip_layer_is_error() {
+        let err = walk_save_tar(&script_save(&[0x1f, 0x8b, 0x00, 0x00])).unwrap_err();
+        assert!(err.contains("blobs/l0"), "{err}");
     }
 
     #[test]
