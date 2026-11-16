@@ -10,6 +10,7 @@ use std::process::Command;
 use std::sync::Mutex;
 
 use vpn_sidecar::firewall::{apply, apply_drop_all, expected_drop_all_ruleset, expected_ruleset, TABLE};
+use vpn_sidecar::startup::{startup, LinuxSteps};
 
 /// The tests share one kernel firewall table, so they must not run concurrently.
 static LOCK: Mutex<()> = Mutex::new(());
@@ -75,4 +76,22 @@ fn drop_all_twice_then_apply_replaces_it() {
     let e = ep("10.9.9.9:51820");
     apply(e).expect("apply after drop-all");
     assert_eq!(listing(), expected_ruleset(e));
+}
+
+#[test]
+#[ignore = "needs NET_ADMIN container"]
+fn malformed_config_leaves_drop_all_in_place() {
+    let _g = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let path = std::env::temp_dir().join(format!("vpn-sidecar-bad-{}.conf", std::process::id()));
+    std::fs::write(&path, "[Interface]\nnonsense").expect("write malformed config");
+    let mut steps = LinuxSteps::new(path.clone());
+    let mut log = |_: &str| {};
+    let res = rt.block_on(startup(&mut steps, &mut log));
+    let _ = std::fs::remove_file(&path);
+    assert!(res.is_err(), "malformed config must fail startup");
+    assert_eq!(listing(), expected_drop_all_ruleset());
 }
