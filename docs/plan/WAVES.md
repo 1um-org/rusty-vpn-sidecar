@@ -78,12 +78,15 @@ Lane S split across two COORDs by module directory, lane P in parallel. First, o
 
 | ID | Goal | Files | Check |
 |---|---|---|---|
+| 2.S1 | ARP silence spike: prove zero ARP frames leave `eth0` after peer stop (T2) and after sidecar kill (T4) using only netlink neighbour entries and sysctls, with the single `inet` table of SPEC section 4 | `spikes/arp-silence/**` | Capture of the T2 and T4 windows shows zero ARP frames; method written up |
 | 2.0 | Module skeleton and the `Tunnel` trait (up, down, last handshake) | `crates/vpn-sidecar/src/lib.rs`, empty module files | `cargo check` |
 | 2.1 | WireGuard config parser: Interface (PrivateKey, Address, DNS, MTU), Peer (PublicKey, PresharedKey, Endpoint, AllowedIPs, PersistentKeepalive). Endpoint must be an IP; a hostname is a clear error. Unknown keys are a clear error or a logged skip (decide, log). | `src/config.rs`, `tests/config.rs` | Unit tests including a provider-style sample and each error case |
 | 2.2 | Firewall: build and apply the fixed ruleset from the parsed endpoint, idempotent, no removal function at all | `src/firewall/**` | In a `NET_ADMIN` container: applied twice without error; a test-only `nft list ruleset` matches the expected text; a ping to a non-endpoint address is dropped |
 | 2.3 | Kernel WireGuard tunnel: create `wg0`, set keys and peer, read handshake time; a missing kernel module returns a distinct error | `src/tunnel/**` | Handshake with the wave 1 VPN server container |
 | 2.4 | Address, routes, DNS: `wg0` address, endpoint route via the original gateway, default route via `wg0`, resolver written in place | `src/net/**` | Route table and resolver file match the expected state in a container |
 | 2.5 | Product Dockerfile: static musl build, `FROM scratch`, single binary, exec-form healthcheck | `docker/Dockerfile` | Image builds for amd64; `docker export` lists one executable |
+
+If only an extra nftables table (`arp`/`netdev`) works, that adds to SPEC section 4: report BLOCK NEED HUMAN INPUT to the OWNER; do not implement it. (OWNER ruling 2026-11-16.)
 
 **Exit:** all checks green in CI as ordinary `cargo test` jobs (privileged container where needed).
 
@@ -116,6 +119,8 @@ Tasks 4.1, 4.2 and 4.4 touch overlapping files: run 4.1 and 4.2 in one WORKER, 4
 | 5.2 | T10: measure idle memory, record the number | `docs/footprint.md` | T10 green; value recorded (budget 15 MB is a suggestion, exceeding it is reported, not hidden) |
 | 5.3 | arm64 image build in CI | `.github/workflows/ci.yml`, `docker/Dockerfile` | Both architectures build in CI |
 | 5.4 | README: config file, the two profiles, the one test command, minimum Compose version, crate choices with reasons, every non-Rust dependency matching SPEC section 3 | `README.md` | A fresh WORKER follows the README from a clean checkout and reaches a green run |
+
+Note for 5.4: T11 needs a README containing the word `non-Rust` that lists every non-Rust dependency and mentions WireGuard, nftables/netfilter and Docker (T11 also reads `crates/vpn-sidecar/README.md`).
 
 ## 6. Wave 6: done gate
 
