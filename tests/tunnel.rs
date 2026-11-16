@@ -1,5 +1,5 @@
 //! Privileged integration test for the kernel WireGuard tunnel.
-//! Run with: sh crates/vpn-sidecar/tests/priv/run.sh tunnel
+//! Run with: cargo run -p priv-runner --locked -- tunnel
 
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, SystemTime};
@@ -88,7 +88,7 @@ async fn provoke_handshake() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "needs a privileged Linux container: tests/priv/run.sh"]
+#[ignore = "needs a privileged Linux container: cargo run -p priv-runner --locked -- tunnel"]
 async fn kernel_tunnel_handshakes_and_tears_down() {
     let cfg = build_cfg();
     let mut tunnel = KernelTunnel::new(IFACE);

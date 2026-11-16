@@ -1,8 +1,8 @@
 //! Smoke test for the privileged runner: confirms the test process is root.
-//! Run with: sh crates/vpn-sidecar/tests/priv/run.sh priv_smoke
+//! Run with: cargo run -p priv-runner --locked -- priv_smoke
 
 #[test]
-#[ignore = "needs a privileged Linux container: tests/priv/run.sh"]
+#[ignore = "needs a privileged Linux container: cargo run -p priv-runner --locked -- priv_smoke"]
 fn runs_as_root() {
     #[cfg(target_os = "linux")]
     {

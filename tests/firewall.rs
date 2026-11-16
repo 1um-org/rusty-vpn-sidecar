@@ -1,7 +1,7 @@
 //! Firewall integration tests. They change the network namespace they run in,
 //! so they are `#[ignore]` and must run in a container with NET_ADMIN:
 //!
-//! docker run --rm --cap-add NET_ADMIN -v <repo>:/src -w /src -e CARGO_TARGET_DIR=/tmp/t rust:1-bookworm sh -c 'apt-get update -qq && apt-get install -y -qq libclang-dev nftables iputils-ping >/dev/null && cargo test -p vpn-sidecar --locked -- --include-ignored'
+//! cargo run -p priv-runner --locked -- firewall
 
 #![cfg(target_os = "linux")]
 

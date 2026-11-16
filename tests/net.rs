@@ -1,5 +1,5 @@
 //! Privileged tests for src/net. Run inside a container whose eth0 is on a
-//! docker network (see tests/priv/run.sh).
+//! docker network (run with `cargo run -p priv-runner --locked -- net`).
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::unix::fs::MetadataExt;
@@ -81,7 +81,7 @@ fn destination(r: &RouteMessage) -> Option<Ipv4Addr> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "needs a privileged Linux container: tests/priv/run.sh"]
+#[ignore = "needs a privileged Linux container: cargo run -p priv-runner --locked -- net"]
 async fn apply_is_idempotent_and_routes_as_specified() {
     let (h, wg, eth0) = setup().await;
     let eth0_ip = net::ipv4_addresses(&h, eth0).await.unwrap()[0].0;
