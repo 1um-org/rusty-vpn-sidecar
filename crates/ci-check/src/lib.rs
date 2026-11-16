@@ -98,7 +98,7 @@ pub fn check_control(output: &str) -> CheckResult {
         })
     };
     let mut errors = Vec::new();
-    if !lines.iter().any(|l| *l == "T1 PASS") {
+    if !lines.contains(&"T1 PASS") {
         errors.push("control: expected 'T1 PASS'".to_string());
     }
     if !has_leak_fail("T2") {

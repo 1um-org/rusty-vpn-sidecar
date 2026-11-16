@@ -16,8 +16,11 @@ pub struct Rpc<'a> {
     pub via: &'static str,
 }
 
+/// Parsed `curl -i` response: (status, headers, body).
+type HttpResponse = (u16, Vec<(String, String)>, String);
+
 /// Splits raw `curl -i` output into (status, headers, body).
-fn split_http_response(raw: &str) -> Result<(u16, Vec<(String, String)>, String)> {
+fn split_http_response(raw: &str) -> Result<HttpResponse> {
     let crlf = raw.find("\r\n\r\n").map(|i| (i, 4));
     let lf = raw.find("\n\n").map(|i| (i, 2));
     let (i, n) = match (crlf, lf) {
@@ -67,7 +70,7 @@ impl<'a> Rpc<'a> {
     }
 
     /// One POST with the given session id header, run inside `self.via`.
-    fn post(&self, sid: &str, body: &str) -> Result<(u16, Vec<(String, String)>, String)> {
+    fn post(&self, sid: &str, body: &str) -> Result<HttpResponse> {
         let hdr = format!("{SID_HEADER}: {sid}");
         let args = [
             "curl",
