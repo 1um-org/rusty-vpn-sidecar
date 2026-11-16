@@ -45,11 +45,11 @@ async fn main() {
                 std::process::exit(1);
             }
         };
-        let Some(gateway) = steps.gateway() else {
-            eprintln!("vpn-sidecar: error: no IPv4 gateway recorded");
+        let Some(next_hop) = steps.next_hop() else {
+            eprintln!("vpn-sidecar: error: no endpoint next hop recorded");
             std::process::exit(1);
         };
-        run::run(&cfg, gateway, &mut log).await
+        run::run(&cfg, next_hop, &mut log).await
     };
 
     let signalled = tokio::select! {

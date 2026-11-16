@@ -9,7 +9,7 @@ use futures::TryStreamExt;
 use rtnetlink::packet_route::neighbour::{
     NeighbourAddress, NeighbourAttribute, NeighbourMessage, NeighbourState,
 };
-use rtnetlink::packet_route::route::{RouteAddress, RouteAttribute, RouteMessage};
+use rtnetlink::packet_route::route::{RouteAddress, RouteAttribute, RouteMessage, RouteScope};
 use rtnetlink::packet_route::rule::{RuleAction, RuleAttribute};
 use rtnetlink::packet_route::AddressFamily;
 use rtnetlink::{new_connection, LinkUnspec, LinkWireguard, RouteMessageBuilder};
@@ -108,7 +108,8 @@ async fn apply_is_idempotent_and_routes_as_specified() {
     for _ in 0..2 {
         let skipped = net::add_addresses(&h, WG, &addrs).await.unwrap();
         assert_eq!(skipped.len(), 1, "fd00::2 must be skipped");
-        net::add_endpoint_route(&h, endpoint, &gw).await.unwrap();
+        let next_hop = net::add_endpoint_route(&h, endpoint, &gw).await.unwrap();
+        assert_eq!(next_hop, endpoint, "endpoint is on eth0's prefix, so it is on-link");
         net::set_default_route(&h, WG).await.unwrap();
         net::add_reply_rule(&h, eth0_ip, &gw, TABLE, PRIO).await.unwrap();
         net::write_resolver(resolv, &dns).unwrap();
@@ -135,13 +136,15 @@ async fn apply_is_idempotent_and_routes_as_specified() {
     assert_eq!(defaults.len(), 1, "exactly one IPv4 default in main");
     assert_eq!(oif(defaults[0]), Some(wg), "default oif must be wgnet0");
 
-    // Endpoint host route via the original gateway on eth0.
+    // Endpoint host route: on-link via eth0 (endpoint is inside eth0's prefix).
+    assert!(net::on_link(endpoint, &net::ipv4_addresses(&h, eth0).await.unwrap()));
     let ep = main
         .iter()
         .find(|r| r.header.destination_prefix_length == 32 && destination(r) == Some(endpoint))
         .expect("endpoint route");
-    assert_eq!(gateway(ep), Some(gw.addr));
+    assert_eq!(gateway(ep), None);
     assert_eq!(oif(ep), Some(eth0));
+    assert_eq!(ep.header.scope, RouteScope::Link);
 
     // Reply table: exactly one default, via the gateway on eth0.
     let t: Vec<RouteMessage> = h
@@ -233,14 +236,14 @@ async fn a_gateway_neighbour_is_pinned_permanent_with_same_mac() {
     let before = neighbour(&h, eth0, gw.addr).await.expect("gateway neighbour");
     let mac = lladdr(&before).expect("gateway link-layer address");
 
-    assert!(net::pin_neighbour(&h, "eth0", gw.addr).await.unwrap());
-    let after = neighbour(&h, eth0, gw.addr).await.expect("gateway neighbour after pin");
-    assert_eq!(after.header.state, NeighbourState::Permanent);
+    assert!(net::refresh_neighbour(&h, "eth0", gw.addr).await.unwrap());
+    let after = neighbour(&h, eth0, gw.addr).await.expect("gateway neighbour after refresh");
+    assert_eq!(after.header.state, NeighbourState::Reachable);
     assert_eq!(lladdr(&after), Some(mac.clone()));
 
-    // Already permanent: still Ok(true), entry unchanged.
-    assert!(net::pin_neighbour(&h, "eth0", gw.addr).await.unwrap());
+    // Already reachable: still Ok(true), entry unchanged.
+    assert!(net::refresh_neighbour(&h, "eth0", gw.addr).await.unwrap());
     let again = neighbour(&h, eth0, gw.addr).await.expect("gateway neighbour");
-    assert_eq!(again.header.state, NeighbourState::Permanent);
+    assert_eq!(again.header.state, NeighbourState::Reachable);
     assert_eq!(lladdr(&again), Some(mac));
 }

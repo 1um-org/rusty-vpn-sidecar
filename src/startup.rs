@@ -71,7 +71,7 @@ pub async fn startup<S: Steps>(
 pub struct LinuxSteps {
     config_path: std::path::PathBuf,
     tunnel: crate::tunnel::KernelTunnel,
-    gateway: Option<std::net::Ipv4Addr>,
+    next_hop: Option<std::net::Ipv4Addr>,
 }
 
 #[cfg(target_os = "linux")]
@@ -80,13 +80,14 @@ impl LinuxSteps {
         Self {
             config_path: config_path.into(),
             tunnel: crate::tunnel::KernelTunnel::new("wg0"),
-            gateway: None,
+            next_hop: None,
         }
     }
 
-    /// The original IPv4 default gateway, saved by `net_setup`.
-    pub fn gateway(&self) -> Option<std::net::Ipv4Addr> {
-        self.gateway
+    /// The endpoint next hop (endpoint itself when on-link, else the gateway),
+    /// saved by `net_setup`.
+    pub fn next_hop(&self) -> Option<std::net::Ipv4Addr> {
+        self.next_hop
     }
 }
 
@@ -125,7 +126,10 @@ impl Steps for LinuxSteps {
             let SocketAddr::V4(endpoint) = cfg.peer.endpoint else {
                 return Err("endpoint must be IPv4".to_string());
             };
-            crate::net::add_endpoint_route(&h, *endpoint.ip(), &gw)
+            let next_hop = crate::net::add_endpoint_route(&h, *endpoint.ip(), &gw)
+                .await
+                .map_err(|e| e.to_string())?;
+            crate::net::set_arp_base_reachable_ms(&h, "eth0", crate::net::ARP_BASE_REACHABLE_MS)
                 .await
                 .map_err(|e| e.to_string())?;
             crate::net::add_addresses(&h, "wg0", &cfg.interface.addresses)
@@ -136,11 +140,11 @@ impl Steps for LinuxSteps {
                 .map_err(|e| e.to_string())?;
             crate::net::write_resolver(Path::new("/etc/resolv.conf"), &cfg.interface.dns)
                 .map_err(|e| format!("resolv.conf: {e}"))?;
-            Ok(gw.addr)
+            Ok(next_hop)
         }
         .await;
         task.abort();
-        self.gateway = Some(result?);
+        self.next_hop = Some(result?);
         Ok(())
     }
 }
@@ -176,11 +180,17 @@ mod tests {
 
     impl Fake {
         fn good() -> Self {
-            Fake { text: config_text(), ..Default::default() }
+            Fake {
+                text: config_text(),
+                ..Default::default()
+            }
         }
 
         fn failing(step: &'static str) -> Self {
-            Fake { fail: Some(step), ..Fake::good() }
+            Fake {
+                fail: Some(step),
+                ..Fake::good()
+            }
         }
 
         fn step(&mut self, name: &'static str) -> Result<(), String> {
@@ -226,7 +236,10 @@ mod tests {
         let mut steps = Fake::good();
         let (res, logs) = run(&mut steps).await;
         assert!(res.is_ok(), "{res:?}");
-        assert_eq!(steps.calls, vec!["drop_all", "read", "firewall", "tunnel", "net"]);
+        assert_eq!(
+            steps.calls,
+            vec!["drop_all", "read", "firewall", "tunnel", "net"]
+        );
         assert_eq!(
             logs,
             vec![
@@ -253,11 +266,17 @@ mod tests {
 
     #[tokio::test]
     async fn bad_config_stops_after_read_and_never_applies_endpoint_rules() {
-        let mut steps = Fake { text: "[Interface]\nnonsense".into(), ..Default::default() };
+        let mut steps = Fake {
+            text: "[Interface]\nnonsense".into(),
+            ..Default::default()
+        };
         let (res, logs) = run(&mut steps).await;
         assert!(res.is_err());
         assert_eq!(steps.calls, vec!["drop_all", "read"]);
-        assert_eq!(logs.first().map(String::as_str), Some("apply drop-all firewall"));
+        assert_eq!(
+            logs.first().map(String::as_str),
+            Some("apply drop-all firewall")
+        );
     }
 
     #[tokio::test]

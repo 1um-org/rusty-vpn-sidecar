@@ -1,7 +1,8 @@
 //! Steady-state loop after startup. Every few seconds it checks the WireGuard
-//! handshake: once the tunnel is fresh it pins the gateway neighbour entry
-//! (so the torrent path cannot be redirected by ARP), and when the handshake
-//! goes stale it re-applies the WireGuard device config. This loop only ever
+//! handshake: while the tunnel is fresh it refreshes the endpoint next hop's
+//! neighbour entry on eth0 as NUD_REACHABLE (confirmed, so no ARP probe is
+//! sent, yet a gratuitous ARP with a new MAC can still update it), and when the
+//! handshake goes stale it re-applies the WireGuard device config. This loop only ever
 //! touches the WireGuard device and the neighbour entry; it never changes the
 //! kill-switch rules, deletes wg0 or deletes routes. Errors are logged, never
 //! fatal.
@@ -21,7 +22,7 @@ pub const RECONNECT_AFTER: Duration = Duration::from_secs(180);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Nothing,
-    Pin,
+    Refresh,
     Reestablish,
 }
 
@@ -31,14 +32,9 @@ pub fn decide(
     last_handshake: Option<SystemTime>,
     now: SystemTime,
     since_last_reset: Duration,
-    pinned: bool,
 ) -> Action {
     if crate::health::is_fresh(last_handshake, now, MAX_HANDSHAKE_AGE) {
-        if pinned {
-            Action::Nothing
-        } else {
-            Action::Pin
-        }
+        Action::Refresh
     } else if since_last_reset >= RECONNECT_AFTER {
         Action::Reestablish
     } else {
@@ -46,13 +42,13 @@ pub fn decide(
     }
 }
 
-/// Pins the gateway neighbour on eth0 once. Opens and closes its own netlink
-/// connection so a dropped connection cannot wedge the loop.
+/// Refreshes the next hop's neighbour entry on eth0. Opens and closes its own
+/// netlink connection so a dropped connection cannot wedge the loop.
 #[cfg(target_os = "linux")]
-async fn pin_next_hop(gateway: Ipv4Addr) -> Result<bool, String> {
+async fn refresh_next_hop(next_hop: Ipv4Addr) -> Result<bool, String> {
     let (conn, h, _) = rtnetlink::new_connection().map_err(|e| format!("netlink: {e}"))?;
     let task = tokio::spawn(conn);
-    let result = crate::net::pin_neighbour(&h, "eth0", gateway)
+    let result = crate::net::refresh_neighbour(&h, "eth0", next_hop)
         .await
         .map_err(|e| e.to_string());
     task.abort();
@@ -61,11 +57,11 @@ async fn pin_next_hop(gateway: Ipv4Addr) -> Result<bool, String> {
 
 /// Runs the loop until the process exits. `log` receives one line per event.
 #[cfg(target_os = "linux")]
-pub async fn run(cfg: &crate::config::WgConfig, gateway: Ipv4Addr, log: &mut dyn FnMut(&str)) {
+pub async fn run(cfg: &crate::config::WgConfig, next_hop: Ipv4Addr, log: &mut dyn FnMut(&str)) {
     use crate::tunnel::Tunnel as _;
 
     let tunnel = crate::tunnel::KernelTunnel::new("wg0");
-    let mut pinned = false;
+    let mut refreshed_once = false;
     let mut last_reset = std::time::Instant::now();
     let mut ticker = tokio::time::interval(CHECK_INTERVAL);
 
@@ -80,16 +76,20 @@ pub async fn run(cfg: &crate::config::WgConfig, gateway: Ipv4Addr, log: &mut dyn
             }
         };
 
-        match decide(last, SystemTime::now(), last_reset.elapsed(), pinned) {
+        match decide(last, SystemTime::now(), last_reset.elapsed()) {
             Action::Nothing => {}
-            Action::Pin => match pin_next_hop(gateway).await {
+            Action::Refresh => match refresh_next_hop(next_hop).await {
                 Ok(true) => {
-                    pinned = true;
-                    log(&format!("pinned endpoint next hop {gateway}"));
+                    if !refreshed_once {
+                        refreshed_once = true;
+                        log(&format!(
+                            "refreshed endpoint next hop {next_hop} (REACHABLE)"
+                        ));
+                    }
                 }
-                // No usable neighbour entry yet; retry on the next tick.
+                // No usable neighbour entry this tick; try again on the next one.
                 Ok(false) => {}
-                Err(e) => log(&format!("pin next hop failed: {e}")),
+                Err(e) => log(&format!("refresh next hop failed: {e}")),
             },
             Action::Reestablish => {
                 log("handshake stale, re-establishing tunnel");
@@ -112,25 +112,19 @@ mod tests {
     }
 
     #[test]
-    fn fresh_and_unpinned_pins() {
+    fn fresh_handshake_refreshes_every_tick() {
         let n = now();
         let last = Some(n - Duration::from_secs(10));
-        assert_eq!(decide(last, n, Duration::ZERO, false), Action::Pin);
-    }
-
-    #[test]
-    fn fresh_and_pinned_does_nothing() {
-        let n = now();
-        let last = Some(n - Duration::from_secs(10));
-        assert_eq!(decide(last, n, Duration::ZERO, true), Action::Nothing);
+        assert_eq!(decide(last, n, Duration::ZERO), Action::Refresh);
+        assert_eq!(decide(last, n, RECONNECT_AFTER), Action::Refresh);
     }
 
     #[test]
     fn stale_after_reset_interval_reestablishes() {
         let n = now();
         let last = Some(n - MAX_HANDSHAKE_AGE - Duration::from_secs(1));
-        assert_eq!(decide(last, n, RECONNECT_AFTER, true), Action::Reestablish);
-        assert_eq!(decide(None, n, RECONNECT_AFTER, false), Action::Reestablish);
+        assert_eq!(decide(last, n, RECONNECT_AFTER), Action::Reestablish);
+        assert_eq!(decide(None, n, RECONNECT_AFTER), Action::Reestablish);
     }
 
     #[test]
@@ -138,7 +132,7 @@ mod tests {
         let n = now();
         let last = Some(n - MAX_HANDSHAKE_AGE - Duration::from_secs(1));
         let just_under = RECONNECT_AFTER - Duration::from_secs(1);
-        assert_eq!(decide(last, n, just_under, true), Action::Nothing);
-        assert_eq!(decide(None, n, Duration::ZERO, false), Action::Nothing);
+        assert_eq!(decide(last, n, just_under), Action::Nothing);
+        assert_eq!(decide(None, n, Duration::ZERO), Action::Nothing);
     }
 }

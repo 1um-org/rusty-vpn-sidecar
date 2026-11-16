@@ -9,14 +9,20 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::num::NonZeroI32;
 use std::path::Path;
 
-use futures::TryStreamExt;
+use futures::{StreamExt as _, TryStreamExt};
+use rtnetlink::packet_core::{
+    NetlinkHeader, NetlinkMessage, NetlinkPayload, NLM_F_ACK, NLM_F_REQUEST,
+};
 use rtnetlink::packet_route::address::AddressAttribute;
 use rtnetlink::packet_route::neighbour::{
     NeighbourAddress, NeighbourAttribute, NeighbourMessage, NeighbourState,
 };
-use rtnetlink::packet_route::AddressFamily;
-use rtnetlink::packet_route::route::{RouteAddress, RouteAttribute, RouteMessage};
+use rtnetlink::packet_route::neighbour_table::{
+    NeighbourTableAttribute, NeighbourTableHeader, NeighbourTableMessage, NeighbourTableParameter,
+};
+use rtnetlink::packet_route::route::{RouteAddress, RouteAttribute, RouteMessage, RouteScope};
 use rtnetlink::packet_route::rule::RuleAction;
+use rtnetlink::packet_route::{AddressFamily, RouteNetlinkMessage};
 use rtnetlink::{Handle, IpVersion, RouteMessageBuilder};
 
 use crate::config::IpCidr;
@@ -47,7 +53,10 @@ impl fmt::Display for NetError {
 impl std::error::Error for NetError {}
 
 fn nl<E: fmt::Display>(op: &'static str) -> impl FnOnce(E) -> NetError {
-    move |e| NetError::Netlink { op, msg: e.to_string() }
+    move |e| NetError::Netlink {
+        op,
+        msg: e.to_string(),
+    }
 }
 
 /// True when a netlink error is EEXIST (object already present).
@@ -89,18 +98,32 @@ pub async fn add_addresses(
     ifname: &str,
     addrs: &[IpCidr],
 ) -> Result<Vec<IpCidr>, NetError> {
-    let skipped: Vec<IpCidr> = addrs.iter().filter(|a| !a.addr.is_ipv4()).cloned().collect();
+    let skipped: Vec<IpCidr> = addrs
+        .iter()
+        .filter(|a| !a.addr.is_ipv4())
+        .cloned()
+        .collect();
     let v4: Vec<&IpCidr> = addrs.iter().filter(|a| a.addr.is_ipv4()).collect();
     if v4.is_empty() {
         return Ok(skipped);
     }
     let idx = link_index(h, ifname).await?;
     for a in v4 {
-        let r = h.address().add(idx, a.addr, a.prefix).replace().execute().await;
+        let r = h
+            .address()
+            .add(idx, a.addr, a.prefix)
+            .replace()
+            .execute()
+            .await;
         ok_or_exists("address add", r)?;
     }
     Ok(skipped)
 }
+
+/// ARP base reachable time set on eth0. Entries confirmed once stay REACHABLE
+/// for roughly 0.5-1.5 h, so the kernel sends no ARP probe during a tunnel
+/// outage or after the sidecar is killed.
+pub const ARP_BASE_REACHABLE_MS: u64 = 3_600_000;
 
 /// The original IPv4 default gateway from the main table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,7 +137,11 @@ pub struct Gateway {
 pub async fn default_gateway_v4(h: &Handle) -> Result<Option<Gateway>, NetError> {
     let routes: Vec<RouteMessage> = h
         .route()
-        .get(RouteMessageBuilder::<Ipv4Addr>::new().table_id(RT_TABLE_MAIN).build())
+        .get(
+            RouteMessageBuilder::<Ipv4Addr>::new()
+                .table_id(RT_TABLE_MAIN)
+                .build(),
+        )
         .execute()
         .try_collect()
         .await
@@ -150,22 +177,100 @@ fn route_table(r: &RouteMessage) -> u32 {
         .unwrap_or(r.header.table as u32)
 }
 
-/// Host route to the VPN endpoint via the original gateway, so WireGuard's
-/// own UDP keeps leaving by eth0 once the default route moves.
-pub async fn add_endpoint_route(h: &Handle, endpoint: Ipv4Addr, gw: &Gateway) -> Result<(), NetError> {
-    let r = RouteMessageBuilder::<Ipv4Addr>::new()
+/// True when `endpoint` lies inside any of the `(address, prefix)` networks,
+/// i.e. the endpoint is on-link for that interface and needs no gateway.
+pub fn on_link(endpoint: Ipv4Addr, addrs: &[(Ipv4Addr, u8)]) -> bool {
+    addrs.iter().any(|&(addr, prefix)| {
+        let p = u32::from(prefix.min(32));
+        let mask = if p == 0 { 0 } else { u32::MAX << (32 - p) };
+        (u32::from(endpoint) & mask) == (u32::from(addr) & mask)
+    })
+}
+
+/// Host route to the VPN endpoint, so WireGuard's own UDP keeps leaving by
+/// eth0 once the default route moves.
+///
+/// If the endpoint is on-link for the gateway's interface (`gw.oif`), the route
+/// is `endpoint/32` dev eth0, scope link, with no gateway, so the kernel never
+/// needs the gateway's neighbour entry. Otherwise the route goes via `gw.addr`.
+///
+/// Returns the next hop used for the endpoint: the endpoint itself when
+/// on-link, else `gw.addr`.
+pub async fn add_endpoint_route(
+    h: &Handle,
+    endpoint: Ipv4Addr,
+    gw: &Gateway,
+) -> Result<Ipv4Addr, NetError> {
+    let addrs = ipv4_addresses(h, gw.oif).await?;
+    let builder = RouteMessageBuilder::<Ipv4Addr>::new()
         .destination_prefix(endpoint, 32)
-        .gateway(gw.addr)
-        .output_interface(gw.oif)
-        .build();
-    h.route().add(r).replace().execute().await.map_err(nl("endpoint route"))
+        .output_interface(gw.oif);
+    let (route, next_hop) = if on_link(endpoint, &addrs) {
+        (builder.scope(RouteScope::Link).build(), endpoint)
+    } else {
+        (builder.gateway(gw.addr).build(), gw.addr)
+    };
+    h.route()
+        .add(route)
+        .replace()
+        .execute()
+        .await
+        .map_err(nl("endpoint route"))?;
+    Ok(next_hop)
+}
+
+/// Sets the IPv4 ARP base reachable time of `ifname` to `ms` milliseconds over
+/// RTM_SETNEIGHTBL (table `arp_cache`). Used instead of writing /proc/sys,
+/// which is read-only in the container.
+pub async fn set_arp_base_reachable_ms(h: &Handle, ifname: &str, ms: u64) -> Result<(), NetError> {
+    let idx = link_index(h, ifname).await?;
+    let mut header = NeighbourTableHeader::default();
+    header.family = AddressFamily::Inet;
+    let mut msg = NeighbourTableMessage::default();
+    msg.header = header;
+    msg.attributes = vec![
+        NeighbourTableAttribute::Name("arp_cache".into()),
+        NeighbourTableAttribute::Parms(vec![
+            NeighbourTableParameter::Ifindex(idx),
+            NeighbourTableParameter::BaseReachableTime(ms),
+        ]),
+    ];
+    let mut nl_header = NetlinkHeader::default();
+    nl_header.flags = NLM_F_REQUEST | NLM_F_ACK;
+    let mut packet = NetlinkMessage::new(
+        nl_header,
+        NetlinkPayload::InnerMessage(RouteNetlinkMessage::SetNeighbourTable(msg)),
+    );
+    packet.finalize();
+
+    let mut handle = h.clone();
+    let mut replies = std::pin::pin!(handle.request(packet).map_err(nl("arp table request"))?);
+    while let Some(reply) = replies.next().await {
+        if let NetlinkPayload::Error(e) = reply.payload {
+            if let Some(code) = e.code {
+                let err = std::io::Error::from_raw_os_error(code.get().abs());
+                return Err(NetError::Netlink {
+                    op: "arp table set",
+                    msg: err.to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Replaces the main-table default route with one via `ifname`.
 pub async fn set_default_route(h: &Handle, ifname: &str) -> Result<(), NetError> {
     let idx = link_index(h, ifname).await?;
-    let r = RouteMessageBuilder::<Ipv4Addr>::new().output_interface(idx).build();
-    h.route().add(r).replace().execute().await.map_err(nl("default route"))
+    let r = RouteMessageBuilder::<Ipv4Addr>::new()
+        .output_interface(idx)
+        .build();
+    h.route()
+        .add(r)
+        .replace()
+        .execute()
+        .await
+        .map_err(nl("default route"))
 }
 
 /// Replies from `src` leave by the original gateway: a default route in
@@ -182,7 +287,12 @@ pub async fn add_reply_rule(
         .gateway(gw.addr)
         .output_interface(gw.oif)
         .build();
-    h.route().add(r).replace().execute().await.map_err(nl("reply table route"))?;
+    h.route()
+        .add(r)
+        .replace()
+        .execute()
+        .await
+        .map_err(nl("reply table route"))?;
 
     let rule = h
         .rule()
@@ -213,7 +323,10 @@ pub fn write_resolver(path: &Path, dns: &[IpAddr]) -> std::io::Result<()> {
             NetError::NoIpv4Dns.to_string(),
         ));
     }
-    let mut f = std::fs::OpenOptions::new().write(true).truncate(true).open(path)?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)?;
     f.write_all(body.as_bytes())
 }
 
@@ -249,21 +362,22 @@ pub async fn ipv4_rules(
         .map_err(nl("rule dump"))
 }
 
-/// Pins the IPv4 neighbour entry for `ip` on `ifname` as NUD_PERMANENT, keeping
-/// its link-layer address. Used so the endpoint next hop never needs ARP, which
-/// means zero ARP frames in the leak windows while the tunnel comes up.
+/// Re-adds the IPv4 neighbour entry for `ip` on `ifname` as NUD_REACHABLE with
+/// its current link-layer address (replace). The entry stays confirmed, so the
+/// kernel sends no ARP probe for the next hop, yet a gratuitous ARP from a
+/// restarted endpoint (new MAC) can still update it.
 ///
-/// Returns `Ok(true)` when the entry is (now) permanent, and `Ok(false)` when
-/// there is no usable entry (missing, INCOMPLETE, FAILED or no link-layer
-/// address). Never touches the firewall.
-pub async fn pin_neighbour(h: &Handle, ifname: &str, ip: Ipv4Addr) -> Result<bool, NetError> {
+/// Returns `Ok(true)` when the entry was refreshed, and `Ok(false)` when there
+/// is no usable entry (missing, INCOMPLETE, FAILED or no link-layer address).
+/// Never touches the firewall.
+pub async fn refresh_neighbour(h: &Handle, ifname: &str, ip: Ipv4Addr) -> Result<bool, NetError> {
     let idx = link_index(h, ifname).await?;
     let Some(entry) = neighbour_entry(h, idx, ip).await? else {
         return Ok(false);
     };
     match entry.header.state {
-        NeighbourState::Permanent => Ok(true),
-        NeighbourState::Reachable
+        NeighbourState::Permanent
+        | NeighbourState::Reachable
         | NeighbourState::Stale
         | NeighbourState::Delay
         | NeighbourState::Probe => {
@@ -273,11 +387,11 @@ pub async fn pin_neighbour(h: &Handle, ifname: &str, ip: Ipv4Addr) -> Result<boo
             h.neighbours()
                 .add(idx, IpAddr::V4(ip))
                 .link_layer_address(&lla)
-                .state(NeighbourState::Permanent)
+                .state(NeighbourState::Reachable)
                 .replace()
                 .execute()
                 .await
-                .map_err(nl("neighbour pin"))?;
+                .map_err(nl("neighbour refresh"))?;
             Ok(true)
         }
         _ => Ok(false),
@@ -285,7 +399,11 @@ pub async fn pin_neighbour(h: &Handle, ifname: &str, ip: Ipv4Addr) -> Result<boo
 }
 
 /// The IPv4 neighbour entry for `ip` on the interface with index `idx`.
-async fn neighbour_entry(h: &Handle, idx: u32, ip: Ipv4Addr) -> Result<Option<NeighbourMessage>, NetError> {
+async fn neighbour_entry(
+    h: &Handle,
+    idx: u32,
+    ip: Ipv4Addr,
+) -> Result<Option<NeighbourMessage>, NetError> {
     let entries: Vec<NeighbourMessage> = h
         .neighbours()
         .get()
@@ -321,13 +439,39 @@ mod tests {
     }
 
     #[test]
+    fn on_link_inside_prefix() {
+        let addrs = [(Ipv4Addr::new(192, 168, 1, 20), 24)];
+        assert!(on_link(Ipv4Addr::new(192, 168, 1, 1), &addrs));
+        assert!(on_link(Ipv4Addr::new(192, 168, 1, 254), &addrs));
+    }
+
+    #[test]
+    fn on_link_outside_prefix() {
+        let addrs = [(Ipv4Addr::new(192, 168, 1, 20), 24)];
+        assert!(!on_link(Ipv4Addr::new(192, 168, 2, 1), &addrs));
+        assert!(!on_link(Ipv4Addr::new(10, 241, 0, 2), &addrs));
+        assert!(!on_link(Ipv4Addr::new(10, 241, 0, 2), &[]));
+    }
+
+    #[test]
+    fn on_link_slash_32_matches_only_the_address() {
+        let addrs = [(Ipv4Addr::new(10, 0, 0, 5), 32)];
+        assert!(on_link(Ipv4Addr::new(10, 0, 0, 5), &addrs));
+        assert!(!on_link(Ipv4Addr::new(10, 0, 0, 1), &addrs));
+        assert!(!on_link(Ipv4Addr::new(10, 0, 0, 6), &addrs));
+    }
+
+    #[test]
     fn write_resolver_in_place() {
         use std::os::unix::fs::MetadataExt;
         let p = tmp("inplace");
         std::fs::write(&p, "search old\nnameserver 1.1.1.1\n").unwrap();
         let ino = std::fs::metadata(&p).unwrap().ino();
         write_resolver(&p, &[IpAddr::V4("10.232.0.10".parse().unwrap())]).unwrap();
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), "nameserver 10.232.0.10\n");
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            "nameserver 10.232.0.10\n"
+        );
         assert_eq!(std::fs::metadata(&p).unwrap().ino(), ino);
     }
 
