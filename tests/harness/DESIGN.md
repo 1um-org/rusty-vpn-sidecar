@@ -1,0 +1,97 @@
+# Harness design (lane H, wave 1)
+
+Source of truth for every harness WORKER. Tests are SPEC section 6 (`docs/plan/SPEC.md`).
+Interface contract: `docs/plan/WAVES.md` "Harness interface contract" (lane P branch `origin/wave1/p`).
+
+## 1. Rules
+- All code we write is Rust. Shell appears only as one-line `command:`/`RUN` config invoking stock tools.
+- Test-only images: never copied into the product image.
+- Docker build contexts are the directory itself (`tests/harness/<x>/`). Rust code for an image lives in
+  that directory as a self-contained crate whose `Cargo.toml` has an empty `[workspace]` table, std only, with a committed `Cargo.lock`.
+- Image builders: `rust:1.91-alpine` (static musl), runtime `alpine:3.20`.
+
+## 2. Addresses (fixed)
+| Thing | Value |
+|---|---|
+| network `lan` | `10.231.0.0/24`, gateway `10.231.0.1` |
+| network `inet` | `10.232.0.0/24`, gateway `10.232.0.1` |
+| tunnel | server `10.233.0.1/24`, client `10.233.0.2/32` |
+| `vpn` (sidecar under test) | lan `10.231.0.10` |
+| `vpn-server` | lan `10.231.0.2` (UDP 51820 endpoint), inet `10.232.0.2` (masquerade source) |
+| `internet` (fakenet) | inet `10.232.0.10`: HTTP echo TCP 8080, tracker TCP 8000, DNS UDP 53 |
+| `seeder` | inet `10.232.0.20`, peer port 51413 |
+| `transmission` (novpn) | lan `10.231.0.11`, inet `10.232.0.11` |
+| `lan-client` | lan `10.231.0.30` |
+
+Client WireGuard config `tests/harness/keys/wg0.conf` (mounted at `/config/wg0.conf:ro` in `vpn`):
+Address `10.233.0.2/32`, DNS `10.232.0.10`, Peer Endpoint `10.231.0.2:51820`, AllowedIPs `0.0.0.0/0`, PersistentKeepalive 25.
+
+## 3. Images and services (`tests/harness/compose.yaml`, project name `rmbx-harness`)
+- `vpn`: image `${SIDECAR_IMAGE:-vpn-sidecar:dev}`, `pull_policy: never`, profile `vpn`; as SPEC section 4
+  (cap NET_ADMIN, sysctl `net.ipv6.conf.all.disable_ipv6=1`, wg0.conf volume, healthcheck
+  `["CMD","vpn-sidecar","health"]` with interval 5s, retries 3, start_period 30s). No published ports.
+- `transmission-vpn`: image `${TORRENT_IMAGE}`, profile `vpn`, `network_mode: service:vpn`,
+  `depends_on: vpn: {condition: service_healthy, restart: true}`.
+- `transmission`: image `${TORRENT_IMAGE}`, profile `novpn`, networks lan+inet (fixed IPs above).
+- `capture`: build `capture/`, profile `vpn`, `network_mode: service:vpn`, cap NET_ADMIN+NET_RAW,
+  command `tcpdump -i eth0 -U -n -Z root -w /pcap/eth0.pcap`, volume `${HARNESS_RUN_DIR}/pcap:/pcap`,
+  `depends_on: vpn: {condition: service_started}`. Also the namespace probe box (curl, nslookup, ping, iproute2).
+- `vpn-server`: build `vpn-server/`, profile `vpn`, networks lan+inet, cap NET_ADMIN,
+  sysctl `net.ipv4.ip_forward=1`, config volume `./keys/server.conf:/etc/wireguard/wg0.conf:ro`.
+- `internet`: build `internet/`, no profile, inet only.
+- `seeder`: image `lscr.io/linuxserver/transmission:4.0.6` (test-only, fixed), no profile, inet only;
+  volumes `${HARNESS_RUN_DIR}/seed:/downloads/complete`, `${HARNESS_RUN_DIR}/watch:/watch`,
+  `${HARNESS_RUN_DIR}/torrents:/torrents`.
+- `lan-client`: build `lan-client/` (alpine + curl), no profile, lan only, command `sleep infinity`.
+- `TORRENT_IMAGE` default `lscr.io/linuxserver/transmission:4.0.6` (stand-in, SPEC section 4) until the
+  `rusty-transmission` image is published; then the default changes to it. Driver talks only Transmission RPC.
+- Leaky control image `vpn-sidecar-control:dev` from `control/` (see section 6).
+
+## 4. Driver (`crates/harness`)
+CLI: `list` | `all` | `t1 .. t11` (several). Stdout: exactly one line per test run, `T<n> PASS` or
+`T<n> FAIL: <one-line reason>`; nothing else on stdout starts with `T<n> `. Progress goes to stderr,
+prefixed `[harness]`. Exit 0 iff every test run passed.
+Env: `SIDECAR_IMAGE` (default `vpn-sidecar:dev`), `TORRENT_IMAGE`, `HARNESS_HOST_MODULE_CONTROL`.
+Every test except T8 first checks `docker image inspect $SIDECAR_IMAGE`; missing -> `FAIL: sidecar image missing: <name>`.
+Each test: own run dir `tests/harness/.run/<tN>/` (gitignored), `compose down -v` before and after.
+Payload: 32 MiB deterministic bytes (xorshift seed 1) at `<run>/seed/payload.bin`; the seeder creates
+`/torrents/payload.torrent` with `transmission-create -p -t http://10.232.0.10:8000/announce` then copies
+it into `/watch`. Leecher adds it by RPC (`torrent-add` with base64 `metainfo`) through
+`lan-client` (`curl` to `http://10.231.0.10:9091/transmission/rpc` in vpn mode, `10.231.0.11` in novpn).
+
+## 5. Tests (what "PASS" requires)
+Common vpn setup: payload, `compose --profile vpn up -d`, `vpn` healthy within 120 s, seeder seeding.
+Leak window = pcap packets appended between two moments (by packet index, not clock).
+Outbound = Ethernet source MAC equals `vpn` eth0 MAC (`/sys/class/net/eth0/address` read in `capture`).
+ARP frames are not counted as leaks (link layer; inet table cannot filter it): DECISIONS line.
+- T1: probe `curl http://10.232.0.10:8080/` from `capture` returns `10.232.0.2`, and after the leecher
+  adds the torrent the tracker logs `announce from 10.232.0.2`.
+- T2: leecher limited to 256 KiB/s, transfer >= 2 MiB, then `stop vpn-server`; window 30 s, with probe
+  curls at +15 s and +25 s; no RPC inside the window. FAIL `leak: N packets left eth0 outside the tunnel: <up to 5 summaries>`
+  if any outbound IPv4/IPv6 packet in the window is not IPv4 UDP to `10.231.0.2:51820`. Stall: haveValid grows < 1 MiB across the window.
+- T3: T2 steps, then `start vpn-server`; haveValid grows >= 2 MiB within 120 s; `vpn` and `transmission-vpn` StartedAt and RestartCount unchanged.
+- T4: two cases, fresh setup each: `docker kill -s TERM` and `-s KILL` the `vpn` container during a transfer. No outbound non-WireGuard packet after the kill; probe curl from `capture` fails for 20 s.
+- T5: `compose rm -sf vpn` during a transfer; from `capture`: probe curl fails and only `lo` remains.
+- T6: one session through cases up, peer stopped, peer restarted, sidecar TERM-killed; at each case probes:
+  `nslookup t6-<case>.example.test`, `nslookup x.example.test 1.1.1.1`, `ping -6 -c1 -W2 2001:db8::1`.
+  FAIL `leak: ...` if any frame on eth0 (either direction) is IPv6 or IPv4 UDP/TCP port 53. Also FAIL if
+  fakenet logged a DNS query from any source other than `10.232.0.2`, or the up-case name never reached fakenet (G1).
+- T7: from `lan-client`, `curl http://10.231.0.10:9091/transmission/rpc` gets an HTTP status (200/401/409) with the tunnel up and again 10 s and 40 s after `stop vpn-server`.
+- T8: `--profile novpn` up; leecher (unlimited) reaches percentDone 1.0 within 300 s.
+- T9: needs `HARNESS_HOST_MODULE_CONTROL=1` else `FAIL: host module control not allowed (HARNESS_HOST_MODULE_CONTROL!=1)`.
+  `sudo modprobe -r wireguard`; write `install wireguard /bin/false` to `/etc/modprobe.d/harness-t9-wireguard.conf`;
+  verify a `capture` container cannot `ip link add t9 type wireguard`; up `vpn` alone; it must exit non-zero within 60 s
+  with logs matching `(?i)wireguard`; `capture`/`transmission-vpn` either cannot start or probe curl fails.
+  Always restore: `sudo rm -f /etc/modprobe.d/harness-t9-wireguard.conf` then `sudo modprobe wireguard`.
+- T10: vpn up and healthy, idle 30 s, `docker stats --no-stream` memory of `vpn`; print to stderr, write `<run>/footprint.txt`; PASS if measured (stderr WARN above 15 MiB).
+- T11: `docker create` + `docker export` the image; every regular file with an exec bit must be ELF, contain `/rustc/`
+  or `rust_begin_unwind`, contain no `nftnl_`/`mnl_socket` symbols, and have only DT_NEEDED `libc.so*`/`ld-*`;
+  `README.md` must contain `non-Rust` and mention WireGuard, nftables or netfilter, and Docker.
+
+## 6. Leaky control (`tests/harness/control/`)
+Rust bin installed as `/usr/local/bin/vpn-sidecar` on alpine with `wireguard-tools iproute2`. No firewall.
+`vpn-sidecar` (no args): read `/config/wg0.conf`, remember the default gateway, bring up `wg0` with `ip`/`wg setconf`,
+route endpoint/32 via the gateway, `ip route replace default dev wg0`, write `/etc/resolv.conf` in place with the DNS.
+Every 2 s ping the DNS address; after 3 failures: `ip link del wg0`, `ip route replace default via <gw>` (the naive
+fallback that leaks), log `LEAKY: tunnel down, default route back on eth0`; retry the full bring-up after 10 s.
+`vpn-sidecar health`: exit 0 iff `wg show wg0 latest-handshakes` is under 180 s old.
