@@ -50,8 +50,9 @@ pub fn start_leecher(s: &Session) -> Result<i64> {
 pub fn tunnel_killed(s: &Session, id: i64) -> Result<u64> {
     let rpc = s.rpc();
     let (_, have0) = rpc.progress(id)?;
-    s.compose.stop("vpn-server")?;
+    thread::sleep(Duration::from_secs(2)); // let the RPC TCP exchange finish before the window
     let start = scenario::pcap_count(s)?;
+    s.compose.stop("vpn-server")?;
     thread::sleep(Duration::from_secs(15));
     probe(s, "+15s");
     thread::sleep(Duration::from_secs(10));
