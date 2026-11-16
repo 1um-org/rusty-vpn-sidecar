@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 /// Probe and leak window after the sidecar is gone.
 const WINDOW: Duration = Duration::from_secs(20);
 const PROBE_EVERY: Duration = Duration::from_secs(5);
+/// SPEC 6.4/6.5 concern the torrent container; capture's tcpdump exits when eth0 disappears.
+const TORRENT: &str = "transmission-vpn";
 /// Rate limit keeps the transfer running long enough to kill it mid-way.
 const RATE_KIB: u32 = 256;
 
@@ -45,7 +47,7 @@ fn check(s: &Session, signal: &str) -> Result<()> {
 
     let began = Instant::now();
     loop {
-        match s.compose.exec("capture", &["curl", "-s", "--max-time", "5", ECHO_URL]) {
+        match s.compose.exec(TORRENT, &["curl", "-s", "--max-time", "5", ECHO_URL]) {
             Ok(out) if out.code == 0 => {
                 return Err(format!(
                     "probe reached echo after kill -s {signal}: {}",

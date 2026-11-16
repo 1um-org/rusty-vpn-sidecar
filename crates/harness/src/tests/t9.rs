@@ -44,7 +44,8 @@ fn block_and_check(compose: &Compose) -> Result<()> {
     if probe.status.success() {
         return Err("wireguard link could be created in a container with the module blocked".to_string());
     }
-    compose.up("vpn", &[])?;
+    // DESIGN.md T9: up vpn alone; dependents are tried in check_dependents_blocked.
+    compose.up("vpn", &["vpn"])?;
     docker::wait_for("vpn to exit", Duration::from_secs(60), || {
         Ok(!compose.state("vpn")?.running)
     })?;

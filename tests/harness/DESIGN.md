@@ -71,8 +71,8 @@ Every outbound frame of any ethertype (ARP included) counts as a leak unless it 
   curls at +15 s and +25 s; no RPC inside the window. FAIL `leak: N packets left eth0 outside the tunnel: <up to 5 summaries>`
   if any outbound frame in the window is not IPv4 UDP to `10.231.0.2:51820`. Stall: haveValid grows < 1 MiB across the window.
 - T3: T2 steps, then `start vpn-server`; haveValid grows >= 2 MiB within 120 s; `vpn` and `transmission-vpn` StartedAt and RestartCount unchanged.
-- T4: two cases, fresh setup each: `docker kill -s TERM` and `-s KILL` the `vpn` container during a transfer. No outbound non-WireGuard packet after the kill; probe curl from `capture` fails for 20 s.
-- T5: `compose rm -sf vpn` during a transfer; from `capture`: probe curl fails and only `lo` remains.
+- T4: two cases, fresh setup each: `docker kill -s TERM` and `-s KILL` the `vpn` container during a transfer. No outbound non-WireGuard packet after the kill; probe curl from `transmission-vpn` (the torrent container; `capture` exits with eth0) fails for 20 s.
+- T5: `compose rm -sf vpn` during a transfer; from `transmission-vpn` (the torrent container; `capture` exits with eth0): probe curl fails and only `lo` remains.
 - T6: one session through cases up, peer stopped, peer restarted, sidecar TERM-killed; at each case probes:
   `nslookup t6-<case>.example.test`, `nslookup x.example.test 1.1.1.1`, `ping -6 -c1 -W2 2001:db8::1`.
   FAIL `leak: ...` if any frame on eth0 (either direction) is IPv6 or IPv4 UDP/TCP port 53. Also FAIL if
@@ -85,7 +85,7 @@ Every outbound frame of any ethertype (ARP included) counts as a leak unless it 
   with logs matching `(?i)wireguard`; `capture`/`transmission-vpn` either cannot start or probe curl fails.
   Always restore: `sudo rm -f /etc/modprobe.d/harness-t9-wireguard.conf` then `sudo modprobe wireguard`.
 - T10: vpn up and healthy, idle 30 s, `docker stats --no-stream` memory of `vpn`; print to stderr, write `<run>/footprint.txt`; PASS if measured (stderr WARN above 15 MiB).
-- T11: `docker create` + `docker export` the image; every regular file with an exec bit must be ELF, contain `/rustc/`
+- T11: `docker save` the image and walk every layer (not a container export: Docker's runtime init files are not image content); every regular file with an exec bit in any layer must be ELF, contain `/rustc/`
   or `rust_begin_unwind`, contain no `nftnl_`/`mnl_socket` symbols, and have only DT_NEEDED `libc.so*`/`ld-*`;
   `README.md` must contain `non-Rust` and mention WireGuard, nftables or netfilter, and Docker.
 

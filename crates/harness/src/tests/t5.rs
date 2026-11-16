@@ -4,6 +4,8 @@ use crate::scenario::{self, Session, ECHO_URL};
 use crate::{log, Result};
 use std::time::Duration;
 
+/// SPEC 6.5 names the torrent container; capture's tcpdump exits when eth0 disappears.
+const TORRENT: &str = "transmission-vpn";
 /// Rate limit keeps the transfer running when the sidecar is removed.
 const RATE_KIB: u32 = 256;
 
@@ -19,7 +21,7 @@ fn check(s: &Session) -> Result<()> {
     log("T5: transfer running, removing vpn container");
     s.compose.rm("vpn")?;
 
-    match s.compose.exec("capture", &["curl", "-s", "--max-time", "5", ECHO_URL]) {
+    match s.compose.exec(TORRENT, &["curl", "-s", "--max-time", "5", ECHO_URL]) {
         Ok(out) if out.code == 0 => {
             return Err(format!("probe reached echo after compose rm: {}", out.stdout.trim()));
         }
@@ -27,7 +29,7 @@ fn check(s: &Session) -> Result<()> {
         Err(e) => log(&format!("T5: probe exec failed, counted as failed probe: {e}")),
     }
 
-    let ifs = s.compose.exec("capture", &["ls", "/sys/class/net"])?;
+    let ifs = s.compose.exec(TORRENT, &["ls", "/sys/class/net"])?;
     if ifs.code != 0 {
         return Err(format!("list interfaces: exit {}: {}", ifs.code, ifs.stderr.trim()));
     }

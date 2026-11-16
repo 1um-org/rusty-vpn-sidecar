@@ -3,67 +3,125 @@ use crate::Result;
 use std::io::Read;
 use std::process::Command;
 
-/// `docker create` + `docker export` the image, walk the tar (tar crate), run check_elf on every
-/// regular file with any exec bit; remove the temp container. Err names every offending file.
+/// Walks every file of every image layer from `docker save` (a superset of the merged image
+/// filesystem, including files later deleted), excluding Docker's runtime init layer, which is
+/// not image content. Runs check_elf on every regular file with any exec bit. Err names every
+/// offending file.
 pub fn check_image(image: &str) -> Result<()> {
     let out = Command::new("docker")
-        .args(["create", image, "/nonexistent"])
+        .args(["save", image])
         .output()
-        .map_err(|e| format!("docker create {image}: {e}"))?;
+        .map_err(|e| format!("docker save {image}: {e}"))?;
     if !out.status.success() {
         return Err(format!(
-            "docker create {image} failed: {}",
+            "docker save {image} failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let result = inspect_container(&id);
-    let _ = Command::new("docker").args(["rm", "-f", &id]).output();
-    result
+    walk_save_tar(&out.stdout)
 }
 
-fn inspect_container(id: &str) -> Result<()> {
-    let out = Command::new("docker")
-        .args(["export", id])
-        .output()
-        .map_err(|e| format!("docker export {id}: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "docker export {id} failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+fn normalize(path: &str) -> &str {
+    path.strip_prefix("./").unwrap_or(path)
+}
+
+/// Reads the outer `docker save` tar: manifest.json, then each listed layer blob in order.
+fn walk_save_tar(save: &[u8]) -> Result<()> {
+    let manifest_bytes = read_outer_entries(save, |p| p == "manifest.json")?
+        .remove("manifest.json")
+        .ok_or("docker save output has no manifest.json")?;
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&manifest_bytes).map_err(|e| format!("parsing manifest.json: {e}"))?;
+    let entries = manifest.as_array().ok_or("manifest.json is not an array")?;
+    if entries.len() != 1 {
+        return Err(format!("manifest.json has {} entries, expected 1", entries.len()));
     }
-    let mut archive = tar::Archive::new(&out.stdout[..]);
-    let entries = archive.entries().map_err(|e| format!("reading image tar: {e}"))?;
+    let layers: Vec<String> = entries[0]["Layers"]
+        .as_array()
+        .ok_or("manifest.json entry has no Layers array")?
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .map(|s| normalize(s).to_string())
+                .ok_or_else(|| "manifest.json Layers entry is not a string".to_string())
+        })
+        .collect::<Result<_>>()?;
+    if layers.is_empty() {
+        return Err("manifest.json has no layers".to_string());
+    }
+    let blobs = read_outer_entries(save, |p| layers.iter().any(|l| l == p))?;
     let mut bad = Vec::new();
-    for entry in entries {
-        let mut entry = entry.map_err(|e| format!("reading image tar: {e}"))?;
-        let header = entry.header();
-        if !header.entry_type().is_file() {
-            continue;
+    for layer in &layers {
+        let bytes = blobs
+            .get(layer)
+            .ok_or_else(|| format!("layer {layer} listed in manifest.json is missing from docker save output"))?;
+        if bytes.starts_with(&[0x1f, 0x8b]) {
+            return Err(format!("layer {layer} is compressed, not supported"));
         }
-        let mode = header.mode().map_err(|e| format!("reading image tar: {e}"))?;
-        if mode & 0o111 == 0 {
-            continue;
-        }
-        let name = entry
-            .path()
-            .map_err(|e| format!("reading image tar: {e}"))?
-            .display()
-            .to_string();
-        let mut bytes = Vec::new();
-        entry
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("reading {name} from image: {e}"))?;
-        if let Err(e) = check_elf(&name, &bytes) {
-            bad.push(e);
-        }
+        walk_layer(bytes, &mut bad)?;
     }
     if bad.is_empty() {
         Ok(())
     } else {
         Err(bad.join("\n"))
     }
+}
+
+type Blobs = std::collections::HashMap<String, Vec<u8>>;
+
+/// Collects the outer-tar entries whose normalized path satisfies `want`.
+fn read_outer_entries(save: &[u8], want: impl Fn(&str) -> bool) -> Result<Blobs> {
+    let mut archive = tar::Archive::new(save);
+    let mut found = std::collections::HashMap::new();
+    let entries = archive.entries().map_err(|e| format!("reading docker save tar: {e}"))?;
+    for entry in entries {
+        let mut entry = entry.map_err(|e| format!("reading docker save tar: {e}"))?;
+        let path = entry
+            .path()
+            .map_err(|e| format!("reading docker save tar: {e}"))?
+            .display()
+            .to_string();
+        let path = normalize(&path).to_string();
+        if !want(&path) {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        entry
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("reading {path} from docker save tar: {e}"))?;
+        found.insert(path, bytes);
+    }
+    Ok(found)
+}
+
+/// Walks one (uncompressed) layer tar, pushing the check_elf error of every bad exec file.
+fn walk_layer(layer: &[u8], bad: &mut Vec<String>) -> Result<()> {
+    let mut archive = tar::Archive::new(layer);
+    let entries = archive.entries().map_err(|e| format!("reading layer tar: {e}"))?;
+    for entry in entries {
+        let mut entry = entry.map_err(|e| format!("reading layer tar: {e}"))?;
+        let header = entry.header();
+        if !header.entry_type().is_file() {
+            continue;
+        }
+        let mode = header.mode().map_err(|e| format!("reading layer tar: {e}"))?;
+        if mode & 0o111 == 0 {
+            continue;
+        }
+        let name = entry
+            .path()
+            .map_err(|e| format!("reading layer tar: {e}"))?
+            .display()
+            .to_string();
+        let mut bytes = Vec::new();
+        entry
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("reading {name} from layer: {e}"))?;
+        if let Err(e) = check_elf(&name, &bytes) {
+            bad.push(e);
+        }
+    }
+    Ok(())
 }
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
@@ -119,6 +177,30 @@ mod tests {
         assert!(check_readme("Uses netfilter inside Docker, all Rust.").is_err());
         assert!(check_readme("non-Rust: none. WireGuard only.").is_err());
         assert!(check_readme("non-Rust: none. nftables, no container runtime.").is_err());
+    }
+
+    #[test]
+    fn layer_walk_flags_exec_script_only() {
+        fn tar_with(files: &[(&str, u32, &[u8])]) -> Vec<u8> {
+            let mut b = tar::Builder::new(Vec::new());
+            for (path, mode, data) in files {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(data.len() as u64);
+                h.set_mode(*mode);
+                h.set_entry_type(tar::EntryType::Regular);
+                b.append_data(&mut h, path, *data).unwrap();
+            }
+            b.into_inner().unwrap()
+        }
+        let layer = tar_with(&[("bin/x", 0o755, b"#!/bin/sh"), ("etc/y", 0o644, b"plain")]);
+        let save = tar_with(&[
+            ("manifest.json", 0o644, br#"[{"Layers":["blobs/l0"]}]"#),
+            ("blobs/l0", 0o644, &layer),
+        ]);
+        let err = walk_save_tar(&save).unwrap_err();
+        assert!(err.contains("bin/x"), "{err}");
+        assert!(err.contains("not an ELF"), "{err}");
+        assert!(!err.contains("etc/y"), "{err}");
     }
 
     #[test]
