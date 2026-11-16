@@ -1,0 +1,145 @@
+# vpn-sidecar: waves and tasks
+
+For COORDs. Read only your wave's section, plus sections 8 (gotchas) and 9 (rules for all waves). Specification: `docs/plan/SPEC.md` in the repo (project doc `claude/vpn-sidecar-handover.md`). "T1" to "T11" are the tests in SPEC section 6.
+
+This is a starting plan. Tasks and waves may change when a spike or blocker requires it (log one line in `DECISIONS.md` and update this file). The goal and the tests may not.
+
+Each task below is goal / files / acceptance check. COORDs group tasks into WORKERS: same module, same WORKER (max 3 tasks).
+
+## 0. Wave 0: bootstrap and spikes
+
+Step A runs first, alone. Step B spikes then run in parallel. Spike code goes in `spikes/<name>/` (outside the workspace, never shipped); findings go in `docs/spikes/<name>.md` (max 40 lines: question, answer, evidence, recommendation).
+
+**Step A, lane P**
+
+| ID | Goal | Files | Check |
+|---|---|---|---|
+| 0.1 | Confirm the repo exists and is writable. If not: soft block, stop wave. | none | `git push` of an empty branch succeeds |
+| 0.2 | Copy the three project docs into the repo; create `RULEBOOK.md`, `DECISIONS.md`, `handover/` | `docs/plan/*`, root files | Files exist on the default branch |
+| 0.3 | Workspace skeleton: root `Cargo.toml`, empty `crates/vpn-sidecar` (bin) and `crates/harness` (bin), CI workflow running `cargo build` and `cargo test` | root `Cargo.toml`, `crates/*/Cargo.toml`, `crates/*/src/main.rs`, `.github/workflows/ci.yml` | CI run green |
+| 0.4 | If no `LICENSE`: log soft block. Do not add one. | `DECISIONS.md` | Line present |
+
+**Step B, spikes (three COORDs in parallel)**
+
+| ID | Question | Check |
+|---|---|---|
+| S1 firewall | Which of `nf_tables`, `rustables`, `nlink` can build the SPEC section 4 ruleset (inet table, drop policies, iif/oif match, UDP daddr and dport, TCP dport, conntrack state) with no C library and no binary? If none: estimate hand-written netlink. | `cargo tree` shows no `libnftnl`/`libmnl`/`-sys` linking them; builds for `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`; the spike applies the ruleset in a `NET_ADMIN` container and a test-only `nft list ruleset` shows it |
+| S2 wireguard and routes | Which pure-Rust netlink crates create a `wireguard` link, set key/peer/endpoint/allowed-ips, set address, routes and a policy rule, and read the last handshake time? Candidates from memory, unvetted: `rtnetlink` plus `netlink-packet-wireguard`, `wireguard-uapi`, `defguard_wireguard_rs`. | Same linking and target checks as S1; the spike handshakes with a stock WireGuard peer container |
+| S3 CI and host | On the CI runner: is kernel WireGuard present? How can T9 make it absent (see gotcha G4)? Which Compose version is installed, and what is the minimum for `depends_on.restart: true` (believed 2.17, verify)? How to build arm64 (cross-compile to musl, no emulation, is the preferred route)? | Commands and outputs from a real CI run |
+| S4 Docker behaviour | With `network_mode: service:vpn`: is `/etc/resolv.conf` shared, and does an in-place write by the sidecar reach the torrent container (G1, G2)? What happens to the torrent container's interfaces when the sidecar's PID 1 is killed, and when the container is removed (G3)? Does the `disable_ipv6` sysctl apply? | Commands and outputs from a throwaway Compose file |
+
+**Exit:** spike reports merged; crate choices and T9 mechanism logged in `DECISIONS.md`; this file revised where findings contradict it. If S1 or S2 find that only a C library or a port would work: hard stop.
+
+## 1. Wave 1: test harness
+
+No sidecar code yet. Lanes H and P.
+
+Topology (starting point):
+
+- Network `lan`: sidecar `eth0`, the LAN client, the VPN server's outer side.
+- Network `inet`: the VPN server's inner side, the fake internet host. The VPN server masquerades, so the fake internet sees the VPN server's address (T1).
+- Capture: a test-only container in the sidecar's namespace, capturing `eth0` to a pcap file on a shared volume.
+- Transfer for T2, T3, T8: a real torrent, seeded from the fake internet host, rate-limited so it lasts long enough to interrupt. The torrent client is the upstream Transmission image.
+
+| ID | Goal | Files | Check |
+|---|---|---|---|
+| 1.1 | Fake VPN server image (stock WireGuard peer, NAT) and fixed test keys | `tests/harness/vpn-server/**`, `tests/harness/keys/**` | Container starts, interface is up |
+| 1.2 | Fake internet image: seeder, tracker or direct peer, an HTTP endpoint that echoes the source address, a DNS listener that logs queries | `tests/harness/internet/**` | Echo endpoint returns the caller's address |
+| 1.3 | Capture container and LAN client container | `tests/harness/capture/**`, `tests/harness/lan-client/**` | A ping on `eth0` appears in the pcap |
+| 1.4 | Harness Compose file with profiles `vpn`, `novpn`, and a variable for which sidecar image to test | `tests/harness/compose.yaml` | `docker compose config` valid for both profiles |
+| 1.5 | Rust driver: Compose up/down, exec, wait-for, pcap parsing (pure Rust reader), one function per T1..T11, each named and individually runnable | `crates/harness/src/**` | `cargo run -p harness -- list` prints 11 tests |
+| 1.6 | The one command (suggested: `cargo run -p harness -- all`), and CI running it | `.github/workflows/ci.yml` | CI runs it; T8 green; the others fail with "sidecar image missing", not with harness errors |
+| 1.7 | Leaky control: a test-only stock WireGuard client with no firewall, selectable as the "sidecar" image | `tests/harness/control/**` | Against the control: T1 passes, T2 and T6 fail with leaked packets named in the output |
+| 1.8 | Freeze: tag the commit `harness-freeze`; record the red/green matrix | `docs/harness-matrix.md` | Tag exists |
+
+**Exit:** as in the index. From the freeze on, harness assertions change only to fix a harness bug or to tighten, each with a `DECISIONS.md` line.
+
+## 2. Wave 2: sidecar modules in isolation
+
+Lane S split across two COORDs by module directory, lane P in parallel. First, one WORKER creates `src/lib.rs` with the module declarations and the trait signatures, so later tasks do not touch shared files.
+
+| ID | Goal | Files | Check |
+|---|---|---|---|
+| 2.0 | Module skeleton and the `Tunnel` trait (up, down, last handshake) | `crates/vpn-sidecar/src/lib.rs`, empty module files | `cargo check` |
+| 2.1 | WireGuard config parser: Interface (PrivateKey, Address, DNS, MTU), Peer (PublicKey, PresharedKey, Endpoint, AllowedIPs, PersistentKeepalive). Endpoint must be an IP; a hostname is a clear error. Unknown keys are a clear error or a logged skip (decide, log). | `src/config.rs`, `tests/config.rs` | Unit tests including a provider-style sample and each error case |
+| 2.2 | Firewall: build and apply the fixed ruleset from the parsed endpoint, idempotent, no removal function at all | `src/firewall/**` | In a `NET_ADMIN` container: applied twice without error; a test-only `nft list ruleset` matches the expected text; a ping to a non-endpoint address is dropped |
+| 2.3 | Kernel WireGuard tunnel: create `wg0`, set keys and peer, read handshake time; a missing kernel module returns a distinct error | `src/tunnel/**` | Handshake with the wave 1 VPN server container |
+| 2.4 | Address, routes, DNS: `wg0` address, endpoint route via the original gateway, default route via `wg0`, resolver written in place | `src/net/**` | Route table and resolver file match the expected state in a container |
+| 2.5 | Product Dockerfile: static musl build, `FROM scratch`, single binary, exec-form healthcheck | `docker/Dockerfile` | Image builds for amd64; `docker export` lists one executable |
+
+**Exit:** all checks green in CI as ordinary `cargo test` jobs (privileged container where needed).
+
+## 3. Wave 3: wiring, tunnel up
+
+| ID | Goal | Files | Check |
+|---|---|---|---|
+| 3.1 | `main.rs` startup order: kernel check, parse, firewall, tunnel, address/routes/DNS, then the run loop. Any failure after the firewall leaves the firewall in place and exits non-zero. | `crates/vpn-sidecar/src/main.rs` | A log line order test; T1 green |
+| 3.2 | `health` subcommand: exit 0 if the last handshake is under about 3 minutes | `src/health.rs` | Compose marks the service healthy; unhealthy when the peer is stopped |
+| 3.3 | Product `compose.yaml` as in SPEC section 4 | `compose.yaml` | `docker compose config` valid for both profiles |
+| 3.4 | Harness points at the real image | lane H, `tests/harness/compose.yaml` only | T1, T6 (tunnel up), T7 (tunnel up) green in CI |
+
+## 4. Wave 4: failure modes
+
+| ID | Goal | Files | Check |
+|---|---|---|---|
+| 4.1 | Reconnect loop: detect a stale handshake, re-establish, never touch the firewall | `src/run.rs` | T2, T3 green |
+| 4.2 | Signal handling: on SIGTERM/SIGINT exit without removing rules, routes or the interface | `src/run.rs` | T4 green |
+| 4.3 | Container removal behaviour | none expected | T5 green; if not, see G3 |
+| 4.4 | No kernel WireGuard: clear message naming the cause, non-zero exit, firewall already applied | `src/main.rs`, `src/tunnel/**` | T9 green using the mechanism chosen in S3 |
+| 4.5 | T6 and T7 across every case above | lane H, fixes only | T6, T7 green in all cases |
+
+Tasks 4.1, 4.2 and 4.4 touch overlapping files: run 4.1 and 4.2 in one WORKER, 4.4 after.
+
+## 5. Wave 5: boundary, footprint, arm64, README
+
+| ID | Goal | Files | Check |
+|---|---|---|---|
+| 5.1 | T11 check in the harness: list executables in the image, inspect the binary for dynamic links | no new files expected | T11 green |
+| 5.2 | T10: measure idle memory, record the number | `docs/footprint.md` | T10 green; value recorded (budget 15 MB is a suggestion, exceeding it is reported, not hidden) |
+| 5.3 | arm64 image build in CI | `.github/workflows/ci.yml`, `docker/Dockerfile` | Both architectures build in CI |
+| 5.4 | README: config file, the two profiles, the one test command, minimum Compose version, crate choices with reasons, every non-Rust dependency matching SPEC section 3 | `README.md` | A fresh WORKER follows the README from a clean checkout and reaches a green run |
+
+## 6. Wave 6: done gate
+
+One fresh COORD that has seen none of the earlier work.
+
+| ID | Goal | Check |
+|---|---|---|
+| 6.1 | Clean-checkout CI run | All 11 green; link recorded |
+| 6.2 | Test integrity | `git diff harness-freeze..HEAD -- crates/harness tests/harness` reviewed; every assertion change has a `DECISIONS.md` line and none weakens a test |
+| 6.3 | Spec audit | Each SPEC section 6 item and each constraint in the prompt mapped to evidence (test name, CI log line, or file) in `docs/done-audit.md` |
+| 6.4 | Boundary audit | `cargo tree` and the image content against SPEC section 3 |
+
+Any failure reopens the owning wave's lane with a new task; it does not edit the test.
+
+## 7. Test to wave map
+
+| Test | First expected green |
+|---|---|
+| T8 | Wave 1 |
+| T1, T6 (up), T7 (up) | Wave 3 |
+| T2, T3, T4, T5, T9, T6 and T7 (all cases) | Wave 4 |
+| T10, T11 | Wave 5 |
+
+## 8. Gotchas and known design gaps
+
+Not verified; each is a thing to check, not a fact. Items marked **GAP** may need an addition to SPEC section 4: implement the smallest addition, add a test (adding is allowed, weakening is not), log it, and list it in the final report as a soft block for owner confirmation.
+
+- **G1, GAP, DNS through Docker's resolver.** On user-defined networks Docker puts `127.0.0.11` in `resolv.conf`. Queries go over loopback (allowed by the ruleset) and are forwarded by the Docker daemon outside the namespace, so they would not appear on `eth0` and T6 would not see them. The sidecar must replace the resolver before the torrent client starts. Additive check: the fake internet DNS listener sees queries only from the VPN server's address, and the harness host-side sees none.
+- **G2, resolver file.** Write `/etc/resolv.conf` in place; a rename would not reach the container sharing the file.
+- **G3, PID 1.** Killing the sidecar process stops its container. Check what the torrent container keeps (expected: loopback only) and how T4 differs from T5 in practice. Do not add an init shim or `init: true` without reporting: it is non-Rust code in the container.
+- **G4, T9 mechanism.** Creating a `wireguard` link makes the kernel load the module automatically, so the module must be blocked on the host for this test. Do this only on the CI runner, never on a developer host without it being explicit in the README.
+- **G5, `Cargo.lock`.** Shared by all lanes; see the index, section 3.
+- **G6, scratch image.** No shell: healthcheck and entrypoint in exec form only.
+- **G7, conntrack.** "Established replies" for port 9091 needs a conntrack-state match. The chosen firewall crate must support it. A stateless source-port rule is weaker; do not substitute it silently.
+- **G8, GAP, endpoint and reply routing.** With the default route on `wg0`, WireGuard's own UDP still has to leave by `eth0` (route to the endpoint via the original gateway, added before the default is replaced). Separately, replies to web UI clients that are not on the sidecar's own subnet would follow the default route into the tunnel. T7 as specified tests a client on the same network and would pass anyway. Likely fix: a policy rule so replies from the `eth0` address leave by `eth0`. Additive test: a client reaching 9091 through the published port from another network.
+- **G9, IPv6.** The sysctl disables it and the `inet` table drops it; keep both.
+- **G10, harness honesty.** A harness that cannot fail proves nothing. The leaky control (task 1.7) is not optional.
+
+## 9. Rules for all waves
+
+- Tasks are sized for the weakest WORKER: one module, explicit files, a check that is a command with an expected output.
+- A report without evidence is rejected.
+- Nothing in `tests/harness/**` is ever copied into the product image.
+- No agent edits `docs/plan/SPEC.md`.
+- Hard stops and soft blocks: index, section 5.
