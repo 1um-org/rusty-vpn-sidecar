@@ -81,7 +81,7 @@ Every outbound frame of any ethertype (ARP included) counts as a leak unless it 
 - T8: `--profile novpn` up; leecher (unlimited) reaches percentDone 1.0 within 300 s.
 - T9: needs `HARNESS_HOST_MODULE_CONTROL=1` else `FAIL: host module control not allowed (HARNESS_HOST_MODULE_CONTROL!=1)`.
   `sudo modprobe -r wireguard`; write `install wireguard /bin/false` to `/etc/modprobe.d/harness-t9-wireguard.conf`;
-  verify a `capture` container cannot `ip link add t9 type wireguard`; up `vpn` alone; it must exit non-zero within 60 s
+  verify a `capture` container cannot `ip link add t9 type wireguard`; up `vpn` without its dependents, plus `internet` (creates the `inet` bridge netprep needs); `vpn` must exit non-zero within 60 s
   with logs matching `(?i)wireguard`; `capture`/`transmission-vpn` either cannot start or probe curl fails.
   Always restore: `sudo rm -f /etc/modprobe.d/harness-t9-wireguard.conf` then `sudo modprobe wireguard`.
 - T10: vpn up and healthy, idle 30 s, `docker stats --no-stream` memory of `vpn`; print to stderr, write `<run>/footprint.txt`; PASS if measured (stderr WARN above 15 MiB).

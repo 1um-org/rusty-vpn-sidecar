@@ -44,8 +44,10 @@ fn block_and_check(compose: &Compose) -> Result<()> {
     if probe.status.success() {
         return Err("wireguard link could be created in a container with the module blocked".to_string());
     }
-    // DESIGN.md T9: up vpn alone; dependents are tried in check_dependents_blocked.
-    compose.up("vpn", &["vpn"])?;
+    // DESIGN.md T9: up `vpn` without its dependents (tried in check_dependents_blocked), plus `internet`
+    // so the `inet` network (bridge rmbx-inet) exists: netprep disables IPv6 on rmbx-lan and rmbx-inet and
+    // exits 1 if either bridge is missing.
+    compose.up("vpn", &["internet", "vpn"])?;
     docker::wait_for("vpn to exit", Duration::from_secs(60), || {
         Ok(!compose.state("vpn")?.running)
     })?;
