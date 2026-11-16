@@ -1,0 +1,66 @@
+//! Firewall integration tests. They change the network namespace they run in,
+//! so they are `#[ignore]` and must run in a container with NET_ADMIN:
+//!
+//! docker run --rm --cap-add NET_ADMIN -v <repo>:/src -w /src -e CARGO_TARGET_DIR=/tmp/t rust:1-bookworm sh -c 'apt-get update -qq && apt-get install -y -qq libclang-dev nftables iputils-ping >/dev/null && cargo test -p vpn-sidecar --locked -- --include-ignored'
+
+#![cfg(target_os = "linux")]
+
+use std::net::SocketAddr;
+use std::process::Command;
+use std::sync::Mutex;
+
+use vpn_sidecar::firewall::{apply, expected_ruleset, TABLE};
+
+/// The tests share one kernel firewall table, so they must not run concurrently.
+static LOCK: Mutex<()> = Mutex::new(());
+
+/// Test-only: read the live ruleset with the nft binary.
+fn listing() -> String {
+    let out = Command::new("nft")
+        .args(["list", "ruleset"])
+        .output()
+        .expect("run nft (test-only)");
+    assert!(out.status.success(), "nft list ruleset failed");
+    String::from_utf8(out.stdout).expect("utf8")
+}
+
+fn ep(s: &str) -> SocketAddr {
+    s.parse().unwrap()
+}
+
+#[test]
+#[ignore = "needs NET_ADMIN container"]
+fn apply_twice_is_ok_and_matches_expected() {
+    let _g = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let e = ep("10.9.9.9:51820");
+    apply(e).expect("first apply");
+    apply(e).expect("second apply");
+    let out = listing();
+    assert!(out.contains(&format!("table inet {TABLE} {{")), "{out}");
+    assert_eq!(out, expected_ruleset(e));
+}
+
+#[test]
+#[ignore = "needs NET_ADMIN container"]
+fn non_tunnel_traffic_is_dropped() {
+    let _g = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    apply(ep("10.9.9.9:51820")).expect("apply");
+    // Test-only: ping is the probe that must be dropped by the output policy.
+    let status = Command::new("ping")
+        .args(["-c1", "-W1", "10.9.9.8"])
+        .status()
+        .expect("run ping (test-only)");
+    assert!(!status.success(), "ping to 10.9.9.8 should be dropped");
+}
+
+#[test]
+#[ignore = "needs NET_ADMIN container"]
+fn reapply_with_new_endpoint_replaces_rules() {
+    let _g = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    apply(ep("10.9.9.9:51820")).expect("first endpoint");
+    let e2 = ep("10.9.9.7:51999");
+    apply(e2).expect("second endpoint");
+    let out = listing();
+    assert_eq!(out, expected_ruleset(e2));
+    assert!(!out.contains("10.9.9.9"), "old endpoint still present: {out}");
+}

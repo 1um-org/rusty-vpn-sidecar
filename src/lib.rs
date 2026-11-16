@@ -2,5 +2,6 @@
 //! provider over kernel WireGuard, and keeps traffic inside the tunnel.
 
 pub mod config;
+#[cfg(target_os = "linux")] pub mod firewall;
 pub mod net;
 pub mod tunnel;
