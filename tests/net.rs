@@ -1,0 +1,183 @@
+//! Privileged tests for src/net. Run inside a container whose eth0 is on a
+//! docker network (see tests/priv/run.sh).
+
+use std::net::{IpAddr, Ipv4Addr};
+use std::os::unix::fs::MetadataExt;
+
+use futures::TryStreamExt;
+use rtnetlink::packet_route::route::{RouteAddress, RouteAttribute, RouteMessage};
+use rtnetlink::packet_route::rule::{RuleAction, RuleAttribute};
+use rtnetlink::{new_connection, LinkUnspec, LinkWireguard, RouteMessageBuilder};
+use vpn_sidecar::config::IpCidr;
+use vpn_sidecar::net::{self, Gateway};
+
+const WG: &str = "wgnet0";
+const TABLE: u32 = 51821;
+const PRIO: u32 = 100;
+
+async fn setup() -> (rtnetlink::Handle, u32, u32) {
+    let (conn, h, _) = new_connection().expect("netlink");
+    tokio::spawn(conn);
+    let _ = h.link().add(LinkWireguard::new(WG).build()).execute().await;
+    let wg = h
+        .link()
+        .get()
+        .match_name(WG.to_string())
+        .execute()
+        .try_next()
+        .await
+        .unwrap()
+        .expect("wgnet0")
+        .header
+        .index;
+    h.link()
+        .set(LinkUnspec::new_with_index(wg).up().build())
+        .execute()
+        .await
+        .unwrap();
+    let eth0 = h
+        .link()
+        .get()
+        .match_name("eth0".to_string())
+        .execute()
+        .try_next()
+        .await
+        .unwrap()
+        .expect("eth0")
+        .header
+        .index;
+    (h, wg, eth0)
+}
+
+fn route_table(r: &RouteMessage) -> u32 {
+    r.attributes
+        .iter()
+        .find_map(|a| match a {
+            RouteAttribute::Table(t) => Some(*t),
+            _ => None,
+        })
+        .unwrap_or(r.header.table as u32)
+}
+
+fn oif(r: &RouteMessage) -> Option<u32> {
+    r.attributes.iter().find_map(|a| match a {
+        RouteAttribute::Oif(i) => Some(*i),
+        _ => None,
+    })
+}
+
+fn gateway(r: &RouteMessage) -> Option<Ipv4Addr> {
+    r.attributes.iter().find_map(|a| match a {
+        RouteAttribute::Gateway(RouteAddress::Inet(g)) => Some(*g),
+        _ => None,
+    })
+}
+
+fn destination(r: &RouteMessage) -> Option<Ipv4Addr> {
+    r.attributes.iter().find_map(|a| match a {
+        RouteAttribute::Destination(RouteAddress::Inet(d)) => Some(*d),
+        _ => None,
+    })
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "needs a privileged Linux container: tests/priv/run.sh"]
+async fn apply_is_idempotent_and_routes_as_specified() {
+    let (h, wg, eth0) = setup().await;
+    let eth0_ip = net::ipv4_addresses(&h, eth0).await.unwrap()[0].0;
+    let gw: Gateway = net::default_gateway_v4(&h)
+        .await
+        .unwrap()
+        .expect("default gateway");
+    assert_eq!(gw.oif, eth0);
+
+    let addrs = vec![
+        IpCidr { addr: "10.233.0.2".parse().unwrap(), prefix: 32 },
+        IpCidr { addr: "fd00::2".parse().unwrap(), prefix: 128 },
+    ];
+    let endpoint: Ipv4Addr = "10.241.0.2".parse().unwrap();
+    let dns = [IpAddr::V4("10.232.0.10".parse().unwrap())];
+    let resolv = std::path::Path::new("/etc/resolv.conf");
+    let ino_before = std::fs::metadata(resolv).unwrap().ino();
+
+    for _ in 0..2 {
+        let skipped = net::add_addresses(&h, WG, &addrs).await.unwrap();
+        assert_eq!(skipped.len(), 1, "fd00::2 must be skipped");
+        net::add_endpoint_route(&h, endpoint, &gw).await.unwrap();
+        net::set_default_route(&h, WG).await.unwrap();
+        net::add_reply_rule(&h, eth0_ip, &gw, TABLE, PRIO).await.unwrap();
+        net::write_resolver(resolv, &dns).unwrap();
+    }
+
+    // Address on wgnet0: exactly 10.233.0.2/32.
+    assert_eq!(
+        net::ipv4_addresses(&h, wg).await.unwrap(),
+        vec![("10.233.0.2".parse().unwrap(), 32)]
+    );
+
+    // Main table: exactly one IPv4 default, via wgnet0.
+    let main: Vec<RouteMessage> = h
+        .route()
+        .get(RouteMessageBuilder::<Ipv4Addr>::new().table_id(254).build())
+        .execute()
+        .try_collect()
+        .await
+        .unwrap();
+    let defaults: Vec<_> = main
+        .iter()
+        .filter(|r| r.header.destination_prefix_length == 0 && route_table(r) == 254)
+        .collect();
+    assert_eq!(defaults.len(), 1, "exactly one IPv4 default in main");
+    assert_eq!(oif(defaults[0]), Some(wg), "default oif must be wgnet0");
+
+    // Endpoint host route via the original gateway on eth0.
+    let ep = main
+        .iter()
+        .find(|r| r.header.destination_prefix_length == 32 && destination(r) == Some(endpoint))
+        .expect("endpoint route");
+    assert_eq!(gateway(ep), Some(gw.addr));
+    assert_eq!(oif(ep), Some(eth0));
+
+    // Reply table: exactly one default, via the gateway on eth0.
+    let t: Vec<RouteMessage> = h
+        .route()
+        .get(RouteMessageBuilder::<Ipv4Addr>::new().table_id(TABLE).build())
+        .execute()
+        .try_collect()
+        .await
+        .unwrap();
+    let tdef: Vec<_> = t
+        .iter()
+        .filter(|r| r.header.destination_prefix_length == 0 && route_table(r) == TABLE)
+        .collect();
+    assert_eq!(tdef.len(), 1, "exactly one default in table {TABLE}");
+    assert_eq!(gateway(tdef[0]), Some(gw.addr));
+    assert_eq!(oif(tdef[0]), Some(eth0));
+
+    // Policy rule for the eth0 address: one rule, action ToTable.
+    let rules = net::ipv4_rules(&h).await.unwrap();
+    let matching: Vec<_> = rules
+        .iter()
+        .filter(|r| {
+            r.attributes
+                .iter()
+                .any(|a| matches!(a, RuleAttribute::Source(IpAddr::V4(s)) if *s == eth0_ip))
+        })
+        .collect();
+    assert_eq!(matching.len(), 1, "one reply rule, no duplicates");
+    assert!(
+        matches!(matching[0].header.action, RuleAction::ToTable),
+        "rule action must be ToTable"
+    );
+    assert!(matching[0]
+        .attributes
+        .iter()
+        .any(|a| matches!(a, RuleAttribute::Table(tb) if *tb == TABLE)));
+
+    // resolv.conf: exact content, same inode.
+    assert_eq!(
+        std::fs::read_to_string(resolv).unwrap(),
+        "nameserver 10.232.0.10\n"
+    );
+    assert_eq!(std::fs::metadata(resolv).unwrap().ino(), ino_before);
+}
