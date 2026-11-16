@@ -115,8 +115,13 @@ If only an extra nftables table (`arp`/`netdev`) works, that adds to SPEC sectio
 | 4.4 | No kernel WireGuard: clear message naming the cause, non-zero exit, firewall already applied | `src/main.rs`, `src/tunnel/**` | T9 green using the mechanism chosen in S3 |
 | 4.5 | T6 and T7 across every case above | lane H, fixes only | T6, T7 green in all cases |
 | 4.6 | Neighbour pinning: after the first handshake, re-add the `eth0` neighbour of the endpoint's next hop as `NUD_PERMANENT` with the same link-layer address, over rtnetlink (spike 2.S1). Never touches the firewall. | `src/net/**` or a new `src/neigh/**` | T2 and T4 green in CI with zero ARP frames in the leak windows |
+| 4.7 | Fail-closed start: before parsing the config, apply a drop-everything ruleset (the same single `inet` table `vpn_sidecar`, `input`/`output` policy `drop`, loopback only), then, after parsing, replace it atomically (one nft batch) with the endpoint ruleset, before the tunnel comes up. No start path runs without a firewall, including a config parse failure. SPEC section 4 does not forbid it: it keeps the order parse, endpoint ruleset, tunnel; it uses the one `inet` table; the replacement is atomic, so the firewall is never removed or loosened. | `src/startup.rs`, `src/firewall/**` | Order unit test (drop-all, parse, endpoint ruleset, tunnel); privileged test: with a malformed config the `vpn_sidecar` table exists with policy drop; T1 to T8 unchanged |
 
 Tasks 4.1, 4.2 and 4.4 touch overlapping files: run 4.1 and 4.2 in one WORKER, 4.4 after. 4.6 runs before 4.1's T2 check.
+
+Task 4.7 touches `src/startup.rs` like 4.1/4.2: run it in the same WORKER or after them.
+
+Notes from wave 3 (lane S `all` run with the real image, local): T2 and T3 fail with 2 ARP frames each in the leak window (task 4.6, neighbour pinning); T4 fails with "vpn did not stop within 30 s of TERM" (PID 1 has no signal handler; task 4.2); T5 fails with `service "capture" is not running` (task 4.3: check first whether removing the vpn container takes the capture container's namespace with it, see G3; the test is not changed).
 
 ## 5. Wave 5: boundary, footprint, arm64, README
 
@@ -128,6 +133,8 @@ Tasks 4.1, 4.2 and 4.4 touch overlapping files: run 4.1 and 4.2 in one WORKER, 4
 | 5.4 | README: config file, the two profiles, the one test command, minimum Compose version, crate choices with reasons, every non-Rust dependency matching SPEC section 3 | `README.md` | A fresh WORKER follows the README from a clean checkout and reaches a green run |
 
 Note for 5.4: T11 needs a README containing the word `non-Rust` that lists every non-Rust dependency and mentions WireGuard, nftables/netfilter and Docker (T11 also reads `crates/vpn-sidecar/README.md`).
+
+Note for 5.1: T11 currently counts Docker's empty runtime placeholder files (`.dockerenv`, `dev/console`, `etc/hostname`, `etc/hosts`, `etc/resolv.conf`) as non-Rust executables. Before touching the image, examine whether the harness measures a container export instead of the image content (a measurement bug in the harness, then reported to the owner with evidence, as the harness is frozen). The assertion is not weakened.
 
 ## 6. Wave 6: done gate
 
