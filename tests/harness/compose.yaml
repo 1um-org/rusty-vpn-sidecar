@@ -54,6 +54,9 @@ services:
     profiles: [novpn]
     environment:
       <<: *transmission-env
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: 1
+      net.ipv6.conf.default.disable_ipv6: 1
     volumes:
       - ${HARNESS_RUN_DIR:-./.run/manual}/leech:/downloads
     networks:
@@ -84,6 +87,8 @@ services:
     stop_grace_period: 2s
     sysctls:
       net.ipv4.ip_forward: 1
+      net.ipv6.conf.all.disable_ipv6: 1
+      net.ipv6.conf.default.disable_ipv6: 1
     volumes:
       - ./keys/server.conf:/etc/wireguard/wg0.conf:ro
     networks:
@@ -115,6 +120,9 @@ services:
     build: ./lan-client
     image: harness-lan-client
     command: ["sleep", "infinity"]
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: 1
+      net.ipv6.conf.default.disable_ipv6: 1
     networks:
       lan:
         ipv4_address: 10.231.0.30

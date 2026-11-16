@@ -25,8 +25,11 @@ fn body(s: &Session) -> Result<()> {
     thread::sleep(Duration::from_secs(1)); // let tcpdump flush
 
     let pkts = window::read_all(s)?;
-    let leaks = pcap::dns_ipv6_leaks(&pkts);
+    let mut leaks = pcap::dns_ipv6_leaks(&pkts);
     if !leaks.is_empty() {
+        // Sidecar-sourced frames first, so the reason shows what the sidecar itself sent.
+        let mac = scenario::sidecar_mac(s)?;
+        leaks.sort_by_key(|p| p.src_mac() != mac);
         return Err(pcap::describe("IPv6 or port-53 frames on eth0", &leaks));
     }
 
