@@ -4,18 +4,20 @@ Source: CI run https://github.com/1um-org/rusty-mediabox/actions/runs/4393067841
 
 Command: `cargo run -p harness --locked -- all`
 
-| Test | product image `vpn-sidecar:dev` (absent in wave 1) | leaky control `vpn-sidecar-control:dev` (t1 t2 t6 only) |
-|---|---|---|
-| T1 | FAIL: sidecar image missing: vpn-sidecar:dev | PASS |
-| T2 | FAIL: sidecar image missing: vpn-sidecar:dev | FAIL: leak: 11 packets left eth0 outside the tunnel (ARP, IPv4 TCP to 10.232.0.10:8080, ...) |
-| T3 | FAIL: sidecar image missing: vpn-sidecar:dev | not run |
-| T4 | FAIL: sidecar image missing: vpn-sidecar:dev | not run |
-| T5 | FAIL: sidecar image missing: vpn-sidecar:dev | not run |
-| T6 | FAIL: sidecar image missing: vpn-sidecar:dev | FAIL: leak: 4 IPv6 or port-53 frames on eth0 (all IPv4 UDP port 53; zero IPv6 frames) |
-| T7 | FAIL: sidecar image missing: vpn-sidecar:dev | not run |
-| T8 | PASS | not run |
-| T9 | FAIL: sidecar image missing: vpn-sidecar:dev (runs with HARNESS_HOST_MODULE_CONTROL=1; checks the image before touching the module) | not run |
-| T10 | FAIL: sidecar image missing: vpn-sidecar:dev | not run |
-| T11 | FAIL: sidecar image missing: vpn-sidecar:dev | not run |
+| Test | product image `vpn-sidecar:dev` (absent in wave 1) | leaky control `vpn-sidecar-control:dev` (t1 t2 t6 only) | wave 4 local, image from main + sidecar ARP fix (Docker Desktop arm64, 2026-11-16) |
+|---|---|---|---|
+| T1 | FAIL: sidecar image missing: vpn-sidecar:dev | PASS | PASS |
+| T2 | FAIL: sidecar image missing: vpn-sidecar:dev | FAIL: leak: 11 packets left eth0 outside the tunnel (ARP, IPv4 TCP to 10.232.0.10:8080, ...) | PASS (3 of 3 runs, zero ARP in the window) |
+| T3 | FAIL: sidecar image missing: vpn-sidecar:dev | not run | PASS (3 of 3 runs) |
+| T4 | FAIL: sidecar image missing: vpn-sidecar:dev (probe curl runs in `transmission-vpn`, the torrent container, not `capture`: capture's tcpdump exits when eth0 disappears) | not run | PASS (3 of 3) |
+| T5 | FAIL: sidecar image missing: vpn-sidecar:dev (probe curl and interface listing run in `transmission-vpn`, not `capture`; asserts the probe fails and only `lo` remains in the torrent namespace) | not run | PASS (3 of 3) |
+| T6 | FAIL: sidecar image missing: vpn-sidecar:dev | FAIL: leak: 4 IPv6 or port-53 frames on eth0 (all IPv4 UDP port 53; zero IPv6 frames) | PASS (3 of 3) |
+| T7 | FAIL: sidecar image missing: vpn-sidecar:dev | not run | PASS (3 of 3) |
+| T8 | PASS | not run | PASS |
+| T9 | FAIL: sidecar image missing: vpn-sidecar:dev (runs with HARNESS_HOST_MODULE_CONTROL=1; checks the image before touching the module; starts `vpn` alone via `compose up vpn`, then checks its non-zero exit, a clear wireguard error in its logs, and that dependents are blocked) | not run | not run locally (no host module control on Docker Desktop; first real run is the wave 4 gate CI run) |
+| T10 | FAIL: sidecar image missing: vpn-sidecar:dev | not run | PASS |
+| T11 | FAIL: sidecar image missing: vpn-sidecar:dev (image content walked from every layer of `docker save` via manifest.json, not a container export; nothing filtered by name) | not run | FAIL: README does not mention non-Rust (wave 5) |
+
+Wave 4 local runs: one `all` plus `t2 t3 t4 t5 t6 t7` twice; leaky control on the same harness: T1 PASS, T2 FAIL leak (16 packets, TCP and ARP), T6 FAIL leak (18 port-53 frames). CI evidence: see the wave 4 gate run in DECISIONS.md.
 
 From the freeze on, harness assertions change only to fix a harness bug or to tighten, each with a DECISIONS.md line.

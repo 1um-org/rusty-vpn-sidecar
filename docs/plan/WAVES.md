@@ -110,7 +110,7 @@ If only an extra nftables table (`arp`/`netdev`) works, that adds to SPEC sectio
 | ID | Goal | Files | Check |
 |---|---|---|---|
 | 4.1 | Reconnect loop: detect a stale handshake, re-establish, never touch the firewall | `src/run.rs` | T2, T3 green |
-| 4.2 | Signal handling (amended by owner ruling): on SIGTERM/SIGINT delete the `wg0` link over netlink, then exit 0. The firewall table is never removed or loosened (SPEC 4: "Never remove the firewall rules, including on shutdown."); routes via wg0 go with the link. After SIGKILL wg0 may remain (T4 covers it). | `src/run.rs` | T4 and T5 green |
+| 4.2 | Signal handling (amended by owner ruling): on SIGTERM/SIGINT delete the `wg0` link over netlink, then exit 0. The firewall table is never removed or loosened (SPEC 4: "Never remove the firewall rules, including on shutdown."); routes via wg0 go with the link. After SIGKILL wg0 may remain (T4 covers it). | `src/main.rs` | T4 and T5 green |
 | 4.3 | Container removal behaviour | none expected | T5 green; if not, see G3 |
 | 4.4 | No kernel WireGuard: clear message naming the cause, non-zero exit, firewall already applied | `src/main.rs`, `src/tunnel/**` | T9 green using the mechanism chosen in S3 |
 | 4.5 | T6 and T7 across every case above | lane H, fixes only | T6, T7 green in all cases |
@@ -120,6 +120,8 @@ If only an extra nftables table (`arp`/`netdev`) works, that adds to SPEC sectio
 Tasks 4.1, 4.2 and 4.4 touch overlapping files: run 4.1 and 4.2 in one WORKER, 4.4 after. 4.6 runs before 4.1's T2 check.
 
 Task 4.7 touches `src/startup.rs` like 4.1/4.2: run it in the same WORKER or after them.
+
+Plan change at the wave 4 closeout (COORD-17): 2.4's endpoint route is on-link (scope link, no gateway) when the endpoint is inside eth0's prefix, else via the original gateway; 4.6 keeps the next hop's neighbour REACHABLE by re-adding it every tick while the handshake is fresh (not NUD_PERMANENT: a restarted endpoint gets a new MAC and announces it by gratuitous ARP), with eth0's ARP base_reachable_time set to 3600 s over netlink (RTM_SETNEIGHTBL). Cause: routing an on-link endpoint via the Docker gateway made the host send ICMP to the sidecar and ARP-probe it inside the T2/T3 leak windows; the sidecar's ARP reply was the leak.
 
 Notes from wave 3 (lane S `all` run with the real image, local): T2 and T3 fail with 2 ARP frames each in the leak window (task 4.6, neighbour pinning); T4 fails with "vpn did not stop within 30 s of TERM" (PID 1 has no signal handler; task 4.2); T5 fails with `service "capture" is not running` (task 4.3: check first whether removing the vpn container takes the capture container's namespace with it, see G3; the test is not changed).
 
