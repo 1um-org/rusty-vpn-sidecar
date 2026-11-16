@@ -32,6 +32,8 @@ fn check(s: &Session, signal: &str) -> Result<()> {
         .parse()
         .map_err(|e| format!("bad endpoint {ENDPOINT}: {e}"))?;
     start_transfer(s)?;
+    // Let the last RPC exchange on 9091 finish before the window opens.
+    std::thread::sleep(Duration::from_secs(2));
     // Leak window starts at the packet index read just before the kill is sent.
     let pcap_path = s.compose.run_dir.join("pcap").join("eth0.pcap");
     let start = pcap::read_packets(&pcap_path)?.len();
