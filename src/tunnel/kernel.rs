@@ -79,8 +79,10 @@ impl KernelTunnel {
         Self { ifname: ifname.into() }
     }
 
-    /// Applies the WireGuard device config (private key, single peer) over generic netlink.
-    fn apply_wg(&self, cfg: &WgConfig) -> Result<(), TunnelError> {
+    /// Applies the WireGuard device config (private key, single peer) over
+    /// generic netlink. Only the WireGuard device is set; the link is neither
+    /// deleted nor re-created, so routes and rules stay in place.
+    pub fn reapply(&self, cfg: &WgConfig) -> Result<(), TunnelError> {
         let peer_pub = &cfg.peer.public_key.0;
         let endpoint = cfg.peer.endpoint;
         let allowed: Vec<AllowedIp> = cfg
@@ -133,7 +135,7 @@ impl Tunnel for KernelTunnel {
                 .map_err(nl_err)?;
         }
 
-        self.apply_wg(cfg)?;
+        self.reapply(cfg)?;
 
         h.link()
             .set(LinkUnspec::new_with_index(idx).up().build())

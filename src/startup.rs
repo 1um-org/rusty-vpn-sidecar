@@ -1,6 +1,7 @@
-//! Startup sequence: parse the config, apply the kill-switch firewall, bring
-//! up the tunnel, then set addresses, routes and DNS. The order is fixed, and
-//! a failed step stops the sequence. Nothing here removes the firewall.
+//! Startup sequence: apply a drop-all kill-switch first, then read and parse
+//! the config, apply the endpoint ruleset, bring up the tunnel, then set
+//! addresses, routes and DNS. The order is fixed, and a failed step stops the
+//! sequence. Nothing here removes the firewall.
 
 use crate::config::{parse, WgConfig};
 
@@ -8,6 +9,8 @@ use crate::config::{parse, WgConfig};
 /// use a fake that records calls.
 #[allow(async_fn_in_trait)]
 pub trait Steps {
+    async fn drop_all(&mut self) -> Result<(), String>;
+    async fn read_config(&mut self) -> Result<String, String>;
     async fn firewall(&mut self, cfg: &WgConfig) -> Result<(), String>;
     async fn tunnel_up(&mut self, cfg: &WgConfig) -> Result<(), String>;
     async fn net_setup(&mut self, cfg: &WgConfig) -> Result<(), String>;
@@ -21,13 +24,25 @@ fn fail(log: &mut dyn FnMut(&str), msg: String) -> String {
 
 /// Runs the startup sequence. Logs one line before each step and
 /// "startup complete" at the end. On the first error, logs it and returns it.
+/// The drop-all ruleset is applied before anything else, so a failure at any
+/// later step leaves all traffic blocked.
 pub async fn startup<S: Steps>(
     steps: &mut S,
-    config_text: &str,
     log: &mut dyn FnMut(&str),
 ) -> Result<WgConfig, String> {
+    log("apply drop-all firewall");
+    if let Err(e) = steps.drop_all().await {
+        return Err(fail(log, e));
+    }
+
+    log("read config");
+    let config_text = match steps.read_config().await {
+        Ok(t) => t,
+        Err(e) => return Err(fail(log, e)),
+    };
+
     log("parse config");
-    let cfg = match parse(config_text) {
+    let cfg = match parse(&config_text) {
         Ok(cfg) => cfg,
         Err(e) => return Err(fail(log, format!("config: {e}"))),
     };
@@ -54,18 +69,38 @@ pub async fn startup<S: Steps>(
 /// The real steps, driven over netlink and the kernel firewall API.
 #[cfg(target_os = "linux")]
 pub struct LinuxSteps {
+    config_path: std::path::PathBuf,
     tunnel: crate::tunnel::KernelTunnel,
+    gateway: Option<std::net::Ipv4Addr>,
 }
 
 #[cfg(target_os = "linux")]
 impl LinuxSteps {
-    pub fn new() -> Self {
-        Self { tunnel: crate::tunnel::KernelTunnel::new("wg0") }
+    pub fn new(config_path: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            config_path: config_path.into(),
+            tunnel: crate::tunnel::KernelTunnel::new("wg0"),
+            gateway: None,
+        }
+    }
+
+    /// The original IPv4 default gateway, saved by `net_setup`.
+    pub fn gateway(&self) -> Option<std::net::Ipv4Addr> {
+        self.gateway
     }
 }
 
 #[cfg(target_os = "linux")]
 impl Steps for LinuxSteps {
+    async fn drop_all(&mut self) -> Result<(), String> {
+        crate::firewall::apply_drop_all().map_err(|e| e.to_string())
+    }
+
+    async fn read_config(&mut self) -> Result<String, String> {
+        std::fs::read_to_string(&self.config_path)
+            .map_err(|e| format!("read {}: {e}", self.config_path.display()))
+    }
+
     async fn firewall(&mut self, cfg: &WgConfig) -> Result<(), String> {
         crate::firewall::apply(cfg.peer.endpoint).map_err(|e| e.to_string())
     }
@@ -76,12 +111,12 @@ impl Steps for LinuxSteps {
     }
 
     async fn net_setup(&mut self, cfg: &WgConfig) -> Result<(), String> {
-        use std::net::SocketAddr;
+        use std::net::{Ipv4Addr, SocketAddr};
         use std::path::Path;
 
         let (conn, h, _) = rtnetlink::new_connection().map_err(|e| format!("netlink: {e}"))?;
         let task = tokio::spawn(conn);
-        let result = async {
+        let result: Result<Ipv4Addr, String> = async {
             // The gateway must be read before the default route is replaced.
             let gw = crate::net::default_gateway_v4(&h)
                 .await
@@ -101,11 +136,12 @@ impl Steps for LinuxSteps {
                 .map_err(|e| e.to_string())?;
             crate::net::write_resolver(Path::new("/etc/resolv.conf"), &cfg.interface.dns)
                 .map_err(|e| format!("resolv.conf: {e}"))?;
-            Ok(())
+            Ok(gw.addr)
         }
         .await;
         task.abort();
-        result
+        self.gateway = Some(result?);
+        Ok(())
     }
 }
 
@@ -130,13 +166,23 @@ mod tests {
     }
 
     /// Records every step call; `fail` names the step that returns an error.
+    /// `text` is what the `read` step returns.
     #[derive(Default)]
     struct Fake {
         calls: Vec<&'static str>,
         fail: Option<&'static str>,
+        text: String,
     }
 
     impl Fake {
+        fn good() -> Self {
+            Fake { text: config_text(), ..Default::default() }
+        }
+
+        fn failing(step: &'static str) -> Self {
+            Fake { fail: Some(step), ..Fake::good() }
+        }
+
         fn step(&mut self, name: &'static str) -> Result<(), String> {
             self.calls.push(name);
             if self.fail == Some(name) {
@@ -148,6 +194,13 @@ mod tests {
     }
 
     impl Steps for Fake {
+        async fn drop_all(&mut self) -> Result<(), String> {
+            self.step("drop_all")
+        }
+        async fn read_config(&mut self) -> Result<String, String> {
+            self.step("read")?;
+            Ok(self.text.clone())
+        }
         async fn firewall(&mut self, _cfg: &WgConfig) -> Result<(), String> {
             self.step("firewall")
         }
@@ -160,23 +213,25 @@ mod tests {
     }
 
     /// Runs startup and returns the result and every logged line.
-    async fn run(steps: &mut Fake, text: &str) -> (Result<WgConfig, String>, Vec<String>) {
+    async fn run(steps: &mut Fake) -> (Result<WgConfig, String>, Vec<String>) {
         let mut logs = Vec::new();
         let mut log = |l: &str| logs.push(l.to_string());
-        let res = startup(steps, text, &mut log).await;
+        let res = startup(steps, &mut log).await;
         drop(log);
         (res, logs)
     }
 
     #[tokio::test]
     async fn success_runs_steps_in_order() {
-        let mut steps = Fake::default();
-        let (res, logs) = run(&mut steps, &config_text()).await;
+        let mut steps = Fake::good();
+        let (res, logs) = run(&mut steps).await;
         assert!(res.is_ok(), "{res:?}");
-        assert_eq!(steps.calls, vec!["firewall", "tunnel", "net"]);
+        assert_eq!(steps.calls, vec!["drop_all", "read", "firewall", "tunnel", "net"]);
         assert_eq!(
             logs,
             vec![
+                "apply drop-all firewall",
+                "read config",
                 "parse config",
                 "apply firewall",
                 "tunnel up",
@@ -188,20 +243,37 @@ mod tests {
 
     #[tokio::test]
     async fn tunnel_failure_stops_before_net() {
-        let mut steps = Fake { fail: Some("tunnel"), ..Default::default() };
-        let (res, logs) = run(&mut steps, &config_text()).await;
+        let mut steps = Fake::failing("tunnel");
+        let (res, logs) = run(&mut steps).await;
         assert_eq!(res.unwrap_err(), "tunnel failed");
-        assert_eq!(steps.calls, vec!["firewall", "tunnel"]);
+        assert_eq!(steps.calls, vec!["drop_all", "read", "firewall", "tunnel"]);
         assert_eq!(logs.last().map(String::as_str), Some("tunnel failed"));
         assert!(!logs.iter().any(|l| l == "startup complete"));
     }
 
     #[tokio::test]
-    async fn bad_config_never_touches_firewall() {
-        let mut steps = Fake::default();
-        let (res, logs) = run(&mut steps, "[Interface]\nnonsense").await;
+    async fn bad_config_stops_after_read_and_never_applies_endpoint_rules() {
+        let mut steps = Fake { text: "[Interface]\nnonsense".into(), ..Default::default() };
+        let (res, logs) = run(&mut steps).await;
         assert!(res.is_err());
-        assert!(steps.calls.is_empty());
-        assert_eq!(logs.first().map(String::as_str), Some("parse config"));
+        assert_eq!(steps.calls, vec!["drop_all", "read"]);
+        assert_eq!(logs.first().map(String::as_str), Some("apply drop-all firewall"));
+    }
+
+    #[tokio::test]
+    async fn unreadable_config_runs_drop_all_then_errors() {
+        let mut steps = Fake::failing("read");
+        let (res, _logs) = run(&mut steps).await;
+        assert_eq!(res.unwrap_err(), "read failed");
+        assert_eq!(steps.calls, vec!["drop_all", "read"]);
+    }
+
+    #[tokio::test]
+    async fn drop_all_failure_stops_everything() {
+        let mut steps = Fake::failing("drop_all");
+        let (res, logs) = run(&mut steps).await;
+        assert_eq!(res.unwrap_err(), "drop_all failed");
+        assert_eq!(steps.calls, vec!["drop_all"]);
+        assert_eq!(logs.last().map(String::as_str), Some("drop_all failed"));
     }
 }

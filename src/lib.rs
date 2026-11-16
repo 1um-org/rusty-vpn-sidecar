@@ -5,5 +5,6 @@ pub mod config;
 pub mod health;
 #[cfg(target_os = "linux")] pub mod firewall;
 pub mod net;
+pub mod run;
 pub mod startup;
 pub mod tunnel;
