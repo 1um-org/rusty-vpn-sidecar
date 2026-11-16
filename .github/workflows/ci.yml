@@ -26,6 +26,8 @@ jobs:
       EXPECT_MISSING_IMAGE: "T1 T2 T3 T4 T5 T6 T7 T9 T10 T11"
     steps:
       - uses: actions/checkout@v4
+      - name: Check passwordless sudo for T9 host module control
+        run: sudo -n true
       - name: Run all tests (the one command)
         run: |
           set +e

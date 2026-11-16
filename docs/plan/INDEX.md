@@ -50,6 +50,7 @@ Each lane works on its own branch per wave. One WORKER merges at wave end. `Carg
 | 4 | Failure modes | S, H (fixes only) | Tests 2, 3, 4, 5, 9 green; 6 and 7 green in every case | 2, 3, 4, 5, 6, 7, 9 |
 | 5 | Boundary, footprint, arm64, README | P, S | Tests 10, 11 green; amd64 and arm64 images build in CI; README complete | 10, 11 |
 | 6 | Done gate | one fresh verifier COORD | Clean-checkout CI run all green; independent check of each section 6 item against CI evidence; no test weakened since the wave 1 freeze | all |
+| 7 | Repo split (starts only after the wave 6 done gate) | P | Section 6 tests pass in CI in `1um-org/rusty-vpn-sidecar` from a clean checkout with one command; rusty-mediabox has no sidecar source; the three project docs point to the new repo; report what moved and what did not | all (in the new repo) |
 
 A wave starts only when the previous gate is met, except where `WAVES.md` marks tasks as independent.
 

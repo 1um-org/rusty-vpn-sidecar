@@ -1,6 +1,6 @@
 # vpn-sidecar: waves and tasks
 
-For COORDs. Read only your wave's section, plus sections 8 (gotchas) and 9 (rules for all waves). Specification: `docs/plan/SPEC.md` in the repo (project doc `claude/vpn-sidecar-handover.md`). "T1" to "T11" are the tests in SPEC section 6.
+For COORDs. Read only your wave's section, plus sections 9 (gotchas) and 10 (rules for all waves). Specification: `docs/plan/SPEC.md` in the repo (project doc `claude/vpn-sidecar-handover.md`). "T1" to "T11" are the tests in SPEC section 6.
 
 This is a starting plan. Tasks and waves may change when a spike or blocker requires it (log one line in `DECISIONS.md` and update this file). The goal and the tests may not.
 
@@ -130,7 +130,21 @@ One fresh COORD that has seen none of the earlier work.
 
 Any failure reopens the owning wave's lane with a new task; it does not edit the test.
 
-## 7. Test to wave map
+## 7. Wave 7: repo split
+
+Starts only after the wave 6 done gate is met (all SPEC section 6 tests green in CI, README complete), not before. Human decision, 2026-11-16 (`DECISIONS.md`). Waves 1 to 6 are unchanged by it.
+
+| ID | Goal | Files | Check |
+|---|---|---|---|
+| 7.1 | Move the sidecar to https://github.com/1um-org/rusty-vpn-sidecar keeping git history, crate at the repo root. If the repo does not exist and cannot be created: stop and ask the human. | `crates/vpn-sidecar/**` (new repo root) | `git log` in the new repo shows the sidecar's history; `cargo build --locked` at the root |
+| 7.2 | Move the test harness and CI with it, no behaviour changes | `crates/harness/**`, `tests/harness/**`, `.github/workflows/ci.yml` | The one command runs all section 6 tests green in CI in the new repo |
+| 7.3 | Remove `crates/vpn-sidecar` from rusty-mediabox; leave a Compose file there that uses the sidecar image | `compose.yaml`, root `Cargo.toml` | `docker compose config` valid; no sidecar source left in rusty-mediabox |
+| 7.4 | Update repo name and paths in the three project docs (not repo files): `claude/vpn-sidecar-handover.md`, `claude/vpn-sidecar-plan.md`, `claude/vpn-sidecar-waves.md` | the three project docs | Each names `1um-org/rusty-vpn-sidecar` and its paths |
+| 7.5 | No licence file is added | none | No `LICENSE*` file in the new repo |
+
+**Exit:** section 6 tests pass in CI in `rusty-vpn-sidecar` from a clean checkout with one command; rusty-mediabox has no sidecar source; the three project docs point to the new repo; the report lists what moved and what did not.
+
+## 8. Test to wave map
 
 | Test | First expected green |
 |---|---|
@@ -139,7 +153,7 @@ Any failure reopens the owning wave's lane with a new task; it does not edit the
 | T2, T3, T4, T5, T9, T6 and T7 (all cases) | Wave 4 |
 | T10, T11 | Wave 5 |
 
-## 8. Gotchas and known design gaps
+## 9. Gotchas and known design gaps
 
 Not verified; each is a thing to check, not a fact. Items marked **GAP** may need an addition to SPEC section 4: implement the smallest addition, add a test (adding is allowed, weakening is not), log it, and list it in the final report as a soft block for owner confirmation.
 
@@ -154,7 +168,7 @@ Not verified; each is a thing to check, not a fact. Items marked **GAP** may nee
 - **G9, IPv6.** The sysctl disables it and the `inet` table drops it; keep both.
 - **G10, harness honesty.** A harness that cannot fail proves nothing. The leaky control (task 1.7) is not optional.
 
-## 9. Rules for all waves
+## 10. Rules for all waves
 
 - Tasks are sized for the weakest WORKER: one module, explicit files, a check that is a command with an expected output.
 - A report without evidence is rejected.
