@@ -48,7 +48,7 @@ Topology (starting point):
 - Network `lan`: sidecar `eth0`, the LAN client, the VPN server's outer side.
 - Network `inet`: the VPN server's inner side, the fake internet host. The VPN server masquerades, so the fake internet sees the VPN server's address (T1).
 - Capture: a test-only container in the sidecar's namespace, capturing `eth0` to a pcap file on a shared volume.
-- Transfer for T2, T3, T8: a real torrent, seeded from the fake internet host, rate-limited so it lasts long enough to interrupt. The torrent client is the upstream Transmission image.
+- Transfer for T2, T3, T8: a real torrent, seeded from the fake internet host, rate-limited so it lasts long enough to interrupt. The torrent client is the upstream Transmission image. (Now `rusty-transmission`; see the contract below.)
 
 | ID | Goal | Files | Check |
 |---|---|---|---|
@@ -62,6 +62,15 @@ Topology (starting point):
 | 1.8 | Freeze: tag the commit `harness-freeze`; record the red/green matrix | `docs/harness-matrix.md` | Tag exists |
 
 **Exit:** as in the index. From the freeze on, harness assertions change only to fix a harness bug or to tighten, each with a `DECISIONS.md` line.
+
+**Harness interface contract (fixed by lane P, wave 1):**
+- The one command: `cargo run -p harness --locked -- all` (runs T1..T11). Subsets: `cargo run -p harness --locked -- t1 t2 t6`. `list` prints the 11 tests.
+- Output: one line per test, exactly `T<n> PASS` or `T<n> FAIL: <reason>`; exit 0 iff every test run passes.
+- Env `SIDECAR_IMAGE` selects the sidecar image under test; default `vpn-sidecar:dev` (product image, built from `docker/Dockerfile` from wave 2). If the image does not exist, every test that needs it fails with a reason containing `sidecar image missing`.
+- Leaky control image: `docker build -t vpn-sidecar-control:dev tests/harness/control`. T2 and T6 failures against it contain `leak` and name the leaked packets.
+- T9: env `HARNESS_HOST_MODULE_CONTROL=1` (set only in CI) allows the harness to unload and block the wireguard module (`modprobe -r wireguard`, `install wireguard /bin/false` in `/etc/modprobe.d`) for T9 and restore it afterwards. Without it T9 fails with a reason saying host module control is not allowed; it is never skipped.
+- CI (`.github/workflows/ci.yml`): job `harness` runs the one command and checks the per-wave expectation lists `EXPECT_PASS` / `EXPECT_MISSING_IMAGE`; job `leaky-control` checks T1 pass, T2 and T6 fail with `leak`. Ids only ever move into `EXPECT_PASS`.
+- Torrent client: `rusty-transmission` (human, 2026-11-16), used as its upstream image, never modified.
 
 ## 2. Wave 2: sidecar modules in isolation
 

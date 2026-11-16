@@ -13,3 +13,112 @@ jobs:
         run: cargo build --workspace --locked
       - name: Test
         run: cargo test --workspace --locked
+
+  harness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      SIDECAR_IMAGE: vpn-sidecar:dev
+      HARNESS_HOST_MODULE_CONTROL: "1"
+      # EXPECT_* only records the current wave's state; later waves move ids into
+      # EXPECT_PASS; never remove an id from EXPECT_PASS.
+      EXPECT_PASS: "T8"
+      EXPECT_MISSING_IMAGE: "T1 T2 T3 T4 T5 T6 T7 T9 T10 T11"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run all tests (the one command)
+        run: |
+          set +e
+          set -o pipefail
+          cargo run -p harness --locked -- all 2>&1 | tee harness-all.txt
+          echo $? > harness-exit-code.txt
+          exit 0
+      - name: Check wave expectations
+        run: |
+          fail=0
+          code=$(cat harness-exit-code.txt)
+          out=harness-all.txt
+          for id in $EXPECT_PASS; do
+            if ! grep -qE "^${id} PASS$" "$out"; then
+              echo "::error::${id} is in EXPECT_PASS but no line '${id} PASS' in harness output"
+              fail=1
+            fi
+          done
+          for id in $EXPECT_MISSING_IMAGE; do
+            if ! grep -qE "^${id} FAIL: .*sidecar image missing" "$out"; then
+              echo "::error::${id} is in EXPECT_MISSING_IMAGE but no line '${id} FAIL: ... sidecar image missing' in harness output"
+              fail=1
+            fi
+          done
+          for n in $(seq 1 11); do
+            count=$(grep -cE "^T${n} (PASS|FAIL:)" "$out" || true)
+            if [ "$count" != "1" ]; then
+              echo "::error::T${n} must appear exactly once in harness output, found ${count}"
+              fail=1
+            fi
+          done
+          all_listed=1
+          for n in $(seq 1 11); do
+            case " $EXPECT_PASS " in
+              *" T${n} "*) ;;
+              *) all_listed=0 ;;
+            esac
+          done
+          if [ "$all_listed" = "1" ] && [ "$code" != "0" ]; then
+            echo "::error::EXPECT_PASS lists all 11 tests but harness exit code is ${code} (expected 0)"
+            fail=1
+          fi
+          if [ "$fail" = "1" ]; then
+            echo "Wave expectation check FAILED"
+            exit 1
+          fi
+          echo "Wave expectation check passed (harness exit code ${code})"
+      - name: Upload harness output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: harness-all
+          path: harness-all.txt
+
+  leaky-control:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      SIDECAR_IMAGE: vpn-sidecar-control:dev
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build leaky control image
+        run: docker build -t vpn-sidecar-control:dev tests/harness/control
+      - name: Run control tests (must detect leaks)
+        run: |
+          set +e
+          set -o pipefail
+          cargo run -p harness --locked -- t1 t2 t6 2>&1 | tee control.txt
+          exit 0
+      - name: Check control detects leaks
+        run: |
+          fail=0
+          out=control.txt
+          if ! grep -qE "^T1 PASS$" "$out"; then
+            echo "::error::control: expected 'T1 PASS'"
+            fail=1
+          fi
+          if ! grep -qE "^T2 FAIL: .*leak" "$out"; then
+            echo "::error::control: expected 'T2 FAIL: ... leak'"
+            fail=1
+          fi
+          if ! grep -qE "^T6 FAIL: .*leak" "$out"; then
+            echo "::error::control: expected 'T6 FAIL: ... leak'"
+            fail=1
+          fi
+          if [ "$fail" = "1" ]; then
+            echo "Leaky control check FAILED"
+            exit 1
+          fi
+          echo "Leaky control check passed"
+      - name: Upload control output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: control
+          path: control.txt
