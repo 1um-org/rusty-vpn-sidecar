@@ -224,8 +224,9 @@ pub async fn add_endpoint_route(
 /// which is read-only in the container.
 pub async fn set_arp_base_reachable_ms(h: &Handle, ifname: &str, ms: u64) -> Result<(), NetError> {
     let idx = link_index(h, ifname).await?;
-    let mut header = NeighbourTableHeader::default();
-    header.family = AddressFamily::Inet;
+    let header = NeighbourTableHeader {
+        family: AddressFamily::Inet,
+    };
     let mut msg = NeighbourTableMessage::default();
     msg.header = header;
     msg.attributes = vec![

@@ -51,13 +51,13 @@ fn begin(batch: &mut Batch, table: &Table) -> (Chain, Chain) {
 
     let input = Chain::new(table)
         .with_name("input")
-        .with_hook(Hook::new(HookClass::In, 0.into()))
+        .with_hook(Hook::new(HookClass::In, 0))
         .with_policy(ChainPolicy::Drop)
         .with_type(ChainType::Filter)
         .add_to_batch(batch);
     let output = Chain::new(table)
         .with_name("output")
-        .with_hook(Hook::new(HookClass::Out, 0.into()))
+        .with_hook(Hook::new(HookClass::Out, 0))
         .with_policy(ChainPolicy::Drop)
         .with_type(ChainType::Filter)
         .add_to_batch(batch);
