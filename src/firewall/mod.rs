@@ -39,31 +39,71 @@ impl fmt::Display for FirewallError {
 
 impl std::error::Error for FirewallError {}
 
+/// Adds the table and its `input` and `output` drop-policy chains to `batch`.
+///
+/// Add, delete, add in one batch: the kernel commits it atomically, so the old
+/// table is replaced and never absent. The leading add guarantees the table
+/// exists for the delete on a fresh host.
+fn begin(batch: &mut Batch, table: &Table) -> (Chain, Chain) {
+    batch.add(table, MsgType::Add);
+    batch.add(table, MsgType::Del);
+    batch.add(table, MsgType::Add);
+
+    let input = Chain::new(table)
+        .with_name("input")
+        .with_hook(Hook::new(HookClass::In, 0.into()))
+        .with_policy(ChainPolicy::Drop)
+        .with_type(ChainType::Filter)
+        .add_to_batch(batch);
+    let output = Chain::new(table)
+        .with_name("output")
+        .with_hook(Hook::new(HookClass::Out, 0.into()))
+        .with_policy(ChainPolicy::Drop)
+        .with_type(ChainType::Filter)
+        .add_to_batch(batch);
+    (input, output)
+}
+
+/// Replaces the table with a drop-everything ruleset: both chains drop, and
+/// only loopback is accepted. Applied before the config is read, so nothing
+/// leaves or enters the namespace until `apply(endpoint)` runs. That later call
+/// replaces it atomically in one batch.
+pub fn apply_drop_all() -> Result<(), FirewallError> {
+    let mut batch = Batch::new();
+    let table = Table::new(ProtocolFamily::Inet).with_name(TABLE);
+    let (input, output) = begin(&mut batch, &table);
+
+    add(&input, &mut batch, |r| r.iiface("lo"))?;
+    add(&output, &mut batch, |r| r.oiface("lo"))?;
+
+    batch
+        .send()
+        .map_err(|e| FirewallError::Netlink(format!("{e:?}")))
+}
+
+/// The ruleset `nft list ruleset` prints for the table after `apply_drop_all()`.
+pub fn expected_drop_all_ruleset() -> String {
+    format!(
+        "table inet {TABLE} {{\n\
+         \tchain input {{\n\
+         \t\ttype filter hook input priority filter; policy drop;\n\
+         \t\tiifname \"lo\" accept\n\
+         \t}}\n\
+         \n\
+         \tchain output {{\n\
+         \t\ttype filter hook output priority filter; policy drop;\n\
+         \t\toifname \"lo\" accept\n\
+         \t}}\n\
+         }}\n"
+    )
+}
+
 /// Replace the kill-switch ruleset so that only `endpoint` (the VPN peer, UDP)
 /// and the wg0 tunnel carry traffic, plus loopback and RPC on eth0.
 pub fn apply(endpoint: SocketAddr) -> Result<(), FirewallError> {
     let mut batch = Batch::new();
     let table = Table::new(ProtocolFamily::Inet).with_name(TABLE);
-
-    // Add, delete, add in one batch: the kernel commits it atomically, so the
-    // old table is replaced and never absent. The leading add guarantees the
-    // table exists for the delete on a fresh host.
-    batch.add(&table, MsgType::Add);
-    batch.add(&table, MsgType::Del);
-    batch.add(&table, MsgType::Add);
-
-    let input = Chain::new(&table)
-        .with_name("input")
-        .with_hook(Hook::new(HookClass::In, 0.into()))
-        .with_policy(ChainPolicy::Drop)
-        .with_type(ChainType::Filter)
-        .add_to_batch(&mut batch);
-    let output = Chain::new(&table)
-        .with_name("output")
-        .with_hook(Hook::new(HookClass::Out, 0.into()))
-        .with_policy(ChainPolicy::Drop)
-        .with_type(ChainType::Filter)
-        .add_to_batch(&mut batch);
+    let (input, output) = begin(&mut batch, &table);
 
     let ip = endpoint.ip();
     let port = endpoint.port();

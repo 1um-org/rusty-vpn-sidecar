@@ -3,10 +3,15 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::unix::fs::MetadataExt;
+use std::time::Duration;
 
 use futures::TryStreamExt;
+use rtnetlink::packet_route::neighbour::{
+    NeighbourAddress, NeighbourAttribute, NeighbourMessage, NeighbourState,
+};
 use rtnetlink::packet_route::route::{RouteAddress, RouteAttribute, RouteMessage};
 use rtnetlink::packet_route::rule::{RuleAction, RuleAttribute};
+use rtnetlink::packet_route::AddressFamily;
 use rtnetlink::{new_connection, LinkUnspec, LinkWireguard, RouteMessageBuilder};
 use vpn_sidecar::config::IpCidr;
 use vpn_sidecar::net::{self, Gateway};
@@ -180,4 +185,62 @@ async fn apply_is_idempotent_and_routes_as_specified() {
         "nameserver 10.232.0.10\n"
     );
     assert_eq!(std::fs::metadata(resolv).unwrap().ino(), ino_before);
+}
+
+/// IPv4 neighbour entry for `ip` on interface index `idx`, from a netlink dump.
+async fn neighbour(h: &rtnetlink::Handle, idx: u32, ip: Ipv4Addr) -> Option<NeighbourMessage> {
+    let all: Vec<NeighbourMessage> = h
+        .neighbours()
+        .get()
+        .set_address_family(AddressFamily::Inet)
+        .execute()
+        .try_collect()
+        .await
+        .unwrap();
+    all.into_iter().find(|m| {
+        m.header.ifindex == idx
+            && m.attributes
+                .iter()
+                .any(|a| matches!(a, NeighbourAttribute::Destination(NeighbourAddress::Inet(d)) if *d == ip))
+    })
+}
+
+fn lladdr(m: &NeighbourMessage) -> Option<Vec<u8>> {
+    m.attributes.iter().find_map(|a| match a {
+        NeighbourAttribute::LinkLayerAddress(b) => Some(b.clone()),
+        _ => None,
+    })
+}
+
+/// Sorts before `apply_is_idempotent_and_routes_as_specified`, which moves the
+/// default route off eth0 (libtest runs tests in name order), so the gateway is
+/// still the default gateway here.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "needs a privileged Linux container: cargo run -p priv-runner --locked -- net"]
+async fn a_gateway_neighbour_is_pinned_permanent_with_same_mac() {
+    let (h, _wg, eth0) = setup().await;
+    let gw: Gateway = net::default_gateway_v4(&h)
+        .await
+        .unwrap()
+        .expect("default gateway");
+    assert_eq!(gw.oif, eth0);
+
+    // Any datagram to the gateway makes the kernel ARP for it.
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    sock.send_to(b"arp", (gw.addr, 9)).unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+
+    let before = neighbour(&h, eth0, gw.addr).await.expect("gateway neighbour");
+    let mac = lladdr(&before).expect("gateway link-layer address");
+
+    assert!(net::pin_neighbour(&h, "eth0", gw.addr).await.unwrap());
+    let after = neighbour(&h, eth0, gw.addr).await.expect("gateway neighbour after pin");
+    assert_eq!(after.header.state, NeighbourState::Permanent);
+    assert_eq!(lladdr(&after), Some(mac.clone()));
+
+    // Already permanent: still Ok(true), entry unchanged.
+    assert!(net::pin_neighbour(&h, "eth0", gw.addr).await.unwrap());
+    let again = neighbour(&h, eth0, gw.addr).await.expect("gateway neighbour");
+    assert_eq!(again.header.state, NeighbourState::Permanent);
+    assert_eq!(lladdr(&again), Some(mac));
 }

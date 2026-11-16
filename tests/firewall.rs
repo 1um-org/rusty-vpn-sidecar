@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use std::process::Command;
 use std::sync::Mutex;
 
-use vpn_sidecar::firewall::{apply, expected_ruleset, TABLE};
+use vpn_sidecar::firewall::{apply, apply_drop_all, expected_drop_all_ruleset, expected_ruleset, TABLE};
 
 /// The tests share one kernel firewall table, so they must not run concurrently.
 static LOCK: Mutex<()> = Mutex::new(());
@@ -63,4 +63,16 @@ fn reapply_with_new_endpoint_replaces_rules() {
     let out = listing();
     assert_eq!(out, expected_ruleset(e2));
     assert!(!out.contains("10.9.9.9"), "old endpoint still present: {out}");
+}
+
+#[test]
+#[ignore = "needs NET_ADMIN container"]
+fn drop_all_twice_then_apply_replaces_it() {
+    let _g = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    apply_drop_all().expect("first drop-all");
+    apply_drop_all().expect("second drop-all");
+    assert_eq!(listing(), expected_drop_all_ruleset());
+    let e = ep("10.9.9.9:51820");
+    apply(e).expect("apply after drop-all");
+    assert_eq!(listing(), expected_ruleset(e));
 }

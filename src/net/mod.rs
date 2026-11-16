@@ -11,6 +11,10 @@ use std::path::Path;
 
 use futures::TryStreamExt;
 use rtnetlink::packet_route::address::AddressAttribute;
+use rtnetlink::packet_route::neighbour::{
+    NeighbourAddress, NeighbourAttribute, NeighbourMessage, NeighbourState,
+};
+use rtnetlink::packet_route::AddressFamily;
 use rtnetlink::packet_route::route::{RouteAddress, RouteAttribute, RouteMessage};
 use rtnetlink::packet_route::rule::RuleAction;
 use rtnetlink::{Handle, IpVersion, RouteMessageBuilder};
@@ -243,6 +247,67 @@ pub async fn ipv4_rules(
         .try_collect()
         .await
         .map_err(nl("rule dump"))
+}
+
+/// Pins the IPv4 neighbour entry for `ip` on `ifname` as NUD_PERMANENT, keeping
+/// its link-layer address. Used so the endpoint next hop never needs ARP, which
+/// means zero ARP frames in the leak windows while the tunnel comes up.
+///
+/// Returns `Ok(true)` when the entry is (now) permanent, and `Ok(false)` when
+/// there is no usable entry (missing, INCOMPLETE, FAILED or no link-layer
+/// address). Never touches the firewall.
+pub async fn pin_neighbour(h: &Handle, ifname: &str, ip: Ipv4Addr) -> Result<bool, NetError> {
+    let idx = link_index(h, ifname).await?;
+    let Some(entry) = neighbour_entry(h, idx, ip).await? else {
+        return Ok(false);
+    };
+    match entry.header.state {
+        NeighbourState::Permanent => Ok(true),
+        NeighbourState::Reachable
+        | NeighbourState::Stale
+        | NeighbourState::Delay
+        | NeighbourState::Probe => {
+            let Some(lla) = link_layer_address(&entry) else {
+                return Ok(false);
+            };
+            h.neighbours()
+                .add(idx, IpAddr::V4(ip))
+                .link_layer_address(&lla)
+                .state(NeighbourState::Permanent)
+                .replace()
+                .execute()
+                .await
+                .map_err(nl("neighbour pin"))?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// The IPv4 neighbour entry for `ip` on the interface with index `idx`.
+async fn neighbour_entry(h: &Handle, idx: u32, ip: Ipv4Addr) -> Result<Option<NeighbourMessage>, NetError> {
+    let entries: Vec<NeighbourMessage> = h
+        .neighbours()
+        .get()
+        .set_address_family(AddressFamily::Inet)
+        .execute()
+        .try_collect()
+        .await
+        .map_err(nl("neighbour dump"))?;
+    Ok(entries.into_iter().find(|m| {
+        m.header.ifindex == idx
+            && m.attributes
+                .iter()
+                .any(|a| matches!(a, NeighbourAttribute::Destination(NeighbourAddress::Inet(d)) if *d == ip))
+    }))
+}
+
+/// The link-layer address attribute of a neighbour entry, if present.
+fn link_layer_address(m: &NeighbourMessage) -> Option<Vec<u8>> {
+    m.attributes.iter().find_map(|a| match a {
+        NeighbourAttribute::LinkLayerAddress(b) => Some(b.clone()),
+        _ => None,
+    })
 }
 
 #[cfg(test)]
