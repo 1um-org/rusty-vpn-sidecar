@@ -90,6 +90,12 @@ If only an extra nftables table (`arp`/`netdev`) works, that adds to SPEC sectio
 
 **Exit:** all checks green in CI as ordinary `cargo test` jobs (privileged container where needed).
 
+**Wave 2 results (2026-11-16, COORD-10):** gate met, CI run 43936672992 on 554127d (build-test, priv-tests, harness, leaky-control, image amd64/arm64 all success). Privileged module tests run with `cargo run -p priv-runner --locked -- priv_smoke tunnel net firewall` (crate `crates/priv-runner`, test-only image `crates/priv-runner/Dockerfile`; CI job `priv-tests`). The firewall target runs on Docker's default bridge because the embedded DNS of user-defined networks adds a `table ip nat` to the container. Consequences for later waves:
+- 3.1: call `firewall::apply(endpoint)` before the tunnel; read `net::default_gateway_v4` before `net::set_default_route`; endpoint route before the default route. `net::add_reply_rule` (G8) stays unwired until the human confirms (BLOCK NEED HUMAN INPUT, 2026-11-16).
+- 3.4: the harness job builds `vpn-sidecar:dev` from `docker/Dockerfile` and moves T1, T6, T7 into `EXPECT_PASS` in the same commit.
+- 4.6 (new): neighbour pinning for zero ARP (spike 2.S1).
+- 5.3: arm64 image build in CI already done in wave 2 (job `image`); wave 5 only re-checks it.
+
 ## 3. Wave 3: wiring, tunnel up
 
 | ID | Goal | Files | Check |
@@ -108,8 +114,9 @@ If only an extra nftables table (`arp`/`netdev`) works, that adds to SPEC sectio
 | 4.3 | Container removal behaviour | none expected | T5 green; if not, see G3 |
 | 4.4 | No kernel WireGuard: clear message naming the cause, non-zero exit, firewall already applied | `src/main.rs`, `src/tunnel/**` | T9 green using the mechanism chosen in S3 |
 | 4.5 | T6 and T7 across every case above | lane H, fixes only | T6, T7 green in all cases |
+| 4.6 | Neighbour pinning: after the first handshake, re-add the `eth0` neighbour of the endpoint's next hop as `NUD_PERMANENT` with the same link-layer address, over rtnetlink (spike 2.S1). Never touches the firewall. | `src/net/**` or a new `src/neigh/**` | T2 and T4 green in CI with zero ARP frames in the leak windows |
 
-Tasks 4.1, 4.2 and 4.4 touch overlapping files: run 4.1 and 4.2 in one WORKER, 4.4 after.
+Tasks 4.1, 4.2 and 4.4 touch overlapping files: run 4.1 and 4.2 in one WORKER, 4.4 after. 4.6 runs before 4.1's T2 check.
 
 ## 5. Wave 5: boundary, footprint, arm64, README
 
