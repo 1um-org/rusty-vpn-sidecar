@@ -180,11 +180,17 @@ fn route_table(r: &RouteMessage) -> u32 {
 /// True when `endpoint` lies inside any of the `(address, prefix)` networks,
 /// i.e. the endpoint is on-link for that interface and needs no gateway.
 pub fn on_link(endpoint: Ipv4Addr, addrs: &[(Ipv4Addr, u8)]) -> bool {
-    addrs.iter().any(|&(addr, prefix)| {
-        let p = u32::from(prefix.min(32));
-        let mask = if p == 0 { 0 } else { u32::MAX << (32 - p) };
-        (u32::from(endpoint) & mask) == (u32::from(addr) & mask)
-    })
+    addrs
+        .iter()
+        .any(|&(addr, prefix)| network_v4(endpoint, prefix) == network_v4(addr, prefix))
+}
+
+/// The network address of `addr/prefix` (host bits cleared). A prefix above 32
+/// is treated as 32, and /0 is the whole IPv4 space (0.0.0.0).
+pub fn network_v4(addr: Ipv4Addr, prefix: u8) -> Ipv4Addr {
+    let p = u32::from(prefix.min(32));
+    let mask = if p == 0 { 0 } else { u32::MAX << (32 - p) };
+    Ipv4Addr::from(u32::from(addr) & mask)
 }
 
 /// Host route to the VPN endpoint, so WireGuard's own UDP keeps leaving by
@@ -274,22 +280,53 @@ pub async fn set_default_route(h: &Handle, ifname: &str) -> Result<(), NetError>
         .map_err(nl("default route"))
 }
 
-/// Replies from `src` leave by the original gateway: a default route in
-/// `table` via gw, and a policy rule `from src/32 lookup table`.
+/// Routing table that holds the replies to connections arriving on eth0.
+pub const REPLY_TABLE: u32 = 51821;
+
+/// Priority of the reply policy rule. It must be below 32766 (the main table's
+/// rule), so replies from eth0's address are looked up in `REPLY_TABLE` first.
+pub const REPLY_RULE_PRIORITY: u32 = 100;
+
+/// Replies from `src` leave by eth0 through the original gateway, never wg0.
+///
+/// `table` gets two routes: the eth0 subnet (`network_v4(src, prefix)/prefix`)
+/// as a link-scope route on `gw.oif`, and a default via `gw.addr` on `gw.oif`.
+/// The policy rule `from src/32 lookup table` is added at `priority`.
+///
+/// Both routes are needed. With only the default, same-subnet clients would be
+/// sent via the gateway, and so would an on-link endpoint, which WireGuard can
+/// reach on eth0 while it caches eth0's source address.
+///
+/// `prefix` is the prefix length of `src` on eth0. Idempotent: routes are
+/// replaced, and EEXIST on the rule counts as success.
 pub async fn add_reply_rule(
     h: &Handle,
     src: Ipv4Addr,
+    prefix: u8,
     gw: &Gateway,
     table: u32,
     priority: u32,
 ) -> Result<(), NetError> {
-    let r = RouteMessageBuilder::<Ipv4Addr>::new()
+    let subnet = RouteMessageBuilder::<Ipv4Addr>::new()
+        .destination_prefix(network_v4(src, prefix), prefix)
+        .output_interface(gw.oif)
+        .scope(RouteScope::Link)
+        .table_id(table)
+        .build();
+    h.route()
+        .add(subnet)
+        .replace()
+        .execute()
+        .await
+        .map_err(nl("reply table subnet route"))?;
+
+    let default = RouteMessageBuilder::<Ipv4Addr>::new()
         .table_id(table)
         .gateway(gw.addr)
         .output_interface(gw.oif)
         .build();
     h.route()
-        .add(r)
+        .add(default)
         .replace()
         .execute()
         .await
@@ -452,6 +489,31 @@ mod tests {
         assert!(!on_link(Ipv4Addr::new(192, 168, 2, 1), &addrs));
         assert!(!on_link(Ipv4Addr::new(10, 241, 0, 2), &addrs));
         assert!(!on_link(Ipv4Addr::new(10, 241, 0, 2), &[]));
+    }
+
+    #[test]
+    fn network_v4_masks_host_bits() {
+        let a = Ipv4Addr::new(172, 18, 0, 5);
+        assert_eq!(network_v4(a, 24), Ipv4Addr::new(172, 18, 0, 0));
+        assert_eq!(network_v4(a, 16), Ipv4Addr::new(172, 18, 0, 0));
+        assert_eq!(
+            network_v4(Ipv4Addr::new(172, 18, 99, 5), 16),
+            Ipv4Addr::new(172, 18, 0, 0)
+        );
+    }
+
+    #[test]
+    fn network_v4_slash_32_is_the_address() {
+        let a = Ipv4Addr::new(10, 0, 0, 5);
+        assert_eq!(network_v4(a, 32), a);
+    }
+
+    #[test]
+    fn network_v4_slash_0_is_everything() {
+        assert_eq!(
+            network_v4(Ipv4Addr::new(192, 168, 1, 20), 0),
+            Ipv4Addr::UNSPECIFIED
+        );
     }
 
     #[test]

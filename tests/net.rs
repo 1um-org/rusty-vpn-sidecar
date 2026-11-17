@@ -10,15 +10,13 @@ use rtnetlink::packet_route::neighbour::{
     NeighbourAddress, NeighbourAttribute, NeighbourMessage, NeighbourState,
 };
 use rtnetlink::packet_route::route::{RouteAddress, RouteAttribute, RouteMessage, RouteScope};
-use rtnetlink::packet_route::rule::{RuleAction, RuleAttribute};
+use rtnetlink::packet_route::rule::{RuleAction, RuleAttribute, RuleMessage};
 use rtnetlink::packet_route::AddressFamily;
 use rtnetlink::{new_connection, LinkUnspec, LinkWireguard, RouteMessageBuilder};
 use vpn_sidecar::config::IpCidr;
-use vpn_sidecar::net::{self, Gateway};
+use vpn_sidecar::net::{self, Gateway, REPLY_RULE_PRIORITY, REPLY_TABLE};
 
 const WG: &str = "wgnet0";
-const TABLE: u32 = 51821;
-const PRIO: u32 = 100;
 
 async fn setup() -> (rtnetlink::Handle, u32, u32) {
     let (conn, h, _) = new_connection().expect("netlink");
@@ -89,7 +87,7 @@ fn destination(r: &RouteMessage) -> Option<Ipv4Addr> {
 #[ignore = "needs a privileged Linux container: cargo run -p priv-runner --locked -- net"]
 async fn apply_is_idempotent_and_routes_as_specified() {
     let (h, wg, eth0) = setup().await;
-    let eth0_ip = net::ipv4_addresses(&h, eth0).await.unwrap()[0].0;
+    let (eth0_ip, eth0_prefix) = net::ipv4_addresses(&h, eth0).await.unwrap()[0];
     let gw: Gateway = net::default_gateway_v4(&h)
         .await
         .unwrap()
@@ -111,7 +109,16 @@ async fn apply_is_idempotent_and_routes_as_specified() {
         let next_hop = net::add_endpoint_route(&h, endpoint, &gw).await.unwrap();
         assert_eq!(next_hop, endpoint, "endpoint is on eth0's prefix, so it is on-link");
         net::set_default_route(&h, WG).await.unwrap();
-        net::add_reply_rule(&h, eth0_ip, &gw, TABLE, PRIO).await.unwrap();
+        net::add_reply_rule(
+            &h,
+            eth0_ip,
+            eth0_prefix,
+            &gw,
+            REPLY_TABLE,
+            REPLY_RULE_PRIORITY,
+        )
+        .await
+        .unwrap();
         net::write_resolver(resolv, &dns).unwrap();
     }
 
@@ -147,31 +154,10 @@ async fn apply_is_idempotent_and_routes_as_specified() {
     assert_eq!(ep.header.scope, RouteScope::Link);
 
     // Reply table: exactly one default, via the gateway on eth0.
-    let t: Vec<RouteMessage> = h
-        .route()
-        .get(RouteMessageBuilder::<Ipv4Addr>::new().table_id(TABLE).build())
-        .execute()
-        .try_collect()
-        .await
-        .unwrap();
-    let tdef: Vec<_> = t
-        .iter()
-        .filter(|r| r.header.destination_prefix_length == 0 && route_table(r) == TABLE)
-        .collect();
-    assert_eq!(tdef.len(), 1, "exactly one default in table {TABLE}");
-    assert_eq!(gateway(tdef[0]), Some(gw.addr));
-    assert_eq!(oif(tdef[0]), Some(eth0));
+    check_reply_table(&h, eth0, eth0_ip, eth0_prefix, &gw).await;
 
-    // Policy rule for the eth0 address: one rule, action ToTable.
-    let rules = net::ipv4_rules(&h).await.unwrap();
-    let matching: Vec<_> = rules
-        .iter()
-        .filter(|r| {
-            r.attributes
-                .iter()
-                .any(|a| matches!(a, RuleAttribute::Source(IpAddr::V4(s)) if *s == eth0_ip))
-        })
-        .collect();
+    // Policy rule for the eth0 address: one rule, action ToTable, priority.
+    let matching = reply_rules(&h, eth0_ip).await;
     assert_eq!(matching.len(), 1, "one reply rule, no duplicates");
     assert!(
         matches!(matching[0].header.action, RuleAction::ToTable),
@@ -180,7 +166,21 @@ async fn apply_is_idempotent_and_routes_as_specified() {
     assert!(matching[0]
         .attributes
         .iter()
-        .any(|a| matches!(a, RuleAttribute::Table(tb) if *tb == TABLE)));
+        .any(|a| matches!(a, RuleAttribute::Table(tb) if *tb == REPLY_TABLE)));
+    assert!(matching[0]
+        .attributes
+        .iter()
+        .any(|a| matches!(a, RuleAttribute::Priority(p) if *p == REPLY_RULE_PRIORITY)));
+
+    // The reply rule and table do not depend on wg0: deleting wgnet0 keeps them.
+    h.link().del(wg).execute().await.unwrap();
+    let after_del = reply_rules(&h, eth0_ip).await;
+    assert_eq!(after_del.len(), 1, "reply rule survives wg0 deletion");
+    assert!(after_del[0]
+        .attributes
+        .iter()
+        .any(|a| matches!(a, RuleAttribute::Priority(p) if *p == REPLY_RULE_PRIORITY)));
+    check_reply_table(&h, eth0, eth0_ip, eth0_prefix, &gw).await;
 
     // resolv.conf: exact content, same inode.
     assert_eq!(
@@ -188,6 +188,59 @@ async fn apply_is_idempotent_and_routes_as_specified() {
         "nameserver 10.232.0.10\n"
     );
     assert_eq!(std::fs::metadata(resolv).unwrap().ino(), ino_before);
+}
+
+/// IPv4 policy rules whose source is `src`.
+async fn reply_rules(h: &rtnetlink::Handle, src: Ipv4Addr) -> Vec<RuleMessage> {
+    net::ipv4_rules(h)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| {
+            r.attributes
+                .iter()
+                .any(|a| matches!(a, RuleAttribute::Source(IpAddr::V4(s)) if *s == src))
+        })
+        .collect()
+}
+
+/// Checks the reply table: exactly one default via the gateway on eth0, and
+/// exactly one link-scope route for eth0's network on eth0.
+async fn check_reply_table(
+    h: &rtnetlink::Handle,
+    eth0: u32,
+    eth0_ip: Ipv4Addr,
+    eth0_prefix: u8,
+    gw: &Gateway,
+) {
+    let t: Vec<RouteMessage> = h
+        .route()
+        .get(RouteMessageBuilder::<Ipv4Addr>::new().table_id(REPLY_TABLE).build())
+        .execute()
+        .try_collect()
+        .await
+        .unwrap();
+    let tdef: Vec<_> = t
+        .iter()
+        .filter(|r| r.header.destination_prefix_length == 0 && route_table(r) == REPLY_TABLE)
+        .collect();
+    assert_eq!(tdef.len(), 1, "exactly one default in table {REPLY_TABLE}");
+    assert_eq!(gateway(tdef[0]), Some(gw.addr));
+    assert_eq!(oif(tdef[0]), Some(eth0));
+
+    let net_addr = net::network_v4(eth0_ip, eth0_prefix);
+    let subnet: Vec<_> = t
+        .iter()
+        .filter(|r| {
+            r.header.destination_prefix_length == eth0_prefix
+                && route_table(r) == REPLY_TABLE
+                && destination(r) == Some(net_addr)
+        })
+        .collect();
+    assert_eq!(subnet.len(), 1, "exactly one link route for {net_addr}/{eth0_prefix}");
+    assert_eq!(oif(subnet[0]), Some(eth0));
+    assert_eq!(subnet[0].header.scope, RouteScope::Link);
+    assert_eq!(gateway(subnet[0]), None);
 }
 
 /// IPv4 neighbour entry for `ip` on interface index `idx`, from a netlink dump.

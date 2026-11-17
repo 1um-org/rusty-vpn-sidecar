@@ -4,8 +4,9 @@
 //! sent, yet a gratuitous ARP with a new MAC can still update it), and when the
 //! handshake goes stale it re-applies the WireGuard device config. This loop only ever
 //! touches the WireGuard device and the neighbour entry; it never changes the
-//! kill-switch rules, deletes wg0 or deletes routes. Errors are logged, never
-//! fatal.
+//! kill-switch rules, deletes wg0 or deletes routes. The reply rule and its
+//! table do not depend on wg0, so they are left as startup set them. Errors are
+//! logged, never fatal.
 
 use std::net::Ipv4Addr;
 use std::time::{Duration, SystemTime};

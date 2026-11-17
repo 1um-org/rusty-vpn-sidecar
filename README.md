@@ -58,6 +58,8 @@ The target is a Debian host with Docker Compose. The Compose stack (`compose.yam
 
 - The torrent image is used unmodified. The stand-in is `lscr.io/linuxserver/transmission:4.0.6`, set by `TORRENT_IMAGE`, until `rusty-transmission` is ready.
 - The web UI is on port 9091.
+- Transmission bind addresses: with Transmission stopped, set `"bind-address-ipv4"` in `./config/settings.json` to the `Address` from `wg0.conf` without the `/32` (for example `10.233.0.2`), so peers bind to the tunnel. Leave `"rpc-bind-address"` at `0.0.0.0`.
+- Web UI from other networks: at startup, after the firewall and before the default route moves to wg0, the sidecar adds a policy rule `from <eth0 address>/32 lookup 51821` (priority 100) and table 51821 (the eth0 subnet, and a default via the original Docker gateway on eth0). Replies to web UI clients on other networks therefore leave by eth0, never wg0. The firewall is unchanged, and the rule and table stay through reconnects. Test 12 checks this with a client behind a router.
 - Minimum Docker Compose version: 2.17.0.
 
 ## Tests
@@ -124,8 +126,7 @@ The product image is `FROM scratch` with one static Rust binary. It contains no 
 ## Known limits
 
 - `depends_on` with `restart: true` does not reattach the torrent container after the sidecar is recreated. Recreate the torrent container too: `docker compose --profile vpn up -d --force-recreate`.
-- The G8 reply rule (replies to web UI clients on other networks) is built and tested but not wired. It waits for an owner decision. Until then replies to web UI clients outside the sidecar's own LAN subnet follow the default route into the tunnel, so only clients on that subnet are supported.
-- ARP is link layer: the single `inet` firewall table cannot filter it, by design. The sidecar keeps the next hop to the endpoint fresh over netlink (re-added while the tunnel is fresh, `eth0` ARP base reachable time 3600 s), so no ARP frame leaves `eth0` in the tests' leak windows; T2 and T4 count every non-WireGuard frame, ARP included. The kernel still answers ARP requests from LAN hosts; no test triggers them.
+- Owner amendment: ARP is outside SPEC 6.2. T2 and T3 ignore ARP in their leak check, T6 never matched ARP, and T4 still counts every non-WireGuard frame, ARP included. The sidecar keeps the next hop to the endpoint fresh over netlink (re-added while the tunnel is fresh, `eth0` ARP base reachable time 3600 s). The kernel still answers ARP requests on the local link. The single `inet` firewall table cannot filter ARP, by design.
 - IPv6 is disabled.
 
 ## Plan

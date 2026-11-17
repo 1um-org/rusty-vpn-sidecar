@@ -34,6 +34,7 @@ Address `10.233.0.2/32`, DNS `10.232.0.10`, Peer Endpoint `10.231.0.2:51820`, Al
   (cap NET_ADMIN, sysctl `net.ipv6.conf.all.disable_ipv6=1`, wg0.conf volume, healthcheck
   `["CMD","vpn-sidecar","health"]` with interval 5s, retries 3, start_period 30s). No published ports.
 - `transmission-vpn`: image `${TORRENT_IMAGE}`, profile `vpn`, `network_mode: service:vpn`,
+  peer bind = wg0 address `10.233.0.2` via `transmission/settings.json` mounted at `/defaults/settings.json` (RPC bind stays `0.0.0.0`; the image init copies defaults to `/config` on first start),
   `depends_on: vpn: {condition: service_healthy, restart: true}`.
 - `transmission`: image `${TORRENT_IMAGE}`, profile `novpn`, networks lan+inet (fixed IPs above).
 - `capture`: build `capture/`, profile `vpn`, `network_mode: service:vpn`, cap NET_ADMIN+NET_RAW,

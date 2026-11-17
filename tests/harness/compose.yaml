@@ -75,8 +75,11 @@ services:
     network_mode: "service:vpn"
     environment:
       <<: *transmission-env
+    # Peer bind = wg0 address (10.233.0.2); RPC bind is NOT changed (stays 0.0.0.0).
+    # The image's init copies /defaults/settings.json into /config only when missing.
     volumes:
       - ${HARNESS_RUN_DIR:-./.run/manual}/leech:/downloads
+      - ./transmission/settings.json:/defaults/settings.json:ro
     depends_on:
       netprep:
         condition: service_completed_successfully

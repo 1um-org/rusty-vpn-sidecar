@@ -1,7 +1,10 @@
 //! Startup sequence: apply a drop-all kill-switch first, then read and parse
 //! the config, apply the endpoint ruleset, bring up the tunnel, then set
-//! addresses, routes and DNS. The order is fixed, and a failed step stops the
-//! sequence. Nothing here removes the firewall.
+//! addresses, routes, the reply rule and DNS. The order is fixed, and a failed
+//! step stops the sequence. Nothing here removes the firewall.
+//!
+//! The reply rule and its table are independent of wg0: they survive the
+//! steady-state loop, its re-establish, and wg0 being deleted at shutdown.
 
 use crate::config::{parse, WgConfig};
 
@@ -57,7 +60,7 @@ pub async fn startup<S: Steps>(
         return Err(fail(log, e));
     }
 
-    log("address, routes, dns");
+    log("address, routes, reply rule, dns");
     if let Err(e) = steps.net_setup(&cfg).await {
         return Err(fail(log, e));
     }
@@ -129,6 +132,26 @@ impl Steps for LinuxSteps {
             let next_hop = crate::net::add_endpoint_route(&h, *endpoint.ip(), &gw)
                 .await
                 .map_err(|e| e.to_string())?;
+            // Reply rule before set_default_route, so no reply from eth0 can
+            // follow a wg0 default.
+            let eth0_addrs = crate::net::ipv4_addresses(&h, gw.oif)
+                .await
+                .map_err(|e| e.to_string())?;
+            let &(src, prefix) = eth0_addrs
+                .iter()
+                .find(|&&(a, p)| crate::net::on_link(gw.addr, &[(a, p)]))
+                .or(eth0_addrs.first())
+                .ok_or_else(|| "no IPv4 address on eth0".to_string())?;
+            crate::net::add_reply_rule(
+                &h,
+                src,
+                prefix,
+                &gw,
+                crate::net::REPLY_TABLE,
+                crate::net::REPLY_RULE_PRIORITY,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
             crate::net::set_arp_base_reachable_ms(&h, "eth0", crate::net::ARP_BASE_REACHABLE_MS)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -248,7 +271,7 @@ mod tests {
                 "parse config",
                 "apply firewall",
                 "tunnel up",
-                "address, routes, dns",
+                "address, routes, reply rule, dns",
                 "startup complete",
             ]
         );
