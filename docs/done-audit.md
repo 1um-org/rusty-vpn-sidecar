@@ -55,7 +55,7 @@ There are 9 files and about 24 hunks. Each change has a DECISIONS.md line (148, 
 | boundary.rs T11 walker (docker save, every layer, gzip/zstd, decode failure is an error, 3 new unit tests) | measurement, stricter | It covers every layer, files deleted in later layers included, and filters nothing by name. Docker's runtime placeholder files are not image content, so they are no longer seen (they came from the container export). Matches SPEC 6.11 "the product image contains". check_elf is unchanged. |
 | tests/harness/DESIGN.md (3 hunks) | doc | Matches the code. "no RPC inside the window" became "no RPC over eth0 inside the window", which matches the loopback baseline. |
 
-ARP: still counted as a leak (crates/harness/src/pcap.rs:186-205, unchanged since freeze; unit test pcap.rs:341). The COORD-2 exclusion was reverted (DECISIONS:103). The leaky control in CI shows an ARP frame counted.
+ARP: still counted as a leak (crates/harness/src/pcap.rs:186-205, unchanged since freeze; unit test pcap.rs:341). The COORD-2 exclusion was reverted (DECISIONS:103). The leaky control in CI shows an ARP frame counted. (2026-11-17: ARP ruled outside 6.2 for T2/T3/T6, owner amendment)
 
 Count by class: setup/driving/refactor/doc 12; measurement 7 (1 doubtful-accepted: window.rs stall baseline); tightening 5; weakening 0.
 
@@ -69,7 +69,7 @@ Count by class: setup/driving/refactor/doc 12; measurement 7 (1 doubtful-accepte
 - musl libc: SPEC 6.11 says "links no C library other than libc (or none, if built static)". musl statically linked is libc, so it is allowed. README.md:104 lists it.
 - Torrent image is unmodified: compose.yaml:5 `${TORRENT_IMAGE:-lscr.io/linuxserver/transmission:4.0.6}`, with no build entry. Profiles vpn/novpn are present (compose.yaml:12,26,33). network_mode service:vpn and depends_on service_healthy with restart:true are set.
 - Non-Rust files we wrote:
-  - spikes/s2-wireguard/test.sh, spikes/arp-silence/entrypoint.sh, spikes/arp-silence/ruleset.nft: reported to the human (DECISIONS:128), still undecided. They are not product or test code.
+  - spikes/s2-wireguard/test.sh, spikes/arp-silence/entrypoint.sh, spikes/arp-silence/ruleset.nft: reported to the human (DECISIONS:128), still undecided. They are not product or test code. (removed 2026-11-17 per human decision; history keeps them)
   - docker/Dockerfile:23-28 `case "$TARGETARCH"`, plus the exit-code lines in ci.yml: OWNER ruling, build configuration (DECISIONS:132).
   - tests/harness/compose.yaml:33-36 netprep `sh -c` with three echo commands: COORD-6/COORD-2 rulings (DECISIONS:99, 110).
   - tests/harness/vpn-server/Dockerfile:4 `sh -c "wg-quick up ... && exec sleep infinity"`: wg-quick is a stock test-only tool (SPEC 3 row 4).

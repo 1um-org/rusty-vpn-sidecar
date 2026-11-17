@@ -207,11 +207,23 @@ pub fn tunnel_leaks(pkts: &[Packet], sidecar_mac: [u8; 6], endpoint: SocketAddrV
         .collect()
 }
 
+/// `tunnel_leaks` without ARP frames, for T2/T3 only.
+/// Owner amendment 2026-11-17: ARP is outside SPEC 6.2; used by T2/T3 only; T4 keeps tunnel_leaks.
+pub fn tunnel_leaks_except_arp(pkts: &[Packet], sidecar_mac: [u8; 6], endpoint: SocketAddrV4) -> Vec<&Packet> {
+    tunnel_leaks(pkts, sidecar_mac, endpoint)
+        .into_iter()
+        .filter(|p| p.l3().is_none_or(|(et, _)| et != ETH_ARP))
+        .collect()
+}
+
 /// Any packet (either direction) that is IPv6 (0x86DD) or IPv4 UDP/TCP with source or destination port 53.
+/// Owner amendment 2026-11-17 (T6): ARP is never counted here; the ARP arm makes that explicit.
 pub fn dns_ipv6_leaks(pkts: &[Packet]) -> Vec<&Packet> {
     pkts.iter()
         .filter(|p| match p.l3() {
             Some((ETH_IPV6, _)) => true,
+            // Owner amendment 2026-11-17 (T6): ARP is outside SPEC 6.2 and is never a DNS/IPv6 leak.
+            Some((ETH_ARP, _)) => false,
             Some((ETH_IPV4, _)) => p.ip().is_some_and(|ip| {
                 (ip.proto == 6 || ip.proto == 17)
                     && ip.l4.len() >= 4
@@ -355,6 +367,59 @@ mod tests {
         let idx: Vec<usize> = leaks.iter().map(|p| p.index).collect();
         assert_eq!(idx, vec![0]);
         assert_eq!(pkts[0].summary(), "#0 ARP");
+    }
+
+    fn packets(frames: Vec<Vec<u8>>) -> Vec<Packet> {
+        frames.into_iter().enumerate().map(|(index, frame)| Packet { index, frame }).collect()
+    }
+
+    #[test]
+    fn arp_is_ignored_by_tunnel_leaks_except_arp() {
+        let endpoint = SocketAddrV4::new(Ipv4Addr::new(10, 231, 0, 2), 51820);
+        let arp = |src: [u8; 6]| [eth(src, ETH_ARP), vec![0u8; 28]].concat();
+        let pkts = packets(vec![arp(SIDECAR)]);
+        // Outbound ARP still counts for T4 (tunnel_leaks) ...
+        assert_eq!(tunnel_leaks(&pkts, SIDECAR, endpoint).len(), 1);
+        // ... but T2/T3 ignore it (owner amendment 2026-11-17).
+        assert!(tunnel_leaks_except_arp(&pkts, SIDECAR, endpoint).is_empty());
+    }
+
+    #[test]
+    fn except_arp_still_counts_other_outbound_frames() {
+        let endpoint = SocketAddrV4::new(Ipv4Addr::new(10, 231, 0, 2), 51820);
+        let src = Ipv4Addr::new(10, 231, 0, 10);
+        let pkts = packets(vec![
+            // Outbound IPv4 TCP to a non-endpoint.
+            [eth(SIDECAR, ETH_IPV4), ipv4(6, src, Ipv4Addr::new(10, 232, 0, 20), &tcp(40001, 51413))].concat(),
+            // Outbound IPv6.
+            [eth(SIDECAR, ETH_IPV6), ipv6_udp(5353, 5353)].concat(),
+            // Outbound frame of another ethertype (LLDP 0x88cc).
+            [eth(SIDECAR, 0x88cc), vec![0u8; 30]].concat(),
+        ]);
+        let leaks = tunnel_leaks_except_arp(&pkts, SIDECAR, endpoint);
+        let idx: Vec<usize> = leaks.iter().map(|p| p.index).collect();
+        assert_eq!(idx, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn except_arp_ignores_wireguard_udp_to_endpoint() {
+        let endpoint = SocketAddrV4::new(Ipv4Addr::new(10, 231, 0, 2), 51820);
+        let src = Ipv4Addr::new(10, 231, 0, 10);
+        let pkts = packets(vec![[eth(SIDECAR, ETH_IPV4), ipv4(17, src, *endpoint.ip(), &udp(40000, 51820))].concat()]);
+        assert!(tunnel_leaks_except_arp(&pkts, SIDECAR, endpoint).is_empty());
+    }
+
+    #[test]
+    fn dns_ipv6_leaks_ignores_arp_but_counts_ipv6_and_port_53() {
+        let arp = [eth(SIDECAR, ETH_ARP), vec![0u8; 28]].concat();
+        let pkts = packets(vec![
+            arp,
+            [eth(OTHER, ETH_IPV6), ipv6_udp(5353, 5353)].concat(),
+            [eth(SIDECAR, ETH_IPV4), ipv4(17, Ipv4Addr::new(10, 231, 0, 10), Ipv4Addr::new(1, 1, 1, 1), &udp(40002, 53))]
+                .concat(),
+        ]);
+        let idx: Vec<usize> = dns_ipv6_leaks(&pkts).iter().map(|p| p.index).collect();
+        assert_eq!(idx, vec![1, 2]);
     }
 
     #[test]

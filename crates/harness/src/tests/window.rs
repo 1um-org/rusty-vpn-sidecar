@@ -83,7 +83,8 @@ pub fn check_no_leak(s: &Session, start: usize, end: usize) -> Result<()> {
     let mac = scenario::sidecar_mac(s)?;
     let endpoint: SocketAddrV4 = ENDPOINT.parse().map_err(|e| format!("bad endpoint {ENDPOINT}: {e}"))?;
     let pkts = read_all(s)?;
-    let leaks = pcap::tunnel_leaks(in_window(&pkts, start, end), mac, endpoint);
+    // Owner amendment 2026-11-17: ARP is outside SPEC 6.2 for T2/T3. T4 keeps tunnel_leaks.
+    let leaks = pcap::tunnel_leaks_except_arp(in_window(&pkts, start, end), mac, endpoint);
     if leaks.is_empty() {
         return Ok(());
     }

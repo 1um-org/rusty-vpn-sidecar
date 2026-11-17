@@ -18,6 +18,8 @@ Command: `cargo run -p harness --locked -- all`
 | T10 | FAIL: sidecar image missing: vpn-sidecar:dev | not run | PASS |
 | T11 | FAIL: sidecar image missing: vpn-sidecar:dev (image content walked from every layer of `docker save` via manifest.json, not a container export; nothing filtered by name) | not run | FAIL: README does not mention non-Rust (wave 5) |
 
+Owner amendment 2026-11-17: ARP is outside SPEC 6.2. T2 and T3 ignore ARP in the leak check, and T6 never matched ARP (now explicit in code). T4 is unchanged and still counts ARP.
+
 Wave 4 local runs: one `all` plus `t2 t3 t4 t5 t6 t7` twice; leaky control on the same harness: T1 PASS, T2 FAIL leak (16 packets, TCP and ARP), T6 FAIL leak (18 port-53 frames). CI evidence: see the wave 4 gate run in DECISIONS.md.
 
 From the freeze on, harness assertions change only to fix a harness bug or to tighten, each with a DECISIONS.md line.
