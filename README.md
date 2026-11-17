@@ -11,6 +11,8 @@ Status: wave 5 (boundary, footprint, README); see docs/plan/WAVES.md.
 
 ## Running it
 
+The target is a Debian host with Docker Compose.
+
 1. Put the VPN provider's WireGuard config at `./wg0.conf`. Compose mounts it read-only at `/config/wg0.conf`.
 
    The accepted format is the standard one providers hand out:
@@ -73,10 +75,10 @@ cargo run -p harness --locked -- all
 - Measured idle memory: see [docs/footprint.md](docs/footprint.md).
 
 Prerequisites:
-- A Linux host with a loadable `wireguard` kernel module.
+- A Debian host (Linux) with a loadable `wireguard` kernel module.
 - Docker and Docker Compose 2.17.0 or newer.
 - A Rust toolchain.
-- `sudo`.
+- `sudo` for T9 (see side effects below).
 - `HARNESS_HOST_MODULE_CONTROL=1` for T9. Without it T9 fails. It is never skipped.
 
 Privileged module tests (each runs in a privileged test container):
@@ -89,6 +91,7 @@ GitHub Actions (CI only) runs the workflow on pushes to `main` and on manual dis
 
 ## Side effects on the host
 
+- **sudo**: T9 runs `sudo modprobe`, `sudo tee` and `sudo rm` on the host (as root) to unload, block and restore the `wireguard` module. Other tests do not use `sudo`.
 - **netprep** (run by the harness) disables IPv6 on the bridges `rmbx-lan` and `rmbx-inet` and on the host `default` interface. It lasts until reboot.
 - **T9** (only with `HARNESS_HOST_MODULE_CONTROL=1`) unloads the `wireguard` kernel module, blocks it through `modprobe.d`, and then restores it. Use this only on disposable CI runners, not developer hosts.
 
@@ -102,7 +105,7 @@ The project rule is that all code is Rust. SPEC section 3 lists the approved exc
 | Linux kernel netfilter (nftables) | C | Host kernel, runtime | Part of the OS; it enforces the kill switch |
 | Docker and Docker Compose | Go | Development and runtime, not shipped | Development-time runtime only, not shipped code |
 | musl libc | C | Statically linked into the binary by the Rust musl target | The libc allowed by SPEC test 11 |
-| libclang | C++ | Build time only, not shipped (bindgen for `rustables-sys`) | Build-time tool; not linked into the product |
+| libclang | C++ | Build time only, not shipped (bindgen, run by the `rustables` build script) | Build-time tool; not linked into the product |
 | Linux kernel headers (`linux-libc-dev-*-cross`) | C | Build time only, not shipped | Build-time headers for bindgen |
 | rust-lld | C++ (LLVM) | Build time only, not shipped (linker) | Build-time linker; not shipped |
 | `rust:1-bookworm` builder image (Debian userland, apt, `/bin/sh` for the Dockerfile `RUN` steps) | C and others | Build time only, not shipped | Build-time base; not in the product image |
@@ -114,7 +117,7 @@ The product image is `FROM scratch` with one static Rust binary. It contains no 
 
 ## Crate choices
 
-- **rustables 0.9** (pinned `=0.9.0`) for nftables over netlink. It links no C library and runs no binary; its `rustables-sys` uses bindgen (libclang) at build time only, to read kernel header constants. `nf_tables` 0.1.0 was rejected because it has no `ct` expression.
+- **rustables 0.9** (pinned `=0.9.0`) for nftables over netlink. It links no C library and runs no binary; its build script runs bindgen (libclang) at build time only, to read kernel header constants. `nf_tables` 0.1.0 was rejected because it has no `ct` expression.
 - **rtnetlink 0.24** for links, addresses and routes, and **wireguard-uapi 3** for the WireGuard device, both over netlink.
 - **tokio** with the `current_thread` runtime (`#[tokio::main(flavor = "current_thread")]`).
 
