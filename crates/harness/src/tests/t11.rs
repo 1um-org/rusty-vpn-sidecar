@@ -28,11 +28,11 @@ fn check_readme() -> Result<()> {
         .join("../..")
         .canonicalize()
         .map_err(|e| format!("workspace root: {e}"))?;
-    let candidates: [PathBuf; 2] = [root.join("crates/vpn-sidecar/README.md"), root.join("README.md")];
+    let candidates: [PathBuf; 1] = [root.join("README.md")];
     let path = candidates
         .iter()
         .find(|p| p.is_file())
-        .ok_or_else(|| "README.md not found (looked in crates/vpn-sidecar/ and repo root)".to_string())?;
+        .ok_or_else(|| "README.md not found (looked in repo root)".to_string())?;
     let text = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     boundary::check_readme(&text)
 }

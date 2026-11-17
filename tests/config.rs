@@ -126,7 +126,7 @@ fn bare_ip_means_host_prefix() {
 
 #[test]
 fn harness_wg0_conf_parses() {
-    let cfg = parse(include_str!("../../../tests/harness/keys/wg0.conf"))
+    let cfg = parse(include_str!("../tests/harness/keys/wg0.conf"))
         .expect("harness wg0.conf parses");
     assert_eq!(
         cfg.peer.endpoint,

@@ -1,4 +1,4 @@
-# rusty-mediabox
+# rusty-vpn-sidecar
 
 `vpn-sidecar` is a small Rust container that connects the torrent client to a VPN provider over kernel WireGuard. The torrent client shares the sidecar's network namespace, so it cannot send traffic outside the tunnel. If the tunnel is down, it has no network at all (kill switch).
 
@@ -11,7 +11,7 @@ Status: wave 5 (boundary, footprint, README); see docs/plan/WAVES.md.
 
 ## Running it
 
-The target is a Debian host with Docker Compose.
+The target is a Debian host with Docker Compose. The Compose stack (`compose.yaml`) lives in the integration repo https://github.com/1um-org/rusty-mediabox: steps 1 and 3 run there, step 2 runs here.
 
 1. Put the VPN provider's WireGuard config at `./wg0.conf`. Compose mounts it read-only at `/config/wg0.conf`.
 
