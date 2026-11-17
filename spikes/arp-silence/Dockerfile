@@ -1,3 +1,4 @@
+# The spike's scripts (entrypoint.sh, ruleset.nft) were removed on 2026-11-17; they live in git history.
 # Spike S2.1 (test-only). Derived from the leaky control image; adds nftables and a wrapper.
 # Build: docker build --build-arg VARIANT=A -t vpn-sidecar-spike-a:dev spikes/arp-silence
 #        (VARIANT = A | B | C)

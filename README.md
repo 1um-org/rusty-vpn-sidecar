@@ -58,7 +58,7 @@ The target is a Debian host with Docker Compose. The Compose stack (`compose.yam
 
 - The torrent image is used unmodified. The stand-in is `lscr.io/linuxserver/transmission:4.0.6`, set by `TORRENT_IMAGE`, until `rusty-transmission` is ready.
 - The web UI is on port 9091.
-- Transmission bind addresses: with Transmission stopped, set `"bind-address-ipv4"` in `./config/settings.json` to the `Address` from `wg0.conf` without the `/32` (for example `10.233.0.2`), so peers bind to the tunnel. Leave `"rpc-bind-address"` at `0.0.0.0`.
+- Transmission bind addresses: with Transmission stopped, set `"bind-address-ipv4"` in `./config/settings.json` to the `Address` from `wg0.conf` without the `/32` (for example `10.233.0.2`), so peers bind to the tunnel. Leave `"rpc-bind-address"` at `0.0.0.0`; it must not be the wg0 address. The harness does this with a mounted settings file: `tests/harness/transmission/settings.json` is mounted at `/defaults/settings.json`. The Transmission image is not modified.
 - Web UI from other networks: at startup, after the firewall and before the default route moves to wg0, the sidecar adds a policy rule `from <eth0 address>/32 lookup 51821` (priority 100) and table 51821 (the eth0 subnet, and a default via the original Docker gateway on eth0). Replies to web UI clients on other networks therefore leave by eth0, never wg0. The firewall is unchanged, and the rule and table stay through reconnects. Test 12 checks this with a client behind a router.
 - Minimum Docker Compose version: 2.17.0.
 
@@ -73,6 +73,7 @@ cargo run -p harness --locked -- all
 
 - `SIDECAR_IMAGE` selects the sidecar image under test (default `vpn-sidecar:dev`).
 - Single tests: `cargo run -p harness --locked -- t1 t2 t12` (any of T1 to T12; `list` prints them all).
+- T12: the Transmission web UI (port 9091) is reachable from a client on another subnet through a router, with the tunnel up and down, and the fake VPN server sees no packets from port 9091.
 - Output: one line per test, `T<n> PASS` or `T<n> FAIL: <reason>`.
 - Measured idle memory: see [docs/footprint.md](docs/footprint.md).
 
