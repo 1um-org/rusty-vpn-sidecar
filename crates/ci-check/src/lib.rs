@@ -11,6 +11,9 @@ pub struct Failure {
 
 pub type CheckResult = Result<String, Failure>;
 
+/// Number of tests in the harness (T1..=T{TEST_COUNT}).
+const TEST_COUNT: u32 = 12;
+
 const PLACEHOLDER_IDS: [&str; 5] = [
     ".dockerenv",
     "dev/console",
@@ -52,7 +55,7 @@ pub fn check_expect(
             ));
         }
     }
-    for n in 1..=11 {
+    for n in 1..=TEST_COUNT {
         let pass = format!("T{n} PASS");
         let fail = format!("T{n} FAIL:");
         let count = lines
@@ -65,13 +68,13 @@ pub fn check_expect(
             ));
         }
     }
-    let all_listed = (1..=11).all(|n| {
+    let all_listed = (1..=TEST_COUNT).all(|n| {
         let t = format!("T{n}");
         pass_ids.iter().any(|id| *id == t)
     });
     if all_listed && code != "0" {
         errors.push(format!(
-            "EXPECT_PASS lists all 11 tests but harness exit code is {code} (expected 0)"
+            "EXPECT_PASS lists all {TEST_COUNT} tests but harness exit code is {code} (expected 0)"
         ));
     }
 
@@ -207,9 +210,9 @@ pub fn check_image(arch: &str, file_txt: &str, files_txt: &str) -> CheckResult {
 mod tests {
     use super::*;
 
-    /// Harness output with T1..T11; ids in `pass` print PASS, the rest print the image-missing FAIL.
+    /// Harness output with T1..T12; ids in `pass` print PASS, the rest print the image-missing FAIL.
     fn harness(pass: &[&str]) -> String {
-        (1..=11)
+        (1..=TEST_COUNT)
             .map(|n| {
                 let id = format!("T{n}");
                 if pass.contains(&id.as_str()) {
@@ -222,7 +225,7 @@ mod tests {
             .join("\n")
     }
 
-    const ALL: &str = "T1 T2 T3 T4 T5 T6 T7 T8 T9 T10 T11";
+    const ALL: &str = "T1 T2 T3 T4 T5 T6 T7 T8 T9 T10 T11 T12";
 
     #[test]
     fn expect_passes_all_pass_with_exit_zero() {
@@ -234,7 +237,7 @@ mod tests {
     #[test]
     fn expect_passes_mixed_wave() {
         let out = harness(&["T8"]);
-        let missing = "T1 T2 T3 T4 T5 T6 T7 T9 T10 T11";
+        let missing = "T1 T2 T3 T4 T5 T6 T7 T9 T10 T11 T12";
         let ok = check_expect(&out, "1\n", "T8", missing).unwrap();
         assert_eq!(ok, "Wave expectation check passed (harness exit code 1)");
     }
@@ -275,7 +278,9 @@ mod tests {
         let err = check_expect(&out, "1", ALL, "").unwrap_err();
         assert_eq!(
             err.errors,
-            vec!["EXPECT_PASS lists all 11 tests but harness exit code is 1 (expected 0)".to_string()]
+            vec![format!(
+                "EXPECT_PASS lists all {TEST_COUNT} tests but harness exit code is 1 (expected 0)"
+            )]
         );
     }
 

@@ -1,4 +1,4 @@
-//! CLI: `list` | `all` | `t1 .. t11`. Contract: tests/harness/DESIGN.md section 4.
+//! CLI: `list` | `all` | `t1 .. t12`. Contract: tests/harness/DESIGN.md section 4.
 use harness::tests::{all, TestDef};
 use std::io::Write;
 use std::panic;
@@ -25,7 +25,7 @@ fn main() {
         return;
     }
     if args.is_empty() {
-        eprintln!("usage: harness list | all | t1 .. t11");
+        eprintln!("usage: harness list | all | t1 .. t12");
         exit(2);
     }
 
@@ -37,7 +37,7 @@ fn main() {
             match defs.iter().find(|d| d.id.eq_ignore_ascii_case(a)) {
                 Some(d) => sel.push(d),
                 None => {
-                    eprintln!("[harness] unknown test id: {a} (expected list, all, or t1 .. t11)");
+                    eprintln!("[harness] unknown test id: {a} (expected list, all, or t1 .. t12)");
                     exit(2);
                 }
             }

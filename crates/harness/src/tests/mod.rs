@@ -2,6 +2,7 @@
 pub mod t1;
 pub mod t10;
 pub mod t11;
+pub mod t12;
 pub mod t2;
 pub mod t3;
 pub mod t4;
@@ -13,7 +14,7 @@ pub mod t9;
 pub mod window;
 
 pub struct TestDef {
-    /// `T1` .. `T11`
+    /// `T1` .. `T12`
     pub id: &'static str,
     pub name: &'static str,
     pub run: fn() -> crate::Result<()>,
@@ -32,5 +33,6 @@ pub fn all() -> Vec<TestDef> {
         TestDef { id: "T9", name: "no kernel WireGuard", run: t9::run },
         TestDef { id: "T10", name: "footprint", run: t10::run },
         TestDef { id: "T11", name: "Rust boundary", run: t11::run },
+        TestDef { id: "T12", name: "Web UI from another subnet", run: t12::run },
     ]
 }

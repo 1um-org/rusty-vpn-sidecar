@@ -6,14 +6,26 @@ x-transmission-env: &transmission-env
   TZ: Etc/UTC
 
 networks:
+  # inhibit_ipv4: the host bridge gets no IPv4 address, so the `router` container, which owns
+  # 10.231.0.1 on this network, is the Docker gateway that the sidecar's default route points to.
   lan:
     enable_ipv6: false
     driver_opts:
       com.docker.network.bridge.name: rmbx-lan
+      com.docker.network.bridge.inhibit_ipv4: "true"
     ipam:
       config:
         - subnet: 10.231.0.0/24
           gateway: 10.231.0.1
+  # Second subnet: clients here reach the LAN only through `router`.
+  lan2:
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.name: rmbx-lan2
+    ipam:
+      config:
+        - subnet: 10.234.0.0/24
+          gateway: 10.234.0.1
   inet:
     enable_ipv6: false
     driver_opts:
@@ -33,7 +45,7 @@ services:
     command:
       - sh
       - -c
-      - "echo 1 > /proc/sys/net/ipv6/conf/rmbx-lan/disable_ipv6 && echo 1 > /proc/sys/net/ipv6/conf/rmbx-inet/disable_ipv6 && echo 1 > /proc/sys/net/ipv6/conf/default/disable_ipv6"
+      - "echo 1 > /proc/sys/net/ipv6/conf/rmbx-lan/disable_ipv6 && echo 1 > /proc/sys/net/ipv6/conf/rmbx-inet/disable_ipv6 && echo 1 > /proc/sys/net/ipv6/conf/default/disable_ipv6 && { [ ! -e /proc/sys/net/ipv6/conf/rmbx-lan2 ] || echo 1 > /proc/sys/net/ipv6/conf/rmbx-lan2/disable_ipv6; }"
     restart: "no"
 
   vpn:
@@ -166,3 +178,43 @@ services:
     depends_on:
       netprep:
         condition: service_completed_successfully
+  # Forwards between LAN and lan2. Stock alpine; it takes 10.231.0.1 (the LAN gateway) on its LAN leg.
+  router:
+    image: alpine:3.20
+    cap_add: [NET_ADMIN]
+    sysctls:
+      net.ipv4.ip_forward: 1
+      net.ipv6.conf.all.disable_ipv6: 1
+      net.ipv6.conf.default.disable_ipv6: 1
+    command:
+      - sh
+      - -c
+      - "IF=$$(ip -o -4 addr show | awk '/10\\.231\\.0\\.3\\//{print $$2}') && ip addr add 10.231.0.1/24 dev $$IF && exec sleep infinity"
+    networks:
+      lan:
+        ipv4_address: 10.231.0.3
+      lan2:
+        ipv4_address: 10.234.0.2
+    depends_on:
+      netprep:
+        condition: service_completed_successfully
+  # Client on the second subnet; its route to the LAN goes through `router`.
+  lan2-client:
+    build: ./lan-client
+    image: harness-lan-client
+    cap_add: [NET_ADMIN]
+    command:
+      - sh
+      - -c
+      - "ip route add 10.231.0.0/24 via 10.234.0.2 && exec sleep infinity"
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: 1
+      net.ipv6.conf.default.disable_ipv6: 1
+    networks:
+      lan2:
+        ipv4_address: 10.234.0.30
+    depends_on:
+      netprep:
+        condition: service_completed_successfully
+      router:
+        condition: service_started
