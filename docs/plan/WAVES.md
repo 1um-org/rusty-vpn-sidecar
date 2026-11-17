@@ -1,6 +1,6 @@
 # vpn-sidecar: waves and tasks
 
-For COORDs. Read only your wave's section, plus sections 9 (gotchas) and 10 (rules for all waves). Specification: `docs/plan/SPEC.md` in the repo (project doc `claude/vpn-sidecar-handover.md`). "T1" to "T11" are the tests in SPEC section 6.
+For COORDs. Read only your wave's section, plus sections 10 (gotchas) and 11 (rules for all waves). Specification: `docs/plan/SPEC.md` in the repo (project doc `claude/vpn-sidecar-handover.md`). "T1" to "T11" are the tests in SPEC section 6.
 
 This is a starting plan. Tasks and waves may change when a spike or blocker requires it (log one line in `DECISIONS.md` and update this file). The goal and the tests may not.
 
@@ -169,7 +169,20 @@ Starts only after the wave 6 done gate is met (all SPEC section 6 tests green in
 
 **Exit:** section 6 tests pass in CI in `rusty-vpn-sidecar` from a clean checkout with one command; rusty-mediabox has no sidecar source; the three project docs point to the new repo; the report lists what moved and what did not.
 
-## 8. Test to wave map
+## 8. Wave 8: ARP amendment, spike removal, G8 reply routing
+
+Owner rulings 2026-11-17: ARP is outside SPEC 6.2 (T2, T3, T6 ignore it; T4 does not), and G8 is required (web UI clients on other subnets). T12 is an additive test; T7 is not modified.
+
+| ID | Goal | Files | Check |
+|---|---|---|---|
+| 8.1 | ARP ignored in the T2/T3 leak check and the T6 ARP case explicit (owner amendment 2026-11-17); T4 unchanged | `crates/harness/src/pcap.rs`, `crates/harness/src/tests/window.rs`, `tests/harness/DESIGN.md` | `cargo test -p harness` green; T4 still counts ARP |
+| 8.2 | Remove the three non-Rust spike files (SPEC section 3 allows no other non-Rust code) | `spikes/s2-wireguard/test.sh`, `spikes/arp-silence/entrypoint.sh`, `spikes/arp-silence/ruleset.nft` | `git ls-files spikes` lists none of the three |
+| 8.3 | T12 "Web UI from another subnet" written first (`router` and `lan2-client`, wg0 capture); shown to FAIL on the unwired image | `crates/harness/src/tests/t12.rs`, `crates/harness/src/tests/mod.rs`, `tests/harness/compose.yaml`, `tests/harness/DESIGN.md` | `cargo run -p harness --locked -- t12` prints `T12 FAIL: ...` against the image without the reply rule |
+| 8.4 | Wire `net::add_reply_rule` into startup after the firewall, over netlink: policy rule `from <eth0 ip>/32` to a reply table holding the eth0 subnet link route and the default route via the Docker gateway on eth0. The firewall is unchanged. | sidecar `src/main.rs`, `src/net/**` | T12 PASS; T1 to T11 unchanged |
+| 8.5 | Transmission bind addresses: the peer port is bound to the wg0 address; the RPC/web UI is not bound to wg0 | `tests/harness/compose.yaml` (torrent settings only) | T12 PASS; T7 still PASS |
+| 8.6 | Local series, then one gate CI run with T1 to T12 | `docs/harness-matrix.md`, `docs/plan/WAVES.md` | Matrix rows T1 to T12 filled; CI run link recorded in `DECISIONS.md` |
+
+## 9. Test to wave map
 
 | Test | First expected green |
 |---|---|
@@ -177,8 +190,9 @@ Starts only after the wave 6 done gate is met (all SPEC section 6 tests green in
 | T1, T6 (up), T7 (up) | Wave 3 |
 | T2, T3, T4, T5, T9, T6 and T7 (all cases) | Wave 4 |
 | T10, T11 | Wave 5 |
+| T12 | Wave 8 |
 
-## 9. Gotchas and known design gaps
+## 10. Gotchas and known design gaps
 
 Not verified; each is a thing to check, not a fact. Items marked **GAP** may need an addition to SPEC section 4: implement the smallest addition, add a test (adding is allowed, weakening is not), log it, and list it in the final report as a soft block for owner confirmation.
 
@@ -189,11 +203,11 @@ Not verified; each is a thing to check, not a fact. Items marked **GAP** may nee
 - **G5, `Cargo.lock`.** Shared by all lanes; see the index, section 3.
 - **G6, scratch image.** No shell: healthcheck and entrypoint in exec form only.
 - **G7, conntrack.** "Established replies" for port 9091 needs a conntrack-state match. The chosen firewall crate must support it. A stateless source-port rule is weaker; do not substitute it silently.
-- **G8, GAP, endpoint and reply routing.** With the default route on `wg0`, WireGuard's own UDP still has to leave by `eth0` (route to the endpoint via the original gateway, added before the default is replaced). Separately, replies to web UI clients that are not on the sidecar's own subnet would follow the default route into the tunnel. T7 as specified tests a client on the same network and would pass anyway. Likely fix: a policy rule so replies from the `eth0` address leave by `eth0`. Additive test: a client reaching 9091 through the published port from another network.
+- **G8, GAP, endpoint and reply routing.** With the default route on `wg0`, WireGuard's own UDP still has to leave by `eth0` (route to the endpoint via the original gateway, added before the default is replaced). Separately, replies to web UI clients that are not on the sidecar's own subnet would follow the default route into the tunnel. T7 as specified tests a client on the same network and would pass anyway. Likely fix: a policy rule so replies from the `eth0` address leave by `eth0`. Additive test: a client reaching 9091 through the published port from another network. (wave 8: wired; T12 is the additive test)
 - **G9, IPv6.** The sysctl disables it and the `inet` table drops it; keep both.
 - **G10, harness honesty.** A harness that cannot fail proves nothing. The leaky control (task 1.7) is not optional.
 
-## 10. Rules for all waves
+## 11. Rules for all waves
 
 - Tasks are sized for the weakest WORKER: one module, explicit files, a check that is a command with an expected output.
 - A report without evidence is rejected.

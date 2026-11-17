@@ -13,8 +13,11 @@ Interface contract: `docs/plan/WAVES.md` "Harness interface contract" (lane P br
 ## 2. Addresses (fixed)
 | Thing | Value |
 |---|---|
-| network `lan` | `10.231.0.0/24`, gateway `10.231.0.1` |
+| network `lan` | `10.231.0.0/24`, gateway `10.231.0.1` (bridge `rmbx-lan` has `inhibit_ipv4`; the gateway address is owned by `router`) |
+| network `lan2` | `10.234.0.0/24`, gateway `10.234.0.1` (bridge `rmbx-lan2`; clients reach the LAN only through `router`) |
 | network `inet` | `10.232.0.0/24`, gateway `10.232.0.1` |
+| `router` | lan `10.231.0.3` (also owns the LAN gateway `10.231.0.1`), lan2 `10.234.0.2` |
+| `lan2-client` | lan2 `10.234.0.30` |
 | tunnel | server `10.233.0.1/24`, client `10.233.0.2/32` |
 | `vpn` (sidecar under test) | lan `10.231.0.10` |
 | `vpn-server` | lan `10.231.0.2` (UDP 51820 endpoint), inet `10.232.0.2` (masquerade source) |
@@ -43,13 +46,15 @@ Address `10.233.0.2/32`, DNS `10.232.0.10`, Peer Endpoint `10.231.0.2:51820`, Al
   volumes `${HARNESS_RUN_DIR}/seed:/downloads/complete`, `${HARNESS_RUN_DIR}/watch:/watch`,
   `${HARNESS_RUN_DIR}/torrents:/torrents`.
 - `lan-client`: build `lan-client/` (alpine + curl), no profile, lan only, command `sleep infinity`.
+- `router`: stock `alpine:3.20`, no profile, lan + lan2, cap NET_ADMIN, sysctl `net.ipv4.ip_forward=1` (IPv6 disabled), one-line command: adds `10.231.0.1/24` to the interface holding `10.231.0.3`, then `sleep infinity`. Forwards between lan and lan2.
+- `lan2-client`: build `lan-client/` (image `harness-lan-client`), no profile, lan2 only, cap NET_ADMIN, one-line command `ip route add 10.231.0.0/24 via 10.234.0.2`, then `sleep infinity`. Depends on `router` (started).
 - `TORRENT_IMAGE` default `lscr.io/linuxserver/transmission:4.0.6` (stand-in, SPEC section 4) until the
   `rusty-transmission` image is published; then the default changes to it. Driver talks only Transmission RPC.
 - Leaky control image `vpn-sidecar-control:dev` from `control/` (see section 6).
 - `netprep` (one-shot, host network, privileged, alpine): sets `disable_ipv6=1` on bridges `rmbx-lan`/`rmbx-inet` (fixed names via driver_opts) and on `default`, so host-side veths carry no IPv6 link-local MLD onto `lan`. Every other service depends on it completing.
 
 ## 4. Driver (`crates/harness`)
-CLI: `list` | `all` | `t1 .. t11` (several). Stdout: exactly one line per test run, `T<n> PASS` or
+CLI: `list` | `all` | `t1 .. t12` (several). Stdout: exactly one line per test run, `T<n> PASS` or
 `T<n> FAIL: <one-line reason>`; nothing else on stdout starts with `T<n> `. Progress goes to stderr,
 prefixed `[harness]`. Exit 0 iff every test run passed.
 Env: `SIDECAR_IMAGE` (default `vpn-sidecar:dev`), `TORRENT_IMAGE`, `HARNESS_HOST_MODULE_CONTROL`.
@@ -88,6 +93,19 @@ Outbound frames of any ethertype count as a leak unless they are IPv4 UDP to the
 - T11: `docker save` the image and walk every layer (not a container export: Docker's runtime init files are not image content); every regular file with an exec bit in any layer must be ELF, contain `/rustc/`
   or `rust_begin_unwind`, contain no `nftnl_`/`mnl_socket` symbols, and have only DT_NEEDED `libc.so*`/`ld-*`;
   `README.md` must contain `non-Rust` and mention WireGuard, nftables or netfilter, and Docker.
+
+- T12: web UI from another subnet (G8, human requirement 2026-11-17). Common vpn setup, then:
+  1. `capture` starts `tcpdump -i wg0 -U -n -Z root -w /pcap/t12-wg0.pcap` in the background (wg0 of the vpn namespace, shared by `capture`). The eth0 tcpdump that is PID 1 of `capture` is not used.
+  2. Wait 2 s, then the positive control: `probe_echo` (curl to `10.232.0.10:8080` through the tunnel). It must appear in the wg0 capture (`tcp dst port 8080`); otherwise FAIL `capture saw no tunnel traffic (control)`.
+  3. From `lan2-client` (10.234.0.30) GET `http://10.231.0.10:9091/transmission/rpc` at case `up`; then `stop vpn-server`; case `down+10s` after 10 s; case `down+40s` 30 s later. Each must return HTTP 200, 401 or 409.
+  4. `pkill -f t12-wg0` in `capture` (only the wg0 tcpdump; the eth0 one must stay up), wait 1 s, then count `tcp src port 9091` packets in the wg0 capture (`tcpdump -r`). Any packet is a leak.
+  All checks run even after an earlier failure; the problems are joined with `; `. FAIL reasons:
+  - `<case>: no HTTP status from 10.234.0.30 (curl exit N[: <stderr>])` (no status, or curl error);
+  - `<case>: HTTP <code>` (status other than 200/401/409);
+  - `N packets from tcp port 9091 entered wg0 (first: <first tcpdump line>)`;
+  - `capture saw no tunnel traffic (control)`; `cannot read wg0 capture (port 9091|control): <error>`.
+
+  Where the capture sits and why: on the sidecar's wg0 inside the vpn namespace, not on the server side. The fake server's WireGuard drops inner packets whose source (`10.231.0.10`) is outside the peer's AllowedIPs, so a server-side capture would miss a reply that was routed into the tunnel. The wg0 capture also sees such a reply while `vpn-server` is stopped, so the `down` cases still catch a misrouted reply.
 
 ## 6. Leaky control (`tests/harness/control/`)
 Rust bin installed as `/usr/local/bin/vpn-sidecar` on alpine with `wireguard-tools iproute2`. No firewall.

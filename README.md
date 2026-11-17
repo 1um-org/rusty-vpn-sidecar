@@ -62,7 +62,7 @@ The target is a Debian host with Docker Compose. The Compose stack (`compose.yam
 
 ## Tests
 
-The test harness runs all tests with one command from a clean checkout:
+The test harness runs 12 tests (T1-T12) with one command from a clean checkout:
 
 ```sh
 docker build -f docker/Dockerfile -t vpn-sidecar:dev .
@@ -70,7 +70,7 @@ cargo run -p harness --locked -- all
 ```
 
 - `SIDECAR_IMAGE` selects the sidecar image under test (default `vpn-sidecar:dev`).
-- Single tests: `cargo run -p harness --locked -- t1 t2`.
+- Single tests: `cargo run -p harness --locked -- t1 t2 t12` (any of T1 to T12; `list` prints them all).
 - Output: one line per test, `T<n> PASS` or `T<n> FAIL: <reason>`.
 - Measured idle memory: see [docs/footprint.md](docs/footprint.md).
 
@@ -109,7 +109,7 @@ The project rule is that all code is Rust. SPEC section 3 lists the approved exc
 | Linux kernel headers (`linux-libc-dev-*-cross`) | C | Build time only, not shipped | Build-time headers for bindgen |
 | rust-lld | C++ (LLVM) | Build time only, not shipped (linker) | Build-time linker; not shipped |
 | `rust:1-bookworm` builder image (Debian userland, apt, `/bin/sh` for the Dockerfile `RUN` steps) | C and others | Build time only, not shipped | Build-time base; not in the product image |
-| alpine base images, tcpdump, curl, bind-tools, iproute2, iputils, wireguard-tools, iptables | C | Harness containers (vpn-server, capture, lan-client, control) | Test-only tools, never in the product image |
+| alpine base images, tcpdump, curl, bind-tools, iproute2, iputils, wireguard-tools, iptables | C | Harness containers (vpn-server, capture, lan-client, router, control) | Test-only tools, never in the product image |
 | nftables, iputils-ping, libclang | C | priv-runner test image | Test-only tools, never in the product image |
 | `lscr.io/linuxserver/transmission` | C | Torrent stand-in container | Upstream image, unmodified; not our code |
 

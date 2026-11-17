@@ -17,6 +17,9 @@ Command: `cargo run -p harness --locked -- all`
 | T9 | FAIL: sidecar image missing: vpn-sidecar:dev (runs with HARNESS_HOST_MODULE_CONTROL=1; checks the image before touching the module; starts `vpn` alone via `compose up vpn`, then checks its non-zero exit, a clear wireguard error in its logs, and that dependents are blocked) | not run | not run locally (no host module control on Docker Desktop; first real run is the wave 4 gate CI run) |
 | T10 | FAIL: sidecar image missing: vpn-sidecar:dev | not run | PASS |
 | T11 | FAIL: sidecar image missing: vpn-sidecar:dev (image content walked from every layer of `docker save` via manifest.json, not a container export; nothing filtered by name) | not run | FAIL: README does not mention non-Rust (wave 5) |
+| T12 | pending wave 8 run | not run (T12 is not part of the leaky control list) | pending wave 8 run |
+
+T12 (web UI from another subnet, G8) was added in wave 8 and is not part of the leaky control list (t1 t2 t6). Its cells are filled from the wave 8 run.
 
 Owner amendment 2026-11-17: ARP is outside SPEC 6.2. T2 and T3 ignore ARP in the leak check, and T6 never matched ARP (now explicit in code). T4 is unchanged and still counts ARP.
 
