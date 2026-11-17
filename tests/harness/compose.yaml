@@ -134,7 +134,6 @@ services:
       net.ipv6.conf.default.disable_ipv6: 1
     volumes:
       - ./keys/server.conf:/etc/wireguard/wg0.conf:ro
-      - ${HARNESS_RUN_DIR:-./.run/manual}/pcap:/pcap
     networks:
       lan:
         ipv4_address: 10.231.0.2

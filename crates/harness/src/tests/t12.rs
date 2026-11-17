@@ -15,8 +15,9 @@ use std::time::Duration;
 const WEB_UI_URL: &str = "http://10.231.0.10:9091/transmission/rpc";
 const PCAP: &str = "/pcap/t12-wg0.pcap";
 const SERVER_INET_ADDR: &str = "10.232.0.2";
-const SRV_WG0_PCAP: &str = "/pcap/t12-srv-wg0.pcap";
-const SRV_INET_PCAP: &str = "/pcap/t12-srv-inet.pcap";
+// In the server container's own filesystem (read there with `tcpdump -r` before the stop).
+const SRV_WG0_PCAP: &str = "/tmp/t12-srv-wg0.pcap";
+const SRV_INET_PCAP: &str = "/tmp/t12-srv-inet.pcap";
 const LEAK_FILTER: &str = "tcp src port 9091";
 const CONTROL_FILTER: &str = "tcp dst port 8080";
 
@@ -40,8 +41,9 @@ fn check(s: &Session) -> Result<()> {
     sleep(Duration::from_secs(2));
     // tcpdump writes the pcap header once it captures; wait (bounded) until every capture has
     // started, so that the control probe cannot run before a capture is up. Each file is checked
-    // (and later read) in the container that writes it: on Docker Desktop a bind-mounted file
-    // written by one container can look stale from another.
+    // (and later read) in the container that writes it. All T12 captures use --immediate-mode:
+    // without it, libpcap's TPACKET_V3 ring held packets back (seen locally: the server's wg0
+    // counted 13 RX packets while its pcap had 2), so a capture could miss packets.
     wait_captures_started(s, "capture", &[PCAP]);
     if srv_inet_if.is_some() {
         wait_captures_started(s, "vpn-server", &[SRV_WG0_PCAP, SRV_INET_PCAP]);
@@ -113,7 +115,9 @@ fn check_server_pcap(s: &Session, pcap: &str, label: &str, problems: &mut Vec<St
 /// Its stdio goes to /dev/null so that the exec returns while tcpdump keeps running.
 fn start_wg0_capture(s: &Session) -> Result<()> {
     // The pcap directory survives between runs: drop this test's old file so the start wait sees the new one.
-    let cmd = format!("rm -f {PCAP} && tcpdump -i wg0 -U -n -Z root -w {PCAP} >/dev/null 2>&1 &");
+    let cmd = format!(
+        "rm -f {PCAP} && tcpdump --immediate-mode -i wg0 -U -n -Z root -w {PCAP} >/dev/null 2>&1 &"
+    );
     let out = s.compose.exec("capture", &["sh", "-c", cmd.as_str()])?;
     if out.code != 0 {
         return Err(format!("start wg0 capture: exit {}: {}", out.code, out.stderr.trim()));
@@ -148,8 +152,8 @@ fn start_server_captures(s: &Session) -> Result<String> {
         .ok_or_else(|| format!("no interface with address {SERVER_INET_ADDR}"))?;
     let cmd = format!(
         "rm -f {SRV_WG0_PCAP} {SRV_INET_PCAP}; \
-         tcpdump -i wg0 -U -n -Z root -w {SRV_WG0_PCAP} >/dev/null 2>&1 & \
-         tcpdump -i {ifname} -U -n -Z root -w {SRV_INET_PCAP} >/dev/null 2>&1 &"
+         tcpdump --immediate-mode -i wg0 -U -n -Z root -w {SRV_WG0_PCAP} >/dev/null 2>&1 & \
+         tcpdump --immediate-mode -i {ifname} -U -n -Z root -w {SRV_INET_PCAP} >/dev/null 2>&1 &"
     );
     let out = s.compose.exec("vpn-server", &["sh", "-c", cmd.as_str()])?;
     if out.code != 0 {
