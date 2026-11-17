@@ -93,10 +93,34 @@ pub fn require_sidecar() -> Result<()> {
     }
 }
 
+/// Leaves no leecher data from a previous run under `<run_dir>/leech`: removes the dir, or, if
+/// that fails (files owned by the container uid on a Linux host), moves it aside to a unique
+/// `leech.stale-<nanos>` sibling. A missing dir is fine.
+fn clear_leech(run_dir: &Path) -> Result<()> {
+    let leech = run_dir.join("leech");
+    if !leech.exists() {
+        return Ok(());
+    }
+    if std::fs::remove_dir_all(&leech).is_ok() {
+        return Ok(());
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let stale = run_dir.join(format!("leech.stale-{nanos}"));
+    std::fs::rename(&leech, &stale).map_err(|e| format!("clear {}: {e}", leech.display()))
+}
+
 impl Compose {
-    /// Creates the run dir and subdirs pcap, seed, watch, torrents; runs `down` for a clean start.
+    /// Runs `down` for a clean start, empties `leech` (a previous run's download would be
+    /// re-verified by the leecher, so the transfer would start near complete), then creates
+    /// the run dir and subdirs pcap, seed, watch, torrents, leech.
     pub fn new(test_id: &str) -> Result<Compose> {
         let run_dir = workspace_root()?.join("tests/harness/.run").join(test_id);
+        let c = Compose { test_id: test_id.to_string(), run_dir: run_dir.clone() };
+        c.down();
+        clear_leech(&run_dir)?;
         for sub in ["pcap", "seed", "watch", "torrents", "leech"] {
             let dir = run_dir.join(sub);
             std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
@@ -104,8 +128,6 @@ impl Compose {
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777))
                 .map_err(|e| format!("chmod {}: {e}", dir.display()))?;
         }
-        let c = Compose { test_id: test_id.to_string(), run_dir };
-        c.down();
         Ok(c)
     }
 
@@ -298,5 +320,19 @@ mod tests {
     #[test]
     fn wait_for_succeeds_immediately() {
         assert!(wait_for("always", Duration::from_secs(1), || Ok(true)).is_ok());
+    }
+
+    #[test]
+    fn clear_leech_drops_previous_download() {
+        let run_dir = std::env::temp_dir().join(format!("rmbx-clear-leech-{}", std::process::id()));
+        let complete = run_dir.join("leech").join("complete");
+        std::fs::create_dir_all(&complete).unwrap();
+        std::fs::write(complete.join("payload.bin"), b"old").unwrap();
+        std::fs::write(run_dir.join("keep"), b"x").unwrap();
+        clear_leech(&run_dir).unwrap();
+        assert!(!run_dir.join("leech").exists());
+        assert!(run_dir.join("keep").exists());
+        clear_leech(&run_dir).unwrap(); // missing dir is fine
+        std::fs::remove_dir_all(&run_dir).unwrap();
     }
 }

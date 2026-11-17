@@ -54,7 +54,7 @@ CLI: `list` | `all` | `t1 .. t11` (several). Stdout: exactly one line per test r
 prefixed `[harness]`. Exit 0 iff every test run passed.
 Env: `SIDECAR_IMAGE` (default `vpn-sidecar:dev`), `TORRENT_IMAGE`, `HARNESS_HOST_MODULE_CONTROL`.
 Every test except T8 first checks `docker image inspect $SIDECAR_IMAGE`; missing -> `FAIL: sidecar image missing: <name>`.
-Each test: own run dir `tests/harness/.run/<tN>/` (gitignored), `compose down -v` before and after.
+Each test: own run dir `tests/harness/.run/<tN>/` (gitignored), `compose down -v` before and after. After the first `down`, `<tN>/leech` is emptied (a previous run's download would be re-verified and the transfer would start near complete; T3 then cannot gain 2 MiB).
 Payload: 32 MiB deterministic bytes (xorshift seed 1) at `<run>/seed/payload.bin`; the seeder creates
 `/torrents/payload.torrent` with `transmission-create -p -t http://10.232.0.10:8000/announce` then copies
 it into `/watch`. Leecher adds it by RPC (`torrent-add` with base64 `metainfo`) through
