@@ -4,12 +4,14 @@
 
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
 use std::process::Command;
 use std::thread::sleep;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CONF_PATH: &str = "/config/wg0.conf";
-const WG_TMP_PATH: &str = "/tmp/wg.conf";
+const WG_TMP_PATH: &str = "/run/vpn/wg.conf";
 const RESOLV_PATH: &str = "/etc/resolv.conf";
 const IFACE: &str = "wg0";
 
@@ -91,7 +93,13 @@ fn bring_up(conf: &Conf, gw: &str) -> Result<(), String> {
     step("ip link add wg0 type wireguard", "ip", &["link", "add", IFACE, "type", "wireguard"])?;
     write_wg_conf(conf)?;
     println!("[control] wrote {WG_TMP_PATH}");
-    step("wg setconf wg0 /tmp/wg.conf", "wg", &["setconf", IFACE, WG_TMP_PATH])?;
+    let setconf = step(
+        "wg setconf wg0 /run/vpn/wg.conf",
+        "wg",
+        &["setconf", IFACE, WG_TMP_PATH],
+    );
+    let _ = std::fs::remove_file(WG_TMP_PATH);
+    setconf?;
     step("ip address add <Address> dev wg0", "ip", &["address", "add", &conf.address, "dev", IFACE])?;
     step("ip link set wg0 up", "ip", &["link", "set", IFACE, "up"])?;
     let ep_route = format!("{}/32", endpoint_ip(&conf.endpoint));
@@ -149,7 +157,19 @@ fn write_wg_conf(conf: &Conf) -> Result<(), String> {
     if let Some(k) = &conf.keepalive {
         s.push_str(&format!("PersistentKeepalive = {k}\n"));
     }
-    std::fs::write(WG_TMP_PATH, s).map_err(|e| format!("write {WG_TMP_PATH}: {e}"))
+    if let Some(parent) = Path::new(WG_TMP_PATH).parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true).mode(0o600);
+    let mut f = opts
+        .open(WG_TMP_PATH)
+        .map_err(|e| format!("open {WG_TMP_PATH}: {e}"))?;
+    std::fs::set_permissions(WG_TMP_PATH, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("chmod {WG_TMP_PATH}: {e}"))?;
+    f.write_all(s.as_bytes())
+        .map_err(|e| format!("write {WG_TMP_PATH}: {e}"))
 }
 
 fn write_resolv(dns: &str) -> Result<(), String> {

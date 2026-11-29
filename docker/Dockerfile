@@ -6,19 +6,9 @@
 # The builder stage always runs on the build host's native platform (no QEMU)
 # and cross-compiles to the target architecture with rust-lld.
 
-FROM --platform=$BUILDPLATFORM rust:1-bookworm AS build
+FROM --platform=$BUILDPLATFORM rust:1-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94 AS build
 
 ARG TARGETARCH
-
-# libclang: build-time only, needed by bindgen in rustables-sys.
-# Linux kernel headers for the other architecture let bindgen parse
-# <linux/netlink.h> etc. when targeting a foreign arch.
-RUN apt-get update \
- && apt-get install -y --no-install-recommends \
-      libclang-dev \
-      linux-libc-dev-amd64-cross \
-      linux-libc-dev-arm64-cross \
- && rm -rf /var/lib/apt/lists/*
 
 RUN case "$TARGETARCH" in \
       amd64) echo x86_64-unknown-linux-musl > /rust-target ;; \
@@ -30,11 +20,9 @@ RUN case "$TARGETARCH" in \
 WORKDIR /src
 COPY . .
 
-# Per-target linker and bindgen settings.
+# Per-target linker settings.
 ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
-    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
-    BINDGEN_EXTRA_CLANG_ARGS_x86_64_unknown_linux_musl="-I/usr/x86_64-linux-gnu/include" \
-    BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_musl="-I/usr/aarch64-linux-gnu/include"
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
 
 RUN T="$(cat /rust-target)" \
  && RUSTFLAGS="-C linker-flavor=ld.lld -C link-self-contained=yes" \

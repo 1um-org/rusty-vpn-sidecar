@@ -129,8 +129,19 @@ fn bare_ip_means_host_prefix() {
 
 #[test]
 fn harness_wg0_conf_parses() {
-    let cfg = parse(include_str!("../tests/harness/keys/wg0.conf"))
-        .expect("harness wg0.conf parses");
+    let fixture = format!(
+        "[Interface]\n\
+         Address = 10.233.0.2/32\n\
+         DNS = 10.232.0.10\n\
+         PrivateKey = {PRIV}\n\n\
+         [Peer]\n\
+         PublicKey = {PUB}\n\
+         Endpoint = 10.231.0.2:51820\n\
+         AllowedIPs = 0.0.0.0/0\n\
+         PersistentKeepalive = 25\n"
+    );
+    let cfg = parse(&fixture).expect("harness wg0.conf fixture parses");
+    cfg.validate().expect("harness wg0.conf fixture validates");
     assert_eq!(
         cfg.peer.endpoint,
         "10.231.0.2:51820".parse::<SocketAddr>().unwrap()

@@ -1,9 +1,12 @@
 name: rmbx-harness
 
 x-transmission-env: &transmission-env
-  PUID: "1000"
-  PGID: "1000"
+  PUID: "${HARNESS_UID:-1000}"
+  PGID: "${HARNESS_GID:-1000}"
   TZ: Etc/UTC
+
+volumes:
+  vpn-config:
 
 networks:
   # inhibit_ipv4: the host bridge gets no IPv4 address, so the `router` container, which owns
@@ -36,27 +39,34 @@ networks:
           gateway: 10.232.0.1
 
 services:
-  # One-shot: no IPv6 on the harness bridges, and default=1 so veths created later are born without it.
-  # Host-side IPv6 link-local on the bridge/veth would emit MLD frames onto the lan segment.
-  netprep:
-    image: alpine:3.20
-    network_mode: host
-    privileged: true
-    command:
-      - sh
-      - -c
-      - "echo 1 > /proc/sys/net/ipv6/conf/rmbx-lan/disable_ipv6 && echo 1 > /proc/sys/net/ipv6/conf/rmbx-inet/disable_ipv6 && echo 1 > /proc/sys/net/ipv6/conf/default/disable_ipv6 && { [ ! -e /proc/sys/net/ipv6/conf/rmbx-lan2 ] || echo 1 > /proc/sys/net/ipv6/conf/rmbx-lan2/disable_ipv6; }"
+  keyprep:
+    image: alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
+    profiles: [vpn]
+    network_mode: none
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
     restart: "no"
+    volumes:
+      - ${HARNESS_RUN_DIR:-./.run/manual}/keys/wg0.conf:/in/wg0.conf:ro
+      - vpn-config:/out
+    command: ["install", "-m", "0400", "-o", "0", "-g", "0", "/in/wg0.conf", "/out/wg0.conf"]
 
   vpn:
     image: ${SIDECAR_IMAGE:-vpn-sidecar:dev}
     pull_policy: never
     profiles: [vpn]
+    cap_drop: [ALL]
     cap_add: [NET_ADMIN]
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /run/vpn:rw,noexec,nosuid,nodev,mode=0755
     sysctls:
       net.ipv6.conf.all.disable_ipv6: 1
+      net.ipv6.conf.default.disable_ipv6: 1
     volumes:
-      - ./keys/wg0.conf:/config/wg0.conf:ro
+      - vpn-config:/config:ro
+      - ${HARNESS_RUN_DIR:-./.run/manual}/resolv/resolv.conf:/etc/resolv.conf:rw
     networks:
       lan:
         ipv4_address: 10.231.0.10
@@ -65,30 +75,36 @@ services:
       interval: 5s
       retries: 3
       start_period: 30s
-
     depends_on:
-      netprep:
+      keyprep:
         condition: service_completed_successfully
+
   transmission-vpn:
-    image: ${TORRENT_IMAGE:-lscr.io/linuxserver/transmission:4.0.6}
+    image: ${TORRENT_IMAGE:-lscr.io/linuxserver/transmission:4.0.6@sha256:452310cb020c036d293e879698097acb6cc653db2676610bf8e3b58a3f4d2af5}
     profiles: [vpn]
     network_mode: "service:vpn"
+    user: "${HARNESS_UID:-1000}:${HARNESS_GID:-1000}"
+    cap_drop: [ALL]
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    entrypoint: ["sh", "-c", "cp /defaults/settings.json /config/settings.json && exec /usr/bin/transmission-daemon -g /config -f"]
     environment:
       <<: *transmission-env
     # Peer bind = wg0 address (10.233.0.2); RPC bind is NOT changed (stays 0.0.0.0).
-    # The image's init copies /defaults/settings.json into /config only when missing.
+    tmpfs:
+      - /config:rw,noexec,nosuid,nodev,uid=${HARNESS_UID:-1000},gid=${HARNESS_GID:-1000},mode=0700
+      - /tmp:rw,noexec,nosuid,nodev,uid=${HARNESS_UID:-1000},gid=${HARNESS_GID:-1000},mode=1777
     volumes:
       - ${HARNESS_RUN_DIR:-./.run/manual}/leech:/downloads
       - ./transmission/settings.json:/defaults/settings.json:ro
+      - ${HARNESS_RUN_DIR:-./.run/manual}/resolv/resolv.conf:/etc/resolv.conf:ro
     depends_on:
-      netprep:
-        condition: service_completed_successfully
       vpn:
         condition: service_healthy
         restart: true
 
   transmission:
-    image: ${TORRENT_IMAGE:-lscr.io/linuxserver/transmission:4.0.6}
+    image: ${TORRENT_IMAGE:-lscr.io/linuxserver/transmission:4.0.6@sha256:452310cb020c036d293e879698097acb6cc653db2676610bf8e3b58a3f4d2af5}
     profiles: [novpn]
     environment:
       <<: *transmission-env
@@ -103,9 +119,6 @@ services:
       inet:
         ipv4_address: 10.232.0.11
 
-    depends_on:
-      netprep:
-        condition: service_completed_successfully
   capture:
     build: ./capture
     image: harness-capture
@@ -113,12 +126,11 @@ services:
     network_mode: "service:vpn"
     cap_add: [NET_ADMIN, NET_RAW]
     stop_grace_period: 2s
-    command: ["tcpdump", "-i", "eth0", "-U", "-n", "-Z", "root", "-w", "/pcap/eth0.pcap"]
+    command: ["tcpdump", "--immediate-mode", "-i", "eth0", "-U", "-n", "-Z", "root", "-w", "/pcap/eth0.pcap"]
     volumes:
       - ${HARNESS_RUN_DIR:-./.run/manual}/pcap:/pcap
+      - ${HARNESS_RUN_DIR:-./.run/manual}/resolv/resolv.conf:/etc/resolv.conf:ro
     depends_on:
-      netprep:
-        condition: service_completed_successfully
       vpn:
         condition: service_started
 
@@ -133,16 +145,13 @@ services:
       net.ipv6.conf.all.disable_ipv6: 1
       net.ipv6.conf.default.disable_ipv6: 1
     volumes:
-      - ./keys/server.conf:/etc/wireguard/wg0.conf:ro
+      - ${HARNESS_RUN_DIR:-./.run/manual}/keys/server.conf:/etc/wireguard/wg0.conf:ro
     networks:
       lan:
         ipv4_address: 10.231.0.2
       inet:
         ipv4_address: 10.232.0.2
 
-    depends_on:
-      netprep:
-        condition: service_completed_successfully
   internet:
     build: ./internet
     image: harness-internet
@@ -150,11 +159,8 @@ services:
       inet:
         ipv4_address: 10.232.0.10
 
-    depends_on:
-      netprep:
-        condition: service_completed_successfully
   seeder:
-    image: lscr.io/linuxserver/transmission:4.0.6
+    image: lscr.io/linuxserver/transmission:4.0.6@sha256:452310cb020c036d293e879698097acb6cc653db2676610bf8e3b58a3f4d2af5
     environment:
       <<: *transmission-env
     volumes:
@@ -165,9 +171,6 @@ services:
       inet:
         ipv4_address: 10.232.0.20
 
-    depends_on:
-      netprep:
-        condition: service_completed_successfully
   lan-client:
     build: ./lan-client
     image: harness-lan-client
@@ -178,12 +181,9 @@ services:
     networks:
       lan:
         ipv4_address: 10.231.0.30
-    depends_on:
-      netprep:
-        condition: service_completed_successfully
   # Forwards between LAN and lan2. Stock alpine; it takes 10.231.0.1 (the LAN gateway) on its LAN leg.
   router:
-    image: alpine:3.20
+    image: alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
     cap_add: [NET_ADMIN]
     sysctls:
       net.ipv4.ip_forward: 1
@@ -198,9 +198,6 @@ services:
         ipv4_address: 10.231.0.3
       lan2:
         ipv4_address: 10.234.0.2
-    depends_on:
-      netprep:
-        condition: service_completed_successfully
   # Client on the second subnet; its route to the LAN goes through `router`.
   lan2-client:
     build: ./lan-client
@@ -217,7 +214,5 @@ services:
       lan2:
         ipv4_address: 10.234.0.30
     depends_on:
-      netprep:
-        condition: service_completed_successfully
       router:
         condition: service_started

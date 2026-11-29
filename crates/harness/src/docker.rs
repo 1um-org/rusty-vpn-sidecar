@@ -1,7 +1,6 @@
 //! Docker / Compose wrapper (shells out to the `docker` CLI). DESIGN.md sections 3-4.
 //! Paths are resolved from the workspace root (`env!("CARGO_MANIFEST_DIR")/../..`), not the cwd.
-use crate::{log, Result};
-use std::os::unix::fs::PermissionsExt;
+use crate::{keys, log, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -28,9 +27,11 @@ pub struct ContainerState {
 pub struct Compose {
     pub test_id: String,
     pub run_dir: PathBuf,
+    pub override_file: Option<PathBuf>,
+    pub extra_env: Vec<(String, String)>,
 }
 
-fn workspace_root() -> Result<PathBuf> {
+pub(crate) fn workspace_root() -> Result<PathBuf> {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()
@@ -38,7 +39,7 @@ fn workspace_root() -> Result<PathBuf> {
 }
 
 /// Runs a program with the given args and extra env; never fails on non-zero exit.
-fn run_cmd(program: &str, args: &[String], envs: &[(&str, String)]) -> Result<Output> {
+fn run_cmd(program: &str, args: &[String], envs: &[(String, String)]) -> Result<Output> {
     log(&format!("{program} {}", args.join(" ")));
     let mut cmd = Command::new(program);
     cmd.args(args);
@@ -72,12 +73,14 @@ pub fn sidecar_image() -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "vpn-sidecar:dev".to_string())
 }
-/// `TORRENT_IMAGE` or `lscr.io/linuxserver/transmission:4.0.6`.
+const DEFAULT_TORRENT_IMAGE: &str = "lscr.io/linuxserver/transmission:4.0.6@sha256:452310cb020c036d293e879698097acb6cc653db2676610bf8e3b58a3f4d2af5";
+
+/// `TORRENT_IMAGE` or pinned `lscr.io/linuxserver/transmission:4.0.6@sha256:...`.
 pub fn torrent_image() -> String {
     std::env::var("TORRENT_IMAGE")
         .ok()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "lscr.io/linuxserver/transmission:4.0.6".to_string())
+        .unwrap_or_else(|| DEFAULT_TORRENT_IMAGE.to_string())
 }
 /// `docker image inspect <name>` succeeds.
 pub fn image_exists(name: &str) -> bool {
@@ -113,47 +116,94 @@ fn clear_leech(run_dir: &Path) -> Result<()> {
 }
 
 impl Compose {
+    /// Lightweight constructor for unit tests without running Docker or touching disk.
+    pub fn for_test(test_id: &str, run_dir: PathBuf) -> Compose {
+        Compose {
+            test_id: test_id.to_string(),
+            run_dir,
+            override_file: None,
+            extra_env: Vec::new(),
+        }
+    }
+
     /// Runs `down` for a clean start, empties `leech` (a previous run's download would be
     /// re-verified by the leecher, so the transfer would start near complete), then creates
     /// the run dir and subdirs pcap, seed, watch, torrents, leech.
     pub fn new(test_id: &str) -> Result<Compose> {
         let run_dir = workspace_root()?.join("tests/harness/.run").join(test_id);
-        let c = Compose { test_id: test_id.to_string(), run_dir: run_dir.clone() };
+        let c = Compose::for_test(test_id, run_dir.clone());
         c.down();
         clear_leech(&run_dir)?;
         for sub in ["pcap", "seed", "watch", "torrents", "leech"] {
-            let dir = run_dir.join(sub);
-            std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-            // The seeder runs as uid 1000 and must be able to write /watch and friends.
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777))
-                .map_err(|e| format!("chmod {}: {e}", dir.display()))?;
+            keys::ensure_dir_mode(&run_dir.join(sub), 0o755)?;
         }
+        keys::generate(&run_dir.join("keys"))?;
+        let resolv_dir = run_dir.join("resolv");
+        keys::ensure_dir_mode(&resolv_dir, 0o700)?;
+        // 0666 inside a 0700 host dir lets cap_drop:ALL uid-0 vpn write its bind-mounted resolv.conf on non-root Linux CI.
+        keys::write_file_checked(&resolv_dir.join("resolv.conf"), "", 0o666)?;
         Ok(c)
     }
 
-    fn envs(&self) -> Vec<(&'static str, String)> {
-        vec![
-            ("SIDECAR_IMAGE", sidecar_image()),
-            ("TORRENT_IMAGE", torrent_image()),
-            ("HARNESS_RUN_DIR", self.run_dir.to_string_lossy().into_owned()),
-        ]
+    fn run_uid_gid(&self) -> (String, String) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(m) = std::fs::metadata(&self.run_dir) {
+                if m.uid() >= 1000 {
+                    return (m.uid().to_string(), m.gid().to_string());
+                }
+            }
+        }
+        ("1000".to_string(), "1000".to_string())
     }
 
-    /// Runs `docker compose -f <file> -p <project> --profile <p>... <args>` with the harness env.
-    fn run_compose(&self, profiles: &[&str], args: &[&str]) -> Result<Output> {
+    fn envs(&self) -> Vec<(String, String)> {
+        let (uid, gid) = self.run_uid_gid();
+        let mut out = vec![
+            ("SIDECAR_IMAGE".to_string(), sidecar_image()),
+            (
+                "HARNESS_RUN_DIR".to_string(),
+                self.run_dir.to_string_lossy().into_owned(),
+            ),
+            ("HARNESS_UID".to_string(), uid),
+            ("HARNESS_GID".to_string(), gid),
+        ];
+        if let Ok(img) = std::env::var("TORRENT_IMAGE") {
+            if !img.is_empty() {
+                out.push(("TORRENT_IMAGE".to_string(), img));
+            }
+        }
+        for (k, v) in &self.extra_env {
+            out.push((k.clone(), v.clone()));
+        }
+        out
+    }
+
+    fn compose_argv(&self, profiles: &[&str], args: &[&str]) -> Result<Vec<String>> {
         let compose_file = workspace_root()?.join("tests/harness/compose.yaml");
         let mut argv = vec![
             "compose".to_string(),
             "-f".to_string(),
             compose_file.to_string_lossy().into_owned(),
-            "-p".to_string(),
-            PROJECT.to_string(),
         ];
+        if let Some(ref ovr) = self.override_file {
+            argv.push("-f".to_string());
+            argv.push(ovr.to_string_lossy().into_owned());
+        }
+        argv.push("-p".to_string());
+        argv.push(PROJECT.to_string());
         for p in profiles {
             argv.push("--profile".to_string());
             argv.push(p.to_string());
         }
         argv.extend(to_args(args));
+        Ok(argv)
+    }
+
+    /// Runs `docker compose -f <file> [-f <override>] -p <project> --profile <p>... <args>` with the harness env.
+    fn run_compose(&self, profiles: &[&str], args: &[&str]) -> Result<Output> {
+        let argv = self.compose_argv(profiles, args)?;
         run_cmd("docker", &argv, &self.envs())
     }
 
@@ -334,5 +384,22 @@ mod tests {
         assert!(run_dir.join("keep").exists());
         clear_leech(&run_dir).unwrap(); // missing dir is fine
         std::fs::remove_dir_all(&run_dir).unwrap();
+    }
+
+    #[test]
+    fn compose_supports_override_file_and_extra_env() {
+        let mut c = Compose::for_test("t9c", PathBuf::from("/tmp/rmbx-9c-nonexistent"));
+        c.override_file = Some(PathBuf::from("/tmp/override.yaml"));
+        c.extra_env.push(("PIA_USER".to_string(), "p123".to_string()));
+
+        let argv = c.compose_argv(&["vpn"], &["up", "-d"]).unwrap();
+        let f_count = argv.iter().filter(|a| *a == "-f").count();
+        assert_eq!(f_count, 2);
+        assert!(argv.contains(&"/tmp/override.yaml".to_string()));
+
+        let envs = c.envs();
+        assert!(envs.contains(&("PIA_USER".to_string(), "p123".to_string())));
+        assert!(envs.contains(&("HARNESS_UID".to_string(), "1000".to_string())));
+        assert!(envs.contains(&("HARNESS_GID".to_string(), "1000".to_string())));
     }
 }

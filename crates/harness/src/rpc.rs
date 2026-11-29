@@ -188,7 +188,7 @@ mod tests {
 
     #[test]
     fn url_building() {
-        let c = Compose { test_id: "t".into(), run_dir: PathBuf::from("/x") };
+        let c = Compose::for_test("t", PathBuf::from("/x"));
         assert_eq!(
             Rpc::new(&c, "10.231.0.10").url,
             "http://10.231.0.10:9091/transmission/rpc"
@@ -201,7 +201,7 @@ mod tests {
 
     #[test]
     fn loopback_and_lan_client_vias() {
-        let c = Compose { test_id: "t".into(), run_dir: PathBuf::from("/x") };
+        let c = Compose::for_test("t", PathBuf::from("/x"));
         let lo = Rpc::loopback(&c);
         assert_eq!(lo.url, "http://127.0.0.1:9091/transmission/rpc");
         assert_eq!(lo.via, "capture");
