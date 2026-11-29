@@ -117,7 +117,7 @@ impl PiaEnv {
     }
 
     /// Loads and validates `PIA_*` configuration from an iterator of `(key, value)` pairs.
-    pub fn from_iter<'a, I>(iter: I) -> Result<Self, EnvError>
+    pub fn from_pairs<'a, I>(iter: I) -> Result<Self, EnvError>
     where
         I: IntoIterator<Item = (&'a str, &'a str)>,
     {
@@ -362,7 +362,7 @@ mod tests {
 
     #[test]
     fn valid_defaults_and_debug_redacts_secrets() {
-        let env = PiaEnv::from_iter(base_user_pass()).unwrap();
+        let env = PiaEnv::from_pairs(base_user_pass()).unwrap();
         assert_eq!(env.server_ip, Ipv4Addr::new(198, 51, 100, 10));
         assert_eq!(env.server_cn, "lon401.privacy.network");
         assert_eq!(env.meta_ip, env.server_ip);
@@ -384,7 +384,7 @@ mod tests {
 
     #[test]
     fn token_auth_and_all_optional_overrides_parse() {
-        let env = PiaEnv::from_iter([
+        let env = PiaEnv::from_pairs([
             ("PIA_SERVER_IP", "198.51.100.10"),
             ("PIA_SERVER_CN", "wg01"),
             ("PIA_META_IP", "203.0.113.5"),
@@ -425,7 +425,7 @@ mod tests {
     fn unknown_pia_key_rejected() {
         let mut pairs = base_user_pass();
         pairs.push(("PIA_SEREVR_IP", "198.51.100.99"));
-        let err = PiaEnv::from_iter(pairs).unwrap_err();
+        let err = PiaEnv::from_pairs(pairs).unwrap_err();
         assert!(err.to_string().contains("PIA_SEREVR_IP"));
         assert!(!err.to_string().contains("198.51.100.99"));
     }
@@ -442,7 +442,7 @@ mod tests {
             "::1",
             "secret_bad_ip.example",
         ] {
-            let err = PiaEnv::from_iter([
+            let err = PiaEnv::from_pairs([
                 ("PIA_SERVER_IP", bad_ip),
                 ("PIA_SERVER_CN", "cn.example"),
                 ("PIA_TOKEN", "tok"),
@@ -450,7 +450,7 @@ mod tests {
             .unwrap_err();
             assert!(!err.to_string().contains("secret_bad_ip"));
 
-            let err_meta = PiaEnv::from_iter([
+            let err_meta = PiaEnv::from_pairs([
                 ("PIA_SERVER_IP", "198.51.100.10"),
                 ("PIA_SERVER_CN", "cn.example"),
                 ("PIA_META_IP", bad_ip),
@@ -475,7 +475,7 @@ mod tests {
             overlong_label.as_str(),
             "secret_bad_cn!",
         ] {
-            let err = PiaEnv::from_iter([
+            let err = PiaEnv::from_pairs([
                 ("PIA_SERVER_IP", "198.51.100.10"),
                 ("PIA_SERVER_CN", bad_cn),
                 ("PIA_TOKEN", "tok"),
@@ -488,20 +488,20 @@ mod tests {
     #[test]
     fn credentials_validation_fails_closed_without_echo() {
         // Missing all creds
-        assert!(PiaEnv::from_iter([
+        assert!(PiaEnv::from_pairs([
             ("PIA_SERVER_IP", "198.51.100.10"),
             ("PIA_SERVER_CN", "cn.example"),
         ])
         .is_err());
 
         // User without pass, pass without user
-        assert!(PiaEnv::from_iter([
+        assert!(PiaEnv::from_pairs([
             ("PIA_SERVER_IP", "198.51.100.10"),
             ("PIA_SERVER_CN", "cn.example"),
             ("PIA_USER", "u"),
         ])
         .is_err());
-        assert!(PiaEnv::from_iter([
+        assert!(PiaEnv::from_pairs([
             ("PIA_SERVER_IP", "198.51.100.10"),
             ("PIA_SERVER_CN", "cn.example"),
             ("PIA_PASS", "p"),
@@ -510,7 +510,7 @@ mod tests {
 
         // Empty, control chars, colon in user
         for bad in ["", "secret\r", "secret\n", "secret\0", "user:colon"] {
-            let err = PiaEnv::from_iter([
+            let err = PiaEnv::from_pairs([
                 ("PIA_SERVER_IP", "198.51.100.10"),
                 ("PIA_SERVER_CN", "cn.example"),
                 ("PIA_USER", bad),
@@ -522,7 +522,7 @@ mod tests {
         }
 
         for bad in ["", "secret\r", "secret\n", "secret\0"] {
-            let err_p = PiaEnv::from_iter([
+            let err_p = PiaEnv::from_pairs([
                 ("PIA_SERVER_IP", "198.51.100.10"),
                 ("PIA_SERVER_CN", "cn.example"),
                 ("PIA_USER", "gooduser"),
@@ -531,7 +531,7 @@ mod tests {
             .unwrap_err();
             assert!(!err_p.to_string().contains("secret"));
 
-            let err_t = PiaEnv::from_iter([
+            let err_t = PiaEnv::from_pairs([
                 ("PIA_SERVER_IP", "198.51.100.10"),
                 ("PIA_SERVER_CN", "cn.example"),
                 ("PIA_TOKEN", bad),
@@ -546,7 +546,7 @@ mod tests {
         for key in ["PIA_AUTH_PORT", "PIA_WG_API_PORT", "PIA_PF_PORT"] {
             for bad in ["", "0", "+443", "443 ", "65536", "abc"] {
                 assert!(
-                    PiaEnv::from_iter([
+                    PiaEnv::from_pairs([
                         ("PIA_SERVER_IP", "198.51.100.10"),
                         ("PIA_SERVER_CN", "cn.example"),
                         ("PIA_TOKEN", "tok"),
@@ -560,7 +560,7 @@ mod tests {
 
         for bad_bool in ["", "1", "0", "yes", "no", " true"] {
             assert!(
-                PiaEnv::from_iter([
+                PiaEnv::from_pairs([
                     ("PIA_SERVER_IP", "198.51.100.10"),
                     ("PIA_SERVER_CN", "cn.example"),
                     ("PIA_TOKEN", "tok"),
@@ -581,7 +581,7 @@ mod tests {
             "/run/vpn/port\0",
         ] {
             assert!(
-                PiaEnv::from_iter([
+                PiaEnv::from_pairs([
                     ("PIA_SERVER_IP", "198.51.100.10"),
                     ("PIA_SERVER_CN", "cn.example"),
                     ("PIA_TOKEN", "tok"),
@@ -594,7 +594,7 @@ mod tests {
 
         for bad_ka in ["", "0", "3601", "+60", "abc"] {
             assert!(
-                PiaEnv::from_iter([
+                PiaEnv::from_pairs([
                     ("PIA_SERVER_IP", "198.51.100.10"),
                     ("PIA_SERVER_CN", "cn.example"),
                     ("PIA_TOKEN", "tok"),
@@ -607,7 +607,7 @@ mod tests {
 
         for bad_ca in ["", "/etc/pia/", "/etc/../ca.crt", "/etc/ca.crt\0"] {
             assert!(
-                PiaEnv::from_iter([
+                PiaEnv::from_pairs([
                     ("PIA_SERVER_IP", "198.51.100.10"),
                     ("PIA_SERVER_CN", "cn.example"),
                     ("PIA_TOKEN", "tok"),
@@ -634,7 +634,7 @@ mod tests {
             nine_dns.as_str(),
         ] {
             assert!(
-                PiaEnv::from_iter([
+                PiaEnv::from_pairs([
                     ("PIA_SERVER_IP", "198.51.100.10"),
                     ("PIA_SERVER_CN", "cn.example"),
                     ("PIA_TOKEN", "tok"),

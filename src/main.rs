@@ -3,13 +3,34 @@
 //! `health`: check the tunnel and exit.
 
 #[cfg(target_os = "linux")]
+async fn shutdown_cleanup(prefix: &str, pf_path: Option<&std::path::Path>) {
+    use vpn_sidecar::tunnel::KernelTunnel;
+    use vpn_sidecar::{firewall, pia};
+
+    if let Some(path) = pf_path {
+        match pia::pf::remove_port_file(path) {
+            Ok(()) => eprintln!("vpn-sidecar: {prefix}: PIA port file removed"),
+            Err(e) => eprintln!("vpn-sidecar: {prefix}: PIA port file remove failed: {e}"),
+        }
+    }
+    let mut tunnel = KernelTunnel::new("wg0");
+    match tunnel.down().await {
+        Ok(()) => eprintln!("vpn-sidecar: {prefix}: wg0 deleted"),
+        Err(e) => eprintln!("vpn-sidecar: {prefix}: wg0 delete failed: {e}"),
+    }
+    match firewall::apply_drop_all() {
+        Ok(()) => eprintln!("vpn-sidecar: {prefix}: drop-all firewall applied"),
+        Err(e) => eprintln!("vpn-sidecar: {prefix}: drop-all firewall failed: {e}"),
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::process::ExitCode {
     use std::process::ExitCode;
 
     use tokio::signal::unix::{signal, SignalKind};
-    use vpn_sidecar::tunnel::KernelTunnel;
-    use vpn_sidecar::{firewall, health, run, startup};
+    use vpn_sidecar::{health, run, startup};
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
@@ -40,10 +61,15 @@ async fn main() -> std::process::ExitCode {
         }
     };
 
+    let mut port_file: Option<std::path::PathBuf> = None;
+    let mut started = false;
     let session = async {
         let mut steps = startup::LinuxSteps::from_env();
         let mut log = |line: &str| eprintln!("vpn-sidecar: {line}");
         let cfg = startup::startup(&mut steps, &mut log).await?;
+        started = true;
+        let pf_cfg = steps.take_pf_config();
+        port_file = steps.port_file().map(std::path::Path::to_path_buf);
         let next_hop = steps
             .next_hop()
             .ok_or_else(|| "no endpoint next hop recorded".to_string())?;
@@ -51,7 +77,7 @@ async fn main() -> std::process::ExitCode {
             .outer_iface()
             .ok_or_else(|| "no outer interface recorded".to_string())?
             .to_string();
-        run::run(&cfg, next_hop, &outer_iface, &mut log).await
+        run::run(&cfg, next_hop, &outer_iface, pf_cfg, &mut log).await
     };
 
     let outcome = tokio::select! {
@@ -64,18 +90,13 @@ async fn main() -> std::process::ExitCode {
         Some(Ok(())) => ExitCode::SUCCESS,
         Some(Err(e)) => {
             eprintln!("vpn-sidecar: error: {e}");
+            if started || port_file.is_some() {
+                shutdown_cleanup("cleanup", port_file.as_deref()).await;
+            }
             ExitCode::from(1)
         }
         None => {
-            let mut tunnel = KernelTunnel::new("wg0");
-            match tunnel.down().await {
-                Ok(()) => eprintln!("vpn-sidecar: signal: wg0 deleted"),
-                Err(e) => eprintln!("vpn-sidecar: signal: wg0 delete failed: {e}"),
-            }
-            match firewall::apply_drop_all() {
-                Ok(()) => eprintln!("vpn-sidecar: signal: drop-all firewall applied"),
-                Err(e) => eprintln!("vpn-sidecar: signal: drop-all firewall failed: {e}"),
-            }
+            shutdown_cleanup("signal", port_file.as_deref()).await;
             ExitCode::from(1)
         }
     }

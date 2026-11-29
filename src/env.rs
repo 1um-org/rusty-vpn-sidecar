@@ -160,16 +160,16 @@ impl ResolvedEnv {
     }
 
     /// Loads and validates environment variables from an iterator of `(key, value)` pairs.
-    pub fn from_iter<'a, I>(iter: I) -> Result<Self, EnvError>
+    pub fn from_pairs<'a, I>(iter: I) -> Result<Self, EnvError>
     where
         I: IntoIterator<Item = (&'a str, &'a str)>,
     {
-        Self::from_iter_with_default_wg_path(iter, Path::new(DEFAULT_WG_CONFIG_PATH))
+        Self::from_pairs_with_default_wg_path(iter, Path::new(DEFAULT_WG_CONFIG_PATH))
     }
 
     /// Loads and validates environment variables from `(key, value)` pairs,
     /// using `default_wg_path` when `WG_CONFIG_PATH` is unset in static mode.
-    pub fn from_iter_with_default_wg_path<'a, I>(
+    pub fn from_pairs_with_default_wg_path<'a, I>(
         iter: I,
         default_wg_path: &Path,
     ) -> Result<Self, EnvError>
@@ -563,7 +563,7 @@ mod tests {
 
     #[test]
     fn resolved_env_defaults_to_static_and_validates_wg_config_path() {
-        let env = ResolvedEnv::from_iter([]).unwrap();
+        let env = ResolvedEnv::from_pairs([]).unwrap();
         assert_eq!(
             env.mode,
             VpnMode::Static {
@@ -571,7 +571,7 @@ mod tests {
             }
         );
 
-        let custom = ResolvedEnv::from_iter([
+        let custom = ResolvedEnv::from_pairs([
             ("VPN_MODE", "static"),
             ("WG_CONFIG_PATH", "/etc/wireguard/custom.conf"),
         ])
@@ -585,7 +585,7 @@ mod tests {
 
         for bad_mode in ["", "STATIC", "PIA", "wireguard", "auto"] {
             assert!(
-                ResolvedEnv::from_iter([("VPN_MODE", bad_mode)]).is_err(),
+                ResolvedEnv::from_pairs([("VPN_MODE", bad_mode)]).is_err(),
                 "{bad_mode}"
             );
         }
@@ -600,7 +600,7 @@ mod tests {
             "/config/wg0.conf\0",
         ] {
             assert!(
-                ResolvedEnv::from_iter([("WG_CONFIG_PATH", bad_path)]).is_err(),
+                ResolvedEnv::from_pairs([("WG_CONFIG_PATH", bad_path)]).is_err(),
                 "{bad_path}"
             );
         }
@@ -609,16 +609,16 @@ mod tests {
     #[test]
     fn resolved_env_detects_pia_from_any_pia_prefix_and_fails_closed_on_partial() {
         // Partial known PIA_* var triggers PIA mode and fails closed (never falls back to static).
-        assert!(ResolvedEnv::from_iter([("PIA_USER", "p123")]).is_err());
+        assert!(ResolvedEnv::from_pairs([("PIA_USER", "p123")]).is_err());
 
         // Unknown PIA_* var triggers PIA mode and fails closed.
-        assert!(ResolvedEnv::from_iter([("PIA_UNKNOWN", "1")]).is_err());
+        assert!(ResolvedEnv::from_pairs([("PIA_UNKNOWN", "1")]).is_err());
 
         // Explicit VPN_MODE=pia without PIA_* fails closed.
-        assert!(ResolvedEnv::from_iter([("VPN_MODE", "pia")]).is_err());
+        assert!(ResolvedEnv::from_pairs([("VPN_MODE", "pia")]).is_err());
 
         // Complete PIA config auto-detects PIA mode when VPN_MODE is unset.
-        let pia = ResolvedEnv::from_iter([
+        let pia = ResolvedEnv::from_pairs([
             ("PIA_SERVER_IP", "198.51.100.10"),
             ("PIA_SERVER_CN", "lon401.privacy.network"),
             ("PIA_TOKEN", "tok123"),

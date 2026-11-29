@@ -124,7 +124,7 @@ pub async fn get_with_timeout(
         tls.flush().await.map_err(|e| HttpError::Io(e.kind()))?;
         drop(req);
 
-        let mut raw = Zeroizing::new(Vec::with_capacity(4096));
+        let mut raw = Zeroizing::new(Vec::with_capacity(MAX_RESPONSE_BYTES));
         let mut chunk = Zeroizing::new([0u8; 4096]);
         loop {
             let n = tls
@@ -192,7 +192,7 @@ fn build_get_request(
                 .ok_or(HttpError::InvalidRequest("Basic credentials too large"))?;
             let mut b64 = Zeroizing::new(vec![0u8; b64_len]);
             let written = STANDARD
-                .encode_slice(&*pair, &mut *b64)
+                .encode_slice(&pair, &mut b64)
                 .map_err(|_| HttpError::InvalidRequest("Basic credentials too large"))?;
             b64.truncate(written);
             Some(b64)

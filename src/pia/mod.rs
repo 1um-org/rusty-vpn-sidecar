@@ -6,6 +6,7 @@
 
 pub mod config;
 pub mod http;
+pub mod pf;
 pub mod tls;
 
 use std::fmt;
@@ -458,7 +459,7 @@ mod tests {
             format!(r#"{{"status":"ERR","server_key":"{server_pub}","server_port":1337,"peer_ip":"10.1.1.2","server_vip":"10.1.1.1","dns_servers":["10.0.0.242"]}}"#),
             format!(r#"{{"status":"OK","server_key":"{server_pub}","server_port":0,"peer_ip":"10.1.1.2","server_vip":"10.1.1.1","dns_servers":["10.0.0.242"]}}"#),
             format!(r#"{{"status":"OK","server_key":"{zero_key}","server_port":1337,"peer_ip":"10.1.1.2","server_vip":"10.1.1.1","dns_servers":["10.0.0.242"]}}"#),
-            format!(r#"{{"status":"OK","server_key":"!!!bad-b64!!!","server_port":1337,"peer_ip":"10.1.1.2","server_vip":"10.1.1.1","dns_servers":["10.0.0.242"]}}"#),
+            r#"{"status":"OK","server_key":"!!!bad-b64!!!","server_port":1337,"peer_ip":"10.1.1.2","server_vip":"10.1.1.1","dns_servers":["10.0.0.242"]}"#.to_string(),
             format!(r#"{{"status":"OK","server_key":"{short_key}","server_port":1337,"peer_ip":"10.1.1.2","server_vip":"10.1.1.1","dns_servers":["10.0.0.242"]}}"#),
             format!(r#"{{"status":"OK","server_key":"{server_pub}","server_port":1337,"peer_ip":"127.0.0.1","server_vip":"10.1.1.1","dns_servers":["10.0.0.242"]}}"#),
             format!(r#"{{"status":"OK","server_key":"{server_pub}","server_port":1337,"peer_ip":"10.1.1.2","server_vip":"0.0.0.0","dns_servers":["10.0.0.242"]}}"#),

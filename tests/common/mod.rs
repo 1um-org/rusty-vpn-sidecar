@@ -1,5 +1,7 @@
 //! Shared test-only helpers for integration tests.
 
+pub mod pki;
+
 use futures::TryStreamExt;
 use rtnetlink::packet_route::rule::RuleMessage;
 use rtnetlink::{Handle, IpVersion};

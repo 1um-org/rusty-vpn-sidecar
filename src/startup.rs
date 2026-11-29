@@ -249,6 +249,40 @@ impl Backend<'_> {
             Backend::Fake(s) => s.step("clear_tunnel_routing"),
         }
     }
+
+    fn save_pf_context(
+        &mut self,
+        pia: &PiaEnv,
+        anchor: &TrustAnchor<'static>,
+        reg: &PiaRegistration,
+        cfg: &WgConfig,
+        env: &SidecarEnv,
+    ) -> Result<(), String> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Backend::Real(s) => s.save_pf_context(pia, anchor, reg, cfg, env),
+            #[cfg(test)]
+            Backend::Fake(s) => {
+                let _ = (anchor, reg, cfg, env);
+                s.pf_enabled = Some(pia.pf_enabled);
+                Ok(())
+            }
+        }
+    }
+
+    fn clear_pf_context(&mut self) {
+        match self {
+            #[cfg(target_os = "linux")]
+            Backend::Real(s) => {
+                s.pf_config = None;
+                s.port_file = None;
+            }
+            #[cfg(test)]
+            Backend::Fake(s) => {
+                s.pf_enabled = None;
+            }
+        }
+    }
 }
 
 /// Logs `msg` and returns it, for use as an error value.
@@ -317,6 +351,8 @@ async fn apply_pia(
     log("apply firewall");
     steps.runtime_fw(&cfg, env, "runtime_fw").await?;
 
+    steps.save_pf_context(pia, anchor, &reg, &cfg, env)?;
+
     Ok(cfg)
 }
 
@@ -326,6 +362,7 @@ async fn rollback_and_fail(
     log: &mut dyn FnMut(&str),
     err: String,
 ) -> Result<WgConfig, String> {
+    steps.clear_pf_context();
     log(&err);
     log("rollback: delete wg0 and restore drop-all firewall");
     if let Err(de) = steps.tunnel_down().await {
@@ -439,7 +476,8 @@ pub struct LinuxSteps {
     tunnel: crate::tunnel::KernelTunnel,
     outer: Option<ValidatedOuter>,
     next_hop: Option<std::net::Ipv4Addr>,
-    pia_registration: Option<PiaRegistration>,
+    pf_config: Option<crate::pia::pf::PfConfig>,
+    port_file: Option<std::path::PathBuf>,
 }
 
 #[cfg(target_os = "linux")]
@@ -452,7 +490,8 @@ impl LinuxSteps {
             tunnel: crate::tunnel::KernelTunnel::new("wg0"),
             outer: None,
             next_hop: None,
-            pia_registration: None,
+            pf_config: None,
+            port_file: None,
         }
     }
 
@@ -473,10 +512,15 @@ impl LinuxSteps {
         self.outer.as_ref().map(|o| o.iface.as_str())
     }
 
-    /// The active PIA registration (including `server_vip` and token), if PIA
-    /// mode ran.
-    pub fn pia_registration(&self) -> Option<&PiaRegistration> {
-        self.pia_registration.as_ref()
+    /// Takes the PIA port-forwarding configuration if PIA mode ran with
+    /// `PIA_PF_ENABLED=true`.
+    pub fn take_pf_config(&mut self) -> Option<crate::pia::pf::PfConfig> {
+        self.pf_config.take()
+    }
+
+    /// Path to `PIA_PORT_FILE` if PIA port forwarding was enabled during `startup`.
+    pub fn port_file(&self) -> Option<&Path> {
+        self.port_file.as_deref()
     }
 
     async fn drop_all(&mut self) -> Result<(), String> {
@@ -566,14 +610,16 @@ impl LinuxSteps {
                 .map_err(|e| e.to_string())?;
         }
 
-        let reg = crate::pia::bootstrap(pia, anchor)
+        crate::pia::bootstrap(pia, anchor)
             .await
-            .map_err(|e| e.to_string())?;
-        self.pia_registration = Some(reg.clone());
-        Ok(reg)
+            .map_err(|e| e.to_string())
     }
 
-    async fn firewall(&mut self, cfg: &WgConfig, env: &SidecarEnv) -> Result<(), String> {
+    fn build_runtime_fw_cfg(
+        &self,
+        cfg: &WgConfig,
+        env: &SidecarEnv,
+    ) -> Result<crate::firewall::RuntimeFirewallConfig, String> {
         let outer = self
             .outer
             .as_ref()
@@ -581,7 +627,7 @@ impl LinuxSteps {
         let std::net::SocketAddr::V4(endpoint) = cfg.peer.endpoint else {
             return Err("endpoint must be IPv4".to_string());
         };
-        let fw_cfg = crate::firewall::RuntimeFirewallConfig {
+        Ok(crate::firewall::RuntimeFirewallConfig {
             outer_iface: outer.iface.clone(),
             endpoint_ip: *endpoint.ip(),
             endpoint_port: endpoint.port(),
@@ -589,7 +635,40 @@ impl LinuxSteps {
             rpc_ports: env.rpc_ports.clone(),
             rpc_allow_cidrs: env.rpc_allow_cidrs.clone(),
             forwarded_port: None,
-        };
+        })
+    }
+
+    fn save_pf_context(
+        &mut self,
+        pia: &PiaEnv,
+        anchor: &TrustAnchor<'static>,
+        reg: &PiaRegistration,
+        cfg: &WgConfig,
+        env: &SidecarEnv,
+    ) -> Result<(), String> {
+        if !pia.pf_enabled {
+            self.pf_config = None;
+            self.port_file = None;
+            return Ok(());
+        }
+        let base_fw_cfg = self.build_runtime_fw_cfg(cfg, env)?;
+        self.port_file = Some(pia.port_file.clone());
+        self.pf_config = Some(crate::pia::pf::PfConfig {
+            server_vip: reg.server_vip,
+            server_cn: pia.server_cn.clone(),
+            pf_port: pia.pf_port,
+            port_file: pia.port_file.clone(),
+            keepalive_interval: std::time::Duration::from_secs(pia.pf_keepalive_secs),
+            token: reg.token.clone(),
+            anchor: anchor.clone(),
+            base_fw_cfg,
+            http_timeout: crate::pia::http::DEFAULT_TIMEOUT,
+        });
+        Ok(())
+    }
+
+    async fn firewall(&mut self, cfg: &WgConfig, env: &SidecarEnv) -> Result<(), String> {
+        let fw_cfg = self.build_runtime_fw_cfg(cfg, env)?;
         crate::firewall::apply_runtime(&fw_cfg).map_err(|e| e.to_string())
     }
 
@@ -706,6 +785,7 @@ mod tests {
         pub(super) validate_env: Option<SidecarEnv>,
         pub(super) firewall_env: Option<SidecarEnv>,
         pub(super) bootstrap_targets: Option<Vec<(Ipv4Addr, u16)>>,
+        pub(super) pf_enabled: Option<bool>,
     }
 
     impl Fake {
@@ -727,7 +807,7 @@ mod tests {
             &mut self,
         ) -> Result<(ResolvedEnv, Option<TrustAnchor<'static>>), String> {
             self.step("env")?;
-            let resolved = ResolvedEnv::from_iter(self.env_pairs.iter().copied())
+            let resolved = ResolvedEnv::from_pairs(self.env_pairs.iter().copied())
                 .map_err(|e| e.to_string())?;
             let anchor = match &resolved.mode {
                 VpnMode::Static { .. } => None,
@@ -988,10 +1068,13 @@ mod tests {
             ])
         );
         assert_eq!(logs.last().map(String::as_str), Some("startup complete"));
+        assert_eq!(steps.pf_enabled, Some(true));
 
         // With PIA_TOKEN set, meta_ip is omitted from bootstrap firewall targets.
+        let mut tok_env = pia_token_env();
+        tok_env.push(("PIA_PF_ENABLED", "false"));
         let mut tok_steps = Fake {
-            env_pairs: pia_token_env(),
+            env_pairs: tok_env,
             ..Fake::good()
         };
         let (res_tok, _) = run(&mut tok_steps).await;
@@ -1000,6 +1083,7 @@ mod tests {
             tok_steps.bootstrap_targets,
             Some(vec![(Ipv4Addr::new(198, 51, 100, 10), 1337)])
         );
+        assert_eq!(tok_steps.pf_enabled, Some(false));
     }
 
     #[tokio::test]
@@ -1060,6 +1144,7 @@ mod tests {
                 "step {failing_step} must roll back wg0 then drop_all: {:?}",
                 steps.calls
             );
+            assert_eq!(steps.pf_enabled, None);
             assert!(!logs.iter().any(|l| l == "startup complete"));
         }
     }

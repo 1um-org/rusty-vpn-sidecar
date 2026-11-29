@@ -205,12 +205,72 @@ async fn recreate_tunnel(
     Ok(())
 }
 
-/// Runs the watchdog loop until recreation fails closed or the task is cancelled.
+#[cfg(target_os = "linux")]
+async fn emergency_fail_closed(
+    tunnel: &mut crate::tunnel::KernelTunnel,
+    pf_mgr: Option<&mut crate::pia::pf::PfManager>,
+    log: &mut dyn FnMut(&str),
+) {
+    if let Some(mgr) = pf_mgr {
+        if let Err(pe) = mgr.clear_and_remove_port_file() {
+            log(&format!("remove PIA port file failed: {pe}"));
+        }
+    }
+    let _ = tunnel.down().await;
+    if let Err(fe) = crate::firewall::apply_drop_all() {
+        log(&format!("drop-all fallback failed: {fe}"));
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn step_pf(
+    mgr: &mut crate::pia::pf::PfManager,
+    tunnel: &mut crate::tunnel::KernelTunnel,
+    log: &mut dyn FnMut(&str),
+) -> Result<tokio::time::Instant, String> {
+    let prev_port = mgr.active_port();
+    match mgr.step().await {
+        Ok(port) => {
+            if port != prev_port {
+                if let Some(p) = port {
+                    log(&format!("PIA port forwarding active on port {p}"));
+                }
+            }
+        }
+        Err(failure) => {
+            if let Some(fw_err) = failure.fw_err {
+                log(&format!(
+                    "PIA port forwarding firewall rollback failed ({}): {fw_err}",
+                    failure.cause
+                ));
+                emergency_fail_closed(tunnel, Some(mgr), log).await;
+                return Err(format!(
+                    "PIA port forwarding firewall rollback failed ({}): {fw_err}",
+                    failure.cause
+                ));
+            }
+            if let Some(file_err) = failure.file_err {
+                log(&format!(
+                    "PIA port forwarding port file removal warning: {file_err}"
+                ));
+            }
+            log(&format!(
+                "PIA port forwarding failed (closed): {}",
+                failure.cause
+            ));
+        }
+    }
+    Ok(tokio::time::Instant::now() + mgr.next_interval())
+}
+
+/// Runs the watchdog loop (and optional PIA port-forwarding lifecycle) until
+/// tunnel recreation fails closed or the task is cancelled.
 #[cfg(target_os = "linux")]
 pub async fn run(
     cfg: &crate::config::WgConfig,
     next_hop: Ipv4Addr,
     outer_iface: &str,
+    pf: Option<crate::pia::pf::PfConfig>,
     log: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
     let mut tunnel = crate::tunnel::KernelTunnel::new("wg0");
@@ -223,46 +283,77 @@ pub async fn run(
     };
     let mut refreshed_once = false;
     let mut watchdog = Watchdog::new(Instant::now());
+    let mut pf_mgr = pf.map(crate::pia::pf::PfManager::new);
+    let mut next_pf_at = match pf_mgr.as_mut() {
+        Some(mgr) => Some(step_pf(mgr, &mut tunnel, log).await?),
+        None => None,
+    };
+
     let mut ticker = tokio::time::interval(CHECK_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
-        ticker.tick().await;
-
-        let status = match tunnel.handshake_status().await {
-            Ok(s) => s,
-            Err(e) => {
-                log(&format!("handshake check failed: {e}"));
-                do_refresh(&mut nl, outer_iface, next_hop, &mut refreshed_once, log).await;
-                continue;
+        let pf_sleep = async {
+            match next_pf_at {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending::<()>().await,
             }
         };
 
-        let plan = watchdog.plan(status, SystemTime::now(), Instant::now());
-        match plan.tunnel {
-            TunnelAction::Nothing => {}
-            TunnelAction::Reestablish => {
-                log("handshake stale, re-establishing tunnel");
-                if let Err(e) = tunnel.reapply(cfg).await {
-                    log(&format!("re-establish failed: {e}"));
-                }
-            }
-            TunnelAction::Recreate => {
-                log("wg0 missing, recreating tunnel");
-                if let Err(e) = recreate_tunnel(&mut tunnel, cfg, &mut nl).await {
-                    log(&format!("wg0 recreation failed: {e}"));
-                    let _ = tunnel.down().await;
-                    if let Err(fe) = crate::firewall::apply_drop_all() {
-                        log(&format!("drop-all fallback failed: {fe}"));
-                    }
-                    return Err(format!("wg0 recreation failed: {e}"));
-                }
-                watchdog.mark_recreated(Instant::now());
-                log("wg0 recreated");
-            }
+        enum Event {
+            WatchdogTick,
+            PfTick,
         }
 
-        if plan.refresh_neighbour {
-            do_refresh(&mut nl, outer_iface, next_hop, &mut refreshed_once, log).await;
+        let event = tokio::select! {
+            _ = ticker.tick() => Event::WatchdogTick,
+            _ = pf_sleep, if pf_mgr.is_some() => Event::PfTick,
+        };
+
+        match event {
+            Event::PfTick => {
+                if let Some(mgr) = pf_mgr.as_mut() {
+                    next_pf_at = Some(step_pf(mgr, &mut tunnel, log).await?);
+                }
+            }
+            Event::WatchdogTick => {
+                let status = match tunnel.handshake_status().await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        log(&format!("handshake check failed: {e}"));
+                        do_refresh(&mut nl, outer_iface, next_hop, &mut refreshed_once, log).await;
+                        continue;
+                    }
+                };
+
+                let plan = watchdog.plan(status, SystemTime::now(), Instant::now());
+                match plan.tunnel {
+                    TunnelAction::Nothing => {}
+                    TunnelAction::Reestablish => {
+                        log("handshake stale, re-establishing tunnel");
+                        if let Err(e) = tunnel.reapply(cfg).await {
+                            log(&format!("re-establish failed: {e}"));
+                        }
+                    }
+                    TunnelAction::Recreate => {
+                        log("wg0 missing, recreating tunnel");
+                        if let Err(e) = recreate_tunnel(&mut tunnel, cfg, &mut nl).await {
+                            log(&format!("wg0 recreation failed: {e}"));
+                            emergency_fail_closed(&mut tunnel, pf_mgr.as_mut(), log).await;
+                            return Err(format!("wg0 recreation failed: {e}"));
+                        }
+                        watchdog.mark_recreated(Instant::now());
+                        log("wg0 recreated");
+                        if let Some(mgr) = pf_mgr.as_mut() {
+                            next_pf_at = Some(step_pf(mgr, &mut tunnel, log).await?);
+                        }
+                    }
+                }
+
+                if plan.refresh_neighbour {
+                    do_refresh(&mut nl, outer_iface, next_hop, &mut refreshed_once, log).await;
+                }
+            }
         }
     }
 }
