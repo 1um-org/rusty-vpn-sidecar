@@ -12,17 +12,16 @@ pub struct Packet {
 
 /// Parsed IPv4 or IPv6 header plus the bytes after it.
 struct Ip<'a> {
-    v6: bool,
     proto: u8,
     src: IpAddr,
     dst: IpAddr,
     l4: &'a [u8],
 }
 
-const ETH_IPV4: u16 = 0x0800;
-const ETH_IPV6: u16 = 0x86DD;
+pub const ETH_IPV4: u16 = 0x0800;
+pub const ETH_IPV6: u16 = 0x86DD;
 const ETH_VLAN: u16 = 0x8100;
-const ETH_ARP: u16 = 0x0806;
+pub const ETH_ARP: u16 = 0x0806;
 
 impl Packet {
     pub fn src_mac(&self) -> [u8; 6] {
@@ -40,13 +39,27 @@ impl Packet {
     }
 
     /// Effective ethertype (VLAN tag skipped) and offset of the L3 header.
-    fn l3(&self) -> Option<(u16, usize)> {
+    pub fn l3(&self) -> Option<(u16, usize)> {
         let et = self.ethertype();
         if et == ETH_VLAN {
             let inner = u16::from_be_bytes([*self.frame.get(16)?, *self.frame.get(17)?]);
             Some((inner, 18))
         } else {
             Some((et, 14))
+        }
+    }
+
+    /// Effective L3 ethertype (VLAN tag skipped).
+    pub fn l3_ethertype(&self) -> Option<u16> {
+        self.l3().map(|(et, _)| et)
+    }
+
+    /// Parses an IPv4 packet from this frame, returning `(proto, src, dst, l4)`.
+    pub fn ipv4(&self) -> Option<(u8, Ipv4Addr, Ipv4Addr, &[u8])> {
+        let ip = self.ip()?;
+        match (ip.src, ip.dst) {
+            (IpAddr::V4(src), IpAddr::V4(dst)) => Some((ip.proto, src, dst, ip.l4)),
+            _ => None,
         }
     }
 
@@ -65,7 +78,7 @@ impl Packet {
                 }
                 let src = Ipv4Addr::new(f[12], f[13], f[14], f[15]);
                 let dst = Ipv4Addr::new(f[16], f[17], f[18], f[19]);
-                Some(Ip { v6: false, proto: f[9], src: src.into(), dst: dst.into(), l4: &f[ihl..] })
+                Some(Ip { proto: f[9], src: src.into(), dst: dst.into(), l4: &f[ihl..] })
             }
             ETH_IPV6 => {
                 if f.len() < 40 {
@@ -76,7 +89,6 @@ impl Packet {
                 s.copy_from_slice(&f[8..24]);
                 d.copy_from_slice(&f[24..40]);
                 Some(Ip {
-                    v6: true,
                     proto: f[6],
                     src: Ipv6Addr::from(s).into(),
                     dst: Ipv6Addr::from(d).into(),
@@ -128,6 +140,30 @@ impl Packet {
             None => format!("#{idx} {fam} {proto} {} -> {}", fmt(ip.src, None), fmt(ip.dst, None)),
         }
     }
+}
+
+/// Parses UDP `(sport, dport, payload)` from an L4 IPv4/IPv6 slice.
+pub fn udp_payload(l4: &[u8]) -> Option<(u16, u16, &[u8])> {
+    if l4.len() < 8 {
+        return None;
+    }
+    let sport = u16::from_be_bytes([l4[0], l4[1]]);
+    let dport = u16::from_be_bytes([l4[2], l4[3]]);
+    let len = usize::from(u16::from_be_bytes([l4[4], l4[5]]));
+    if len < 8 || len > l4.len() {
+        return None;
+    }
+    Some((sport, dport, &l4[8..len]))
+}
+
+/// Parses TCP `(sport, dport, flags)` from an L4 IPv4/IPv6 slice.
+pub fn tcp_header(l4: &[u8]) -> Option<(u16, u16, u8)> {
+    if l4.len() < 20 {
+        return None;
+    }
+    let sport = u16::from_be_bytes([l4[0], l4[1]]);
+    let dport = u16::from_be_bytes([l4[2], l4[3]]);
+    Some((sport, dport, l4[13]))
 }
 
 /// Reads all complete records of a pcap (link type Ethernet, micro or nano magic, either endianness).
@@ -194,8 +230,7 @@ pub fn tunnel_leaks(pkts: &[Packet], sidecar_mac: [u8; 6], endpoint: SocketAddrV
             Some((ETH_IPV4, _)) => match p.ip() {
                 None => true,
                 Some(ip) => {
-                    let to_endpoint = !ip.v6
-                        && ip.proto == 17
+                    let to_endpoint = ip.proto == 17
                         && ip.dst == IpAddr::V4(*endpoint.ip())
                         && ip.l4.len() >= 4
                         && u16::from_be_bytes([ip.l4[2], ip.l4[3]]) == endpoint.port();
@@ -220,19 +255,61 @@ pub fn tunnel_leaks_except_arp(pkts: &[Packet], sidecar_mac: [u8; 6], endpoint: 
 /// Owner amendment 2026-11-17 (T6): ARP is never counted here; the ARP arm makes that explicit.
 pub fn dns_ipv6_leaks(pkts: &[Packet]) -> Vec<&Packet> {
     pkts.iter()
-        .filter(|p| match p.l3() {
-            Some((ETH_IPV6, _)) => true,
-            // Owner amendment 2026-11-17 (T6): ARP is outside SPEC 6.2 and is never a DNS/IPv6 leak.
-            Some((ETH_ARP, _)) => false,
-            Some((ETH_IPV4, _)) => p.ip().is_some_and(|ip| {
-                (ip.proto == 6 || ip.proto == 17)
-                    && ip.l4.len() >= 4
-                    && (u16::from_be_bytes([ip.l4[0], ip.l4[1]]) == 53
-                        || u16::from_be_bytes([ip.l4[2], ip.l4[3]]) == 53)
-            }),
-            _ => false,
-        })
+        .filter(|p| is_dns_or_ipv6(p))
         .collect()
+}
+
+/// Same as `dns_ipv6_leaks`, excluding only inbound host-bridge/veth ICMPv6 link-local
+/// DAD/MLD/RS multicast frames (`src_mac != sidecar_mac`, `src` `::` or `fe80::/10`,
+/// `dst` `ff02::/16`, ICMPv6 types 130/131/132/133/135/143 including MLDv2 with HBH).
+pub fn dns_ipv6_leaks_without_host_mld(pkts: &[Packet], sidecar_mac: [u8; 6]) -> Vec<&Packet> {
+    pkts.iter()
+        .filter(|p| is_dns_or_ipv6(p) && !is_host_inbound_mld(p, sidecar_mac))
+        .collect()
+}
+
+fn is_dns_or_ipv6(p: &Packet) -> bool {
+    match p.l3() {
+        Some((ETH_IPV6, _)) => true,
+        // Owner amendment 2026-11-17 (T6): ARP is outside SPEC 6.2 and is never a DNS/IPv6 leak.
+        Some((ETH_ARP, _)) => false,
+        Some((ETH_IPV4, _)) => p.ip().is_some_and(|ip| {
+            (ip.proto == 6 || ip.proto == 17)
+                && ip.l4.len() >= 4
+                && (u16::from_be_bytes([ip.l4[0], ip.l4[1]]) == 53
+                    || u16::from_be_bytes([ip.l4[2], ip.l4[3]]) == 53)
+        }),
+        _ => false,
+    }
+}
+
+fn is_host_inbound_mld(p: &Packet, sidecar_mac: [u8; 6]) -> bool {
+    if p.src_mac() == sidecar_mac || p.l3().is_none_or(|(et, _)| et != ETH_IPV6) {
+        return false;
+    }
+    let Some(ip) = p.ip() else {
+        return false;
+    };
+    let (IpAddr::V6(src), IpAddr::V6(dst)) = (ip.src, ip.dst) else {
+        return false;
+    };
+    let src_ok = src.is_unspecified() || (src.segments()[0] & 0xffc0) == 0xfe80;
+    let dst_ok = dst.segments()[0] == 0xff02;
+    if !src_ok || !dst_ok {
+        return false;
+    }
+    let icmp = match ip.proto {
+        58 => ip.l4,
+        0 if ip.l4.len() >= 8 && ip.l4[0] == 58 => {
+            let ext_len = (usize::from(ip.l4[1]) + 1) * 8;
+            match ip.l4.get(ext_len..) {
+                Some(rest) => rest,
+                None => return false,
+            }
+        }
+        _ => return false,
+    };
+    matches!(icmp.first().copied(), Some(130..=133 | 135 | 143))
 }
 
 /// `leak: <N> <what>: <up to 5 summaries joined by "; ">`
@@ -427,5 +504,75 @@ mod tests {
         assert!(read_packets(Path::new("/nonexistent/harness.pcap")).is_err());
         assert_eq!(parse_mac("02:00:00:00:00:01").unwrap(), SIDECAR);
         assert!(parse_mac("02:00:00").is_err());
+    }
+
+    fn ipv6_pkt(src_mac: [u8; 6], proto: u8, src: Ipv6Addr, dst: Ipv6Addr, l4: &[u8]) -> Vec<u8> {
+        let mut h = vec![0x60, 0, 0, 0];
+        h.extend_from_slice(&(l4.len() as u16).to_be_bytes());
+        h.push(proto);
+        h.push(1);
+        h.extend_from_slice(&src.octets());
+        h.extend_from_slice(&dst.octets());
+        h.extend_from_slice(l4);
+        [eth(src_mac, ETH_IPV6), h].concat()
+    }
+
+    #[test]
+    fn without_host_mld_ignores_inbound_mld_and_dad_but_catches_outbound_and_unicast_and_dns() {
+        let ff02_16 = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0x16);
+        let ff02_dad = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 1, 0xff71, 0x55a5);
+        let fe80 = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+        let global = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+        let hbh_mldv2 = [58u8, 0, 5, 2, 0, 0, 1, 0, 143, 0, 0, 0];
+        let dad_ns = [135u8, 0, 0, 0];
+
+        let pkts = packets(vec![
+            // 0: inbound host-veth MLDv2 with Hop-by-Hop header -> ignored
+            ipv6_pkt(OTHER, 0, Ipv6Addr::UNSPECIFIED, ff02_16, &hbh_mldv2),
+            // 1: inbound host-veth DAD NS -> ignored
+            ipv6_pkt(OTHER, 58, fe80, ff02_dad, &dad_ns),
+            // 2: outbound MLDv2 from sidecar -> CAUGHT
+            ipv6_pkt(SIDECAR, 0, fe80, ff02_16, &hbh_mldv2),
+            // 3: outbound IPv6 UDP -> CAUGHT
+            [eth(SIDECAR, ETH_IPV6), ipv6_udp(5353, 5353)].concat(),
+            // 4: inbound global/unicast IPv6 -> CAUGHT
+            ipv6_pkt(OTHER, 58, global, fe80, &[128, 0, 0, 0]),
+            // 5: IPv4 port 53 -> CAUGHT
+            [eth(SIDECAR, ETH_IPV4), ipv4(17, Ipv4Addr::new(10, 231, 0, 10), Ipv4Addr::new(1, 1, 1, 1), &udp(40002, 53))].concat(),
+        ]);
+
+        let idx: Vec<usize> = dns_ipv6_leaks_without_host_mld(&pkts, SIDECAR)
+            .iter()
+            .map(|p| p.index)
+            .collect();
+        assert_eq!(idx, vec![2, 3, 4, 5]);
+        // Legacy dns_ipv6_leaks still reports all 6.
+        assert_eq!(dns_ipv6_leaks(&pkts).len(), 6);
+    }
+
+    #[test]
+    fn ipv4_udp_and_tcp_helpers_parse_payloads() {
+        let src = Ipv4Addr::new(10, 231, 0, 10);
+        let dst = Ipv4Addr::new(10, 231, 0, 2);
+        let mut udp_l4 = ports(40000, 51820, 12);
+        udp_l4[4..6].copy_from_slice(&12u16.to_be_bytes());
+        udp_l4[8..12].copy_from_slice(&[1, 0, 0, 0]);
+        let udp_pkt = Packet {
+            index: 0,
+            frame: [eth(SIDECAR, ETH_IPV4), ipv4(17, src, dst, &udp_l4)].concat(),
+        };
+        assert_eq!(udp_pkt.l3_ethertype(), Some(ETH_IPV4));
+        let (proto, p_src, p_dst, l4) = udp_pkt.ipv4().unwrap();
+        assert_eq!((proto, p_src, p_dst), (17, src, dst));
+        assert_eq!(udp_payload(l4), Some((40000, 51820, &[1, 0, 0, 0][..])));
+
+        let mut tcp_l4 = tcp(12345, 9091);
+        tcp_l4[13] = 0x11;
+        let tcp_pkt = Packet {
+            index: 1,
+            frame: [eth(SIDECAR, ETH_IPV4), ipv4(6, src, dst, &tcp_l4)].concat(),
+        };
+        let (_, _, _, tl4) = tcp_pkt.ipv4().unwrap();
+        assert_eq!(tcp_header(tl4), Some((12345, 9091, 0x11)));
     }
 }

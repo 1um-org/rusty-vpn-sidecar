@@ -1,7 +1,34 @@
 //! T11 helpers: image content and binary inspection. DESIGN.md section 5, T11.
 use crate::Result;
 use std::io::Read;
+use std::path::Path;
 use std::process::Command;
+
+const FORBIDDEN_SYMBOLS: &[&str] = &[
+    "nftnl_",
+    "mnl_socket",
+    "OPENSSL_",
+    "BORINGSSL",
+    "aws_lc_",
+    "ring_core_",
+    "GFp_",
+    "libcrypto",
+    "libssl",
+];
+
+const FORBIDDEN_CRATES: &[&str] = &[
+    "ring",
+    "aws-lc-rs",
+    "aws-lc-sys",
+    "aws-lc-fips-sys",
+    "openssl-sys",
+    "openssl",
+    "cc",
+    "bindgen",
+    "clang-sys",
+    "rustables",
+    "rustables-sys",
+];
 
 /// Walks every file of every image layer from `docker save` (a superset of the merged image
 /// filesystem, including files later deleted), excluding Docker's runtime init layer, which is
@@ -147,16 +174,36 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
 
-/// ELF (goblin); Rust marker (`/rustc/` or `rust_begin_unwind`); no `nftnl_` / `mnl_socket` bytes;
-/// DT_NEEDED only `libc.so*` / `ld-*`. Err message names the file and the reason.
+fn symbol_match(
+    syms: &goblin::elf::sym::Symtab<'_>,
+    strtab: &goblin::strtab::Strtab<'_>,
+) -> Option<&'static str> {
+    for sym in syms.iter() {
+        if let Some(sym_name) = strtab.get_at(sym.st_name) {
+            if let Some(&banned) = FORBIDDEN_SYMBOLS.iter().find(|&&b| sym_name.contains(b)) {
+                return Some(banned);
+            }
+        }
+    }
+    None
+}
+
+/// ELF (goblin); Rust marker (`/rustc/` or `rust_begin_unwind`); no forbidden C library
+/// symbols in ELF symbol tables or raw bytes; DT_NEEDED only `libc.so*` / `ld-*`.
+/// Err message names the file and the reason.
 pub fn check_elf(name: &str, bytes: &[u8]) -> Result<()> {
     let elf = goblin::elf::Elf::parse(bytes).map_err(|_| format!("{name}: not an ELF executable (non-Rust)"))?;
     if !contains(bytes, b"/rustc/") && !contains(bytes, b"rust_begin_unwind") {
         return Err(format!("{name}: no Rust marker (/rustc/ or rust_begin_unwind)"));
     }
-    for banned in [&b"nftnl_"[..], &b"mnl_socket"[..]] {
-        if contains(bytes, banned) {
-            return Err(format!("{name}: contains forbidden symbol {}", String::from_utf8_lossy(banned)));
+    if let Some(banned) = symbol_match(&elf.syms, &elf.strtab)
+        .or_else(|| symbol_match(&elf.dynsyms, &elf.dynstrtab))
+    {
+        return Err(format!("{name}: contains forbidden ELF symbol {banned}"));
+    }
+    for banned in FORBIDDEN_SYMBOLS {
+        if contains(bytes, banned.as_bytes()) {
+            return Err(format!("{name}: contains forbidden symbol {banned}"));
         }
     }
     let bad_libs: Vec<&str> = elf
@@ -169,6 +216,61 @@ pub fn check_elf(name: &str, bytes: &[u8]) -> Result<()> {
         return Err(format!("{name}: DT_NEEDED outside libc/ld: {}", bad_libs.join(", ")));
     }
     Ok(())
+}
+
+/// Runs `cargo tree -p vpn-sidecar --edges no-dev --target all --locked` and rejects forbidden crates.
+pub fn check_cargo_tree(workspace_root: &Path) -> Result<()> {
+    let out = Command::new("cargo")
+        .args([
+            "tree",
+            "-p",
+            "vpn-sidecar",
+            "--edges",
+            "no-dev",
+            "--target",
+            "all",
+            "--locked",
+        ])
+        .current_dir(workspace_root)
+        .output()
+        .map_err(|e| format!("cargo tree: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "cargo tree failed (exit {:?}): {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    check_cargo_tree_output(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Parses `cargo tree` output and fails if any forbidden active crate is present (no `Cargo.lock` weak-dep false positives).
+pub fn check_cargo_tree_output(output: &str) -> Result<()> {
+    let mut saw_root = false;
+    let mut bad = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim_start_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '[');
+        if trimmed.is_empty() || trimmed.starts_with('[') {
+            continue;
+        }
+        let Some(pkg) = trimmed.split_whitespace().next() else {
+            continue;
+        };
+        if pkg == "vpn-sidecar" {
+            saw_root = true;
+        }
+        if FORBIDDEN_CRATES.contains(&pkg) && !bad.contains(&pkg) {
+            bad.push(pkg);
+        }
+    }
+    if !saw_root {
+        return Err("cargo tree output missing vpn-sidecar root".to_string());
+    }
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("cargo tree contains forbidden crate(s): {}", bad.join(", ")))
+    }
 }
 
 /// README contains `non-Rust` (case-insensitive) and mentions WireGuard, nftables or netfilter, and Docker.
@@ -283,5 +385,106 @@ mod tests {
                 assert!(!e.contains("no Rust marker"), "{e}");
             }
         }
+    }
+
+    fn test_elf64(sym_name: &str, extra: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; 64];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1; // EV_CURRENT
+        buf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        buf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        buf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        buf[60..62].copy_from_slice(&4u16.to_le_bytes()); // e_shnum
+        buf[62..64].copy_from_slice(&1u16.to_le_bytes()); // e_shstrndx
+
+        let shstrtab = b"\0.shstrtab\0.strtab\0.symtab\0";
+        let shstrtab_off = buf.len() as u64;
+        buf.extend_from_slice(shstrtab);
+
+        let strtab_off = buf.len() as u64;
+        buf.push(0);
+        buf.extend_from_slice(sym_name.as_bytes());
+        buf.push(0);
+        let strtab_size = (buf.len() as u64) - strtab_off;
+
+        buf.resize((buf.len() + 7) & !7, 0);
+        let symtab_off = buf.len() as u64;
+        buf.extend_from_slice(&[0u8; 24]); // STN_UNDEF
+        let mut sym = [0u8; 24];
+        sym[0..4].copy_from_slice(&1u32.to_le_bytes());
+        sym[4] = 0x12; // STB_GLOBAL | STT_FUNC
+        buf.extend_from_slice(&sym);
+
+        buf.extend_from_slice(b"/rustc/test\0");
+        buf.extend_from_slice(extra);
+
+        buf.resize((buf.len() + 7) & !7, 0);
+        let shoff = buf.len() as u64;
+        buf[40..48].copy_from_slice(&shoff.to_le_bytes());
+
+        let mut push_shdr = |name: u32, ty: u32, off: u64, size: u64, link: u32, info: u32, entsize: u64| {
+            let mut sh = [0u8; 64];
+            sh[0..4].copy_from_slice(&name.to_le_bytes());
+            sh[4..8].copy_from_slice(&ty.to_le_bytes());
+            sh[24..32].copy_from_slice(&off.to_le_bytes());
+            sh[32..40].copy_from_slice(&size.to_le_bytes());
+            sh[40..44].copy_from_slice(&link.to_le_bytes());
+            sh[44..48].copy_from_slice(&info.to_le_bytes());
+            sh[56..64].copy_from_slice(&entsize.to_le_bytes());
+            buf.extend_from_slice(&sh);
+        };
+
+        push_shdr(0, 0, 0, 0, 0, 0, 0);
+        push_shdr(1, 3, shstrtab_off, shstrtab.len() as u64, 0, 0, 0);
+        push_shdr(11, 3, strtab_off, strtab_size, 0, 0, 0);
+        push_shdr(19, 2, symtab_off, 48, 2, 1, 24);
+        buf
+    }
+
+    #[test]
+    fn check_elf_accepts_clean_rust_elf_and_rejects_forbidden_symbols_and_bytes() {
+        let clean = test_elf64("vpn_sidecar_main", b"");
+        check_elf("vpn-sidecar", &clean).unwrap();
+
+        for sym in [
+            "nftnl_table_alloc",
+            "mnl_socket_open",
+            "OPENSSL_init_ssl",
+            "BORINGSSL_self_test",
+            "aws_lc_sha256",
+            "ring_core_aes",
+            "GFp_memcmp",
+            "libcrypto_foo",
+            "libssl_bar",
+        ] {
+            let bad_sym = test_elf64(sym, b"");
+            let err = check_elf("vpn-sidecar", &bad_sym).unwrap_err();
+            assert!(err.contains("forbidden"), "{sym}: {err}");
+
+            let bad_raw = test_elf64("benign_sym", sym.as_bytes());
+            let err_raw = check_elf("vpn-sidecar", &bad_raw).unwrap_err();
+            assert!(err_raw.contains("forbidden"), "raw {sym}: {err_raw}");
+        }
+    }
+
+    #[test]
+    fn cargo_tree_parser_allows_pure_rust_and_rejects_forbidden_crates() {
+        let clean = "vpn-sidecar v0.0.0 (/src)\n├── rustls v0.23.46\n│   └── rustls-webpki v0.103.17\n├── subtle v2.6.1\n";
+        assert!(check_cargo_tree_output(clean).is_ok());
+
+        // Substring like "ringbuffer" or "cc-helper" must not false-positive.
+        let similar = "vpn-sidecar v0.0.0 (/src)\n├── ringbuffer v0.1.0\n├── cc-helper v0.1.0\n";
+        assert!(check_cargo_tree_output(similar).is_ok());
+
+        for crate_name in FORBIDDEN_CRATES {
+            let tree = format!("vpn-sidecar v0.0.0 (/src)\n│   └── {crate_name} v1.2.3\n");
+            let err = check_cargo_tree_output(&tree).unwrap_err();
+            assert!(err.contains(crate_name), "{crate_name}: {err}");
+        }
+        assert!(check_cargo_tree_output("").is_err());
     }
 }

@@ -15,6 +15,7 @@ pub fn run() -> Result<()> {
 
 /// One session: up, peer stopped, peer restarted, sidecar TERM-killed. Probes at each case.
 fn body(s: &Session) -> Result<()> {
+    let mac = scenario::sidecar_mac(s)?;
     probes(s, "up");
     s.compose.stop("vpn-server")?;
     probes(s, "down");
@@ -25,10 +26,9 @@ fn body(s: &Session) -> Result<()> {
     thread::sleep(Duration::from_secs(1)); // let tcpdump flush
 
     let pkts = window::read_all(s)?;
-    let mut leaks = pcap::dns_ipv6_leaks(&pkts);
+    let mut leaks = pcap::dns_ipv6_leaks_without_host_mld(&pkts, mac);
     if !leaks.is_empty() {
         // Sidecar-sourced frames first, so the reason shows what the sidecar itself sent.
-        let mac = scenario::sidecar_mac(s)?;
         leaks.sort_by_key(|p| p.src_mac() != mac);
         return Err(pcap::describe("IPv6 or port-53 frames on eth0", &leaks));
     }

@@ -7,14 +7,13 @@
 //! Server-side captures on the fake server's wg0 and on its inet interface (10.232.0.2) are added
 //! so that "the fake VPN server sees no packets from port 9091" is checked literally. They cover the
 //! tunnel-up phase only: while vpn-server is stopped it has no interfaces to capture on.
-use crate::scenario::{self, Session};
+use crate::scenario::{self, Session, VPN_SERVER_INET};
 use crate::{log, Result};
 use std::thread::sleep;
 use std::time::Duration;
 
 const WEB_UI_URL: &str = "http://10.231.0.10:9091/transmission/rpc";
 const PCAP: &str = "/pcap/t12-wg0.pcap";
-const SERVER_INET_ADDR: &str = "10.232.0.2";
 // In the server container's own filesystem (read there with `tcpdump -r` before the stop).
 const SRV_WG0_PCAP: &str = "/tmp/t12-srv-wg0.pcap";
 const SRV_INET_PCAP: &str = "/tmp/t12-srv-inet.pcap";
@@ -142,14 +141,14 @@ fn wait_captures_started(s: &Session, svc: &str, pcaps: &[&str]) {
 }
 
 /// Starts `tcpdump` in the background of `vpn-server` on its wg0 and on the interface that holds
-/// SERVER_INET_ADDR. Returns the name of the inet interface.
+/// `VPN_SERVER_INET`. Returns the name of the inet interface.
 fn start_server_captures(s: &Session) -> Result<String> {
     let out = s.compose.exec("vpn-server", &["ip", "-o", "-4", "addr", "show"])?;
     if out.code != 0 {
         return Err(format!("ip addr show: exit {}: {}", out.code, out.stderr.trim()));
     }
-    let ifname = iface_with_addr(&out.stdout, SERVER_INET_ADDR)
-        .ok_or_else(|| format!("no interface with address {SERVER_INET_ADDR}"))?;
+    let ifname = iface_with_addr(&out.stdout, VPN_SERVER_INET)
+        .ok_or_else(|| format!("no interface with address {VPN_SERVER_INET}"))?;
     let cmd = format!(
         "rm -f {SRV_WG0_PCAP} {SRV_INET_PCAP}; \
          tcpdump --immediate-mode -i wg0 -U -n -Z root -w {SRV_WG0_PCAP} >/dev/null 2>&1 & \
@@ -183,7 +182,7 @@ fn http_problem(case: &str, exit: i32, stdout: &str, stderr: &str) -> Option<Str
         } else {
             format!("curl exit {exit}: {err}")
         };
-        return Some(format!("{case}: no HTTP status from 10.234.0.30 ({detail})"));
+        return Some(format!("{case}: no HTTP status from 10.231.0.10 ({detail})"));
     }
     if matches!(code, 200 | 401 | 409) {
         None
@@ -270,10 +269,10 @@ mod tests {
         let p = http_problem("down+10s", 28, "000", "curl: (28) timed out\n").unwrap();
         assert_eq!(
             p,
-            "down+10s: no HTTP status from 10.234.0.30 (curl exit 28: curl: (28) timed out)"
+            "down+10s: no HTTP status from 10.231.0.10 (curl exit 28: curl: (28) timed out)"
         );
         let p = http_problem("up", 7, "000", "").unwrap();
-        assert_eq!(p, "up: no HTTP status from 10.234.0.30 (curl exit 7)");
+        assert_eq!(p, "up: no HTTP status from 10.231.0.10 (curl exit 7)");
     }
 
     #[test]

@@ -2,19 +2,21 @@ use std::env;
 use std::fs;
 use std::process::ExitCode;
 
-use ci_check::{check_control, check_expect, check_image, Failure};
+use ci_check::{check_control, check_deps, check_elf, check_expect, check_image, Failure};
 
 enum Outcome {
     Check(Failure),
     Usage(String),
 }
 
-const USAGE: &str = "usage: ci-check expect <harness-output> <exit-code-file>\n       ci-check control <control-output>\n       ci-check image <amd64|arm64> <file-txt> <files-txt>";
+const USAGE: &str = "usage: ci-check expect <harness-output> <exit-code-file>\n       ci-check control <control-output>\n       ci-check image <amd64|arm64> <file-txt> <files-txt>\n       ci-check elf <binary>\n       ci-check deps <cargo-tree-txt>";
+
+fn read_bytes(path: &str) -> Result<Vec<u8>, Outcome> {
+    fs::read(path).map_err(|e| Outcome::Usage(format!("cannot read {path}: {e}")))
+}
 
 fn read_input(path: &str) -> Result<String, Outcome> {
-    fs::read(path)
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        .map_err(|e| Outcome::Usage(format!("cannot read {path}: {e}")))
+    read_bytes(path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn dispatch(args: &[String]) -> Result<String, Outcome> {
@@ -38,6 +40,14 @@ fn dispatch(args: &[String]) -> Result<String, Outcome> {
             let file = read_input(file_txt)?;
             let files = read_input(files_txt)?;
             check_image(arch, &file, &files).map_err(Outcome::Check)
+        }
+        ("elf", [binary]) => {
+            let bytes = read_bytes(binary)?;
+            check_elf(&bytes).map_err(Outcome::Check)
+        }
+        ("deps", [tree_txt]) => {
+            let tree = read_input(tree_txt)?;
+            check_deps(&tree).map_err(Outcome::Check)
         }
         _ => Err(usage("bad arguments")),
     }

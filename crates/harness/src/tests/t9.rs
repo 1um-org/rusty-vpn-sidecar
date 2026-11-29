@@ -1,6 +1,7 @@
 //! T9: see tests/harness/DESIGN.md section 5.
 //! Host-level step: blocks the kernel WireGuard module with modprobe. Needs HARNESS_HOST_MODULE_CONTROL=1.
 use crate::docker::{self, Compose};
+use crate::scenario::ECHO_URL;
 use crate::{log, Result};
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -8,7 +9,6 @@ use std::time::Duration;
 
 const CONF: &str = "/etc/modprobe.d/harness-t9-wireguard.conf";
 const BLOCK: &str = "install wireguard /bin/false\n";
-const ECHO_URL: &str = "http://10.232.0.10:8080/";
 
 pub fn run() -> crate::Result<()> {
     if std::env::var("HARNESS_HOST_MODULE_CONTROL").ok().as_deref() != Some("1") {
@@ -44,10 +44,8 @@ fn block_and_check(compose: &Compose) -> Result<()> {
     if probe.status.success() {
         return Err("wireguard link could be created in a container with the module blocked".to_string());
     }
-    // DESIGN.md T9: up `vpn` without its dependents (tried in check_dependents_blocked), plus `internet`
-    // so the `inet` network (bridge rmbx-inet) exists: netprep disables IPv6 on rmbx-lan and rmbx-inet and
-    // exits 1 if either bridge is missing.
-    compose.up("vpn", &["internet", "vpn"])?;
+    // DESIGN.md T9: up `vpn` without its dependents (tried in check_dependents_blocked).
+    compose.up("vpn", &["vpn"])?;
     docker::wait_for("vpn to exit", Duration::from_secs(60), || {
         Ok(!compose.state("vpn")?.running)
     })?;

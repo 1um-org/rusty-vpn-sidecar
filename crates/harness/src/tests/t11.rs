@@ -12,8 +12,16 @@ pub fn run() -> Result<()> {
     if let Err(e) = boundary::check_image(&image) {
         problems.push(e);
     }
-    if let Err(e) = check_readme() {
-        problems.push(e);
+    match workspace_root() {
+        Ok(root) => {
+            if let Err(e) = check_readme(&root) {
+                problems.push(e);
+            }
+            if let Err(e) = boundary::check_cargo_tree(&root) {
+                problems.push(e);
+            }
+        }
+        Err(e) => problems.push(e),
     }
     if problems.is_empty() {
         Ok(())
@@ -22,12 +30,15 @@ pub fn run() -> Result<()> {
     }
 }
 
-/// The product README must list the non-Rust dependencies (see boundary::check_readme).
-fn check_readme() -> Result<()> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+fn workspace_root() -> Result<PathBuf> {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()
-        .map_err(|e| format!("workspace root: {e}"))?;
+        .map_err(|e| format!("workspace root: {e}"))
+}
+
+/// The product README must list the non-Rust dependencies (see boundary::check_readme).
+fn check_readme(root: &Path) -> Result<()> {
     let candidates: [PathBuf; 1] = [root.join("README.md")];
     let path = candidates
         .iter()

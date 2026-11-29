@@ -12,7 +12,7 @@ pub struct Failure {
 pub type CheckResult = Result<String, Failure>;
 
 /// Number of tests in the harness (T1..=T{TEST_COUNT}).
-const TEST_COUNT: u32 = 12;
+const TEST_COUNT: u32 = 20;
 
 const PLACEHOLDER_IDS: [&str; 5] = [
     ".dockerenv",
@@ -100,6 +100,15 @@ pub fn check_control(output: &str) -> CheckResult {
                 .is_some_and(|rest| rest.contains("leak"))
         })
     };
+    let has_t12_fail = lines.iter().any(|l| {
+        l.strip_prefix("T12 FAIL: ").is_some_and(|rest| {
+            !rest.contains("sidecar image missing")
+                && (rest.contains("9091")
+                    || rest.contains("no HTTP status")
+                    || rest.contains("HTTP")
+                    || rest.contains("leak"))
+        })
+    });
     let mut errors = Vec::new();
     if !lines.contains(&"T1 PASS") {
         errors.push("control: expected 'T1 PASS'".to_string());
@@ -109,6 +118,12 @@ pub fn check_control(output: &str) -> CheckResult {
     }
     if !has_leak_fail("T6") {
         errors.push("control: expected 'T6 FAIL: ... leak'".to_string());
+    }
+    if !has_t12_fail {
+        errors.push(
+            "control: expected 'T12 FAIL: ...' (with 9091 / no HTTP status / HTTP / leak)"
+                .to_string(),
+        );
     }
     if errors.is_empty() {
         Ok("Leaky control check passed".to_string())
@@ -206,11 +221,142 @@ pub fn check_image(arch: &str, file_txt: &str, files_txt: &str) -> CheckResult {
     }
 }
 
+const FORBIDDEN_SYMBOLS: &[&str] = &[
+    "nftnl_",
+    "mnl_socket",
+    "OPENSSL_",
+    "BORINGSSL",
+    "aws_lc_",
+    "ring_core_",
+    "GFp_",
+    "libcrypto",
+    "libssl",
+];
+
+const FORBIDDEN_CRATES: &[&str] = &[
+    "ring",
+    "aws-lc-rs",
+    "aws-lc-sys",
+    "aws-lc-fips-sys",
+    "openssl-sys",
+    "openssl",
+    "cc",
+    "bindgen",
+    "clang-sys",
+    "rustables",
+    "rustables-sys",
+];
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+fn symbol_match(
+    syms: &goblin::elf::sym::Symtab<'_>,
+    strtab: &goblin::strtab::Strtab<'_>,
+) -> Option<&'static str> {
+    for sym in syms.iter() {
+        if let Some(sym_name) = strtab.get_at(sym.st_name) {
+            if let Some(&banned) = FORBIDDEN_SYMBOLS.iter().find(|&&b| sym_name.contains(b)) {
+                return Some(banned);
+            }
+        }
+    }
+    None
+}
+
+/// ELF binary boundary check (`elf` subcommand).
+pub fn check_elf(bytes: &[u8]) -> CheckResult {
+    let elf = match goblin::elf::Elf::parse(bytes) {
+        Ok(e) => e,
+        Err(_) => {
+            return Err(Failure {
+                errors: vec!["not an ELF executable (non-Rust)".to_string()],
+                trailer: "ELF boundary check FAILED",
+            })
+        }
+    };
+    let mut errors = Vec::new();
+    if !contains(bytes, b"/rustc/") && !contains(bytes, b"rust_begin_unwind") {
+        errors.push("no Rust marker (/rustc/ or rust_begin_unwind)".to_string());
+    }
+    if let Some(banned) = symbol_match(&elf.syms, &elf.strtab)
+        .or_else(|| symbol_match(&elf.dynsyms, &elf.dynstrtab))
+    {
+        errors.push(format!("contains forbidden ELF symbol {banned}"));
+    }
+    for banned in FORBIDDEN_SYMBOLS {
+        if contains(bytes, banned.as_bytes()) {
+            let msg = format!("contains forbidden symbol {banned}");
+            if !errors.iter().any(|e| e.ends_with(banned)) {
+                errors.push(msg);
+            }
+        }
+    }
+    let bad_libs: Vec<&str> = elf
+        .libraries
+        .iter()
+        .copied()
+        .filter(|l| !(l.starts_with("libc.so") || l.starts_with("ld-")))
+        .collect();
+    if !bad_libs.is_empty() {
+        errors.push(format!("DT_NEEDED outside libc/ld: {}", bad_libs.join(", ")));
+    }
+    if errors.is_empty() {
+        Ok("ELF boundary check passed".to_string())
+    } else {
+        Err(Failure {
+            errors,
+            trailer: "ELF boundary check FAILED",
+        })
+    }
+}
+
+/// Cargo dependency-tree boundary check (`deps` subcommand).
+pub fn check_deps(tree_txt: &str) -> CheckResult {
+    let mut saw_root = false;
+    let mut bad = Vec::new();
+    for line in tree_txt.lines() {
+        let trimmed =
+            line.trim_start_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '[');
+        if trimmed.is_empty() || trimmed.starts_with('[') {
+            continue;
+        }
+        let Some(pkg) = trimmed.split_whitespace().next() else {
+            continue;
+        };
+        if pkg == "vpn-sidecar" {
+            saw_root = true;
+        }
+        if FORBIDDEN_CRATES.contains(&pkg) && !bad.contains(&pkg) {
+            bad.push(pkg);
+        }
+    }
+    let mut errors = Vec::new();
+    if !saw_root {
+        errors.push("cargo tree output missing vpn-sidecar root".to_string());
+    }
+    if !bad.is_empty() {
+        errors.push(format!(
+            "cargo tree contains forbidden crate(s): {}",
+            bad.join(", ")
+        ));
+    }
+    if errors.is_empty() {
+        Ok("Dependency boundary check passed".to_string())
+    } else {
+        Err(Failure {
+            errors,
+            trailer: "Dependency boundary check FAILED",
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Harness output with T1..T12; ids in `pass` print PASS, the rest print the image-missing FAIL.
+    /// Harness output with T1..T20; ids in `pass` print PASS, the rest print the image-missing FAIL.
     fn harness(pass: &[&str]) -> String {
         (1..=TEST_COUNT)
             .map(|n| {
@@ -225,7 +371,7 @@ mod tests {
             .join("\n")
     }
 
-    const ALL: &str = "T1 T2 T3 T4 T5 T6 T7 T8 T9 T10 T11 T12";
+    const ALL: &str = "T1 T2 T3 T4 T5 T6 T7 T8 T9 T10 T11 T12 T13 T14 T15 T16 T17 T18 T19 T20";
 
     #[test]
     fn expect_passes_all_pass_with_exit_zero() {
@@ -237,7 +383,7 @@ mod tests {
     #[test]
     fn expect_passes_mixed_wave() {
         let out = harness(&["T8"]);
-        let missing = "T1 T2 T3 T4 T5 T6 T7 T9 T10 T11 T12";
+        let missing = "T1 T2 T3 T4 T5 T6 T7 T9 T10 T11 T12 T13 T14 T15 T16 T17 T18 T19 T20";
         let ok = check_expect(&out, "1\n", "T8", missing).unwrap();
         assert_eq!(ok, "Wave expectation check passed (harness exit code 1)");
     }
@@ -286,13 +432,15 @@ mod tests {
 
     #[test]
     fn control_passes() {
-        let out = "T1 PASS\nT2 FAIL: leaked 1.2.3.4\nT6 FAIL: dns leak\n";
+        let out = "T1 PASS\nT2 FAIL: leaked 1.2.3.4\nT6 FAIL: dns leak\nT12 FAIL: up: no HTTP status from 10.231.0.10 (curl exit 28)\n";
         assert_eq!(check_control(out).unwrap(), "Leaky control check passed");
+        let out_9091 = "T1 PASS\nT2 FAIL: leak\nT6 FAIL: leak\nT12 FAIL: 2 packets from tcp port 9091 entered wg0\n";
+        assert!(check_control(out_9091).is_ok());
     }
 
     #[test]
     fn control_fails_without_leak_text() {
-        let out = "T1 PASS\nT2 FAIL: timeout\nT6 FAIL: dns leak\n";
+        let out = "T1 PASS\nT2 FAIL: timeout\nT6 FAIL: dns leak\nT12 FAIL: 3 packets from tcp port 9091 entered wg0\n";
         let err = check_control(out).unwrap_err();
         assert_eq!(err.errors, vec!["control: expected 'T2 FAIL: ... leak'".to_string()]);
         assert_eq!(err.trailer, "Leaky control check FAILED");
@@ -300,9 +448,20 @@ mod tests {
 
     #[test]
     fn control_fails_on_missing_t1() {
-        let out = "T2 FAIL: leak\nT6 FAIL: leak\n";
+        let out = "T2 FAIL: leak\nT6 FAIL: leak\nT12 FAIL: 3 packets from tcp port 9091 entered wg0\n";
         let err = check_control(out).unwrap_err();
         assert_eq!(err.errors, vec!["control: expected 'T1 PASS'".to_string()]);
+    }
+
+    #[test]
+    fn control_fails_on_missing_or_image_missing_t12() {
+        let missing = "T1 PASS\nT2 FAIL: leak\nT6 FAIL: leak\n";
+        let err = check_control(missing).unwrap_err();
+        assert!(err.errors[0].contains("T12 FAIL"), "{:?}", err.errors);
+
+        let img_missing = "T1 PASS\nT2 FAIL: leak\nT6 FAIL: leak\nT12 FAIL: sidecar image missing: foo (HTTP)\n";
+        let err2 = check_control(img_missing).unwrap_err();
+        assert!(err2.errors[0].contains("T12 FAIL"), "{:?}", err2.errors);
     }
 
     const GNU_BIN: &str = "-rwxr-xr-x root/root 4096 2026-11-16 10:00 usr/local/bin/vpn-sidecar";
@@ -388,5 +547,93 @@ mod tests {
         let err = check_image("riscv64", STATIC_X86, GNU_BIN).unwrap_err();
         assert_eq!(err.errors, vec!["unknown arch riscv64".to_string()]);
         assert_eq!(err.trailer, "");
+    }
+
+    fn test_elf64(sym_name: &str, extra: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; 64];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2;
+        buf[5] = 1;
+        buf[6] = 1;
+        buf[16..18].copy_from_slice(&2u16.to_le_bytes());
+        buf[18..20].copy_from_slice(&62u16.to_le_bytes());
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        buf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        buf[60..62].copy_from_slice(&4u16.to_le_bytes());
+        buf[62..64].copy_from_slice(&1u16.to_le_bytes());
+
+        let shstrtab = b"\0.shstrtab\0.strtab\0.symtab\0";
+        let shstrtab_off = buf.len() as u64;
+        buf.extend_from_slice(shstrtab);
+
+        let strtab_off = buf.len() as u64;
+        buf.push(0);
+        buf.extend_from_slice(sym_name.as_bytes());
+        buf.push(0);
+        let strtab_size = (buf.len() as u64) - strtab_off;
+
+        buf.resize((buf.len() + 7) & !7, 0);
+        let symtab_off = buf.len() as u64;
+        buf.extend_from_slice(&[0u8; 24]);
+        let mut sym = [0u8; 24];
+        sym[0..4].copy_from_slice(&1u32.to_le_bytes());
+        sym[4] = 0x12;
+        buf.extend_from_slice(&sym);
+
+        buf.extend_from_slice(b"/rustc/test\0");
+        buf.extend_from_slice(extra);
+
+        buf.resize((buf.len() + 7) & !7, 0);
+        let shoff = buf.len() as u64;
+        buf[40..48].copy_from_slice(&shoff.to_le_bytes());
+
+        let mut push_shdr = |name: u32, ty: u32, off: u64, size: u64, link: u32, info: u32, entsize: u64| {
+            let mut sh = [0u8; 64];
+            sh[0..4].copy_from_slice(&name.to_le_bytes());
+            sh[4..8].copy_from_slice(&ty.to_le_bytes());
+            sh[24..32].copy_from_slice(&off.to_le_bytes());
+            sh[32..40].copy_from_slice(&size.to_le_bytes());
+            sh[40..44].copy_from_slice(&link.to_le_bytes());
+            sh[44..48].copy_from_slice(&info.to_le_bytes());
+            sh[56..64].copy_from_slice(&entsize.to_le_bytes());
+            buf.extend_from_slice(&sh);
+        };
+
+        push_shdr(0, 0, 0, 0, 0, 0, 0);
+        push_shdr(1, 3, shstrtab_off, shstrtab.len() as u64, 0, 0, 0);
+        push_shdr(11, 3, strtab_off, strtab_size, 0, 0, 0);
+        push_shdr(19, 2, symtab_off, 48, 2, 1, 24);
+        buf
+    }
+
+    #[test]
+    fn elf_checks_symbols_and_raw_bytes() {
+        assert!(check_elf(b"#!/bin/sh").is_err());
+        let clean = test_elf64("vpn_sidecar_main", b"");
+        assert_eq!(check_elf(&clean).unwrap(), "ELF boundary check passed");
+
+        let bad_sym = test_elf64("OPENSSL_init_ssl", b"");
+        let err = check_elf(&bad_sym).unwrap_err();
+        assert_eq!(err.trailer, "ELF boundary check FAILED");
+        assert!(err.errors[0].contains("OPENSSL_"), "{:?}", err.errors);
+
+        let bad_raw = test_elf64("benign", b"aws_lc_0_1_sha256");
+        let err_raw = check_elf(&bad_raw).unwrap_err();
+        assert!(err_raw.errors[0].contains("aws_lc_"), "{:?}", err_raw.errors);
+    }
+
+    #[test]
+    fn deps_checks_active_tree_and_ignores_similar_names() {
+        let clean = "vpn-sidecar v0.0.0 (/src)\n├── rustls v0.23.46\n└── subtle v2.6.1\n";
+        assert_eq!(check_deps(clean).unwrap(), "Dependency boundary check passed");
+
+        let bad = "vpn-sidecar v0.0.0 (/src)\n├── ring v0.17.14\n│   └── cc v1.0.0\n";
+        let err = check_deps(bad).unwrap_err();
+        assert_eq!(err.trailer, "Dependency boundary check FAILED");
+        assert!(err.errors[0].contains("ring"), "{:?}", err.errors);
+        assert!(err.errors[0].contains("cc"), "{:?}", err.errors);
+
+        assert!(check_deps("").is_err());
     }
 }
