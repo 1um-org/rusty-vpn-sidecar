@@ -21,16 +21,16 @@
 | `SEC-01` | CRITICAL | Security & Exposure (Non-WG UDP Exfiltration / Missing `fwmark`) | `src/tunnel/kernel.rs:103-106`, `src/firewall/mod.rs`, `src/firewall/nft.rs`, `tests/firewall.rs` | `FIXED` |
 | `SEC-02` | CRITICAL | Security & Exposure (`wg0` Unrestricted Inbound Exposure & Unauthenticated RPC) | `src/firewall/mod.rs`, `tests/firewall.rs`, `tests/harness/transmission/settings.json` | `FIXED` |
 | `SEC-03` | CRITICAL | Security & Exposure (Outer-Interface Unrestricted RPC Exposure & Hardcoded Port) | `src/env.rs`, `src/firewall/mod.rs`, `src/startup.rs`, `tests/firewall.rs` | `FIXED` |
-| `SEC-04` | HIGH | Security & Exposure (Missing `CAP_NET_RAW` Drop / `AF_PACKET` Bypass & Container Hardening Gaps) | `tests/harness/compose.yaml:51-88`, `docs/plan/SPEC.md:70-87`, `docker/Dockerfile:44-51` | `PLANNED` |
+| `SEC-04` | HIGH | Security & Exposure (Missing `CAP_NET_RAW` Drop / `AF_PACKET` Bypass & Container Hardening Gaps) | `tests/harness/compose.yaml:51-88`, `docs/plan/SPEC.md:70-87`, `docker/Dockerfile:44-51` | `FIXED` |
 | `SEC-05` | HIGH | Security & Exposure (Docker Embedded DNS `127.0.0.11` Loopback Exfiltration Channel) | `src/firewall/mod.rs`, `tests/firewall.rs` | `FIXED` |
 | `SEC-06` | HIGH | Security & Exposure (Hardcoded `"eth0"` Outer Interface Name) | `src/startup.rs`, `src/net/mod.rs`, `src/firewall/mod.rs`, `src/run.rs`, `tests/net.rs` | `FIXED` |
 | `SEC-07` | HIGH | Security & Exposure (Missing `forward` Drop Chain) | `src/firewall/mod.rs`, `src/firewall/nft.rs`, `tests/firewall.rs` | `FIXED` |
 | `SEC-08` | HIGH | Security & Exposure (Incomplete IPv6 Blocking in Firewall, Compose Sysctl & Config) | `src/firewall/mod.rs`, `src/firewall/nft.rs`, `tests/firewall.rs`, `tests/harness/compose.yaml` | `FIXED` |
 | `SEC-09` | MEDIUM | Security & Exposure (Missing `ct state invalid drop`) | `src/firewall/mod.rs`, `src/firewall/nft.rs`, `tests/firewall.rs` | `FIXED` |
 | `SEC-10` | MEDIUM | Security & Exposure (Metric-Dependent Default Route Replacement & Unchecked Prefix in `add_reply_rule`) | `src/net/mod.rs`, `src/startup.rs`, `src/run.rs`, `tests/net.rs` | `FIXED` |
-| `SEC-11` | MEDIUM | Security & Exposure (Committed Static WireGuard Keys & Committed `.run/` Binary Artifacts) | `tests/harness/keys/client.key:1`, `tests/harness/keys/server.key:1`, `tests/harness/keys/server.conf:4`, `tests/harness/keys/wg0.conf:4`, `tests/harness/.gitignore:1`, `tests/harness/.run/t10/footprint.txt:1` | `PLANNED` |
-| `SEC-12` | MEDIUM | Security & Exposure (Insecure Test Harness Transmission Defaults & `0777` Host Dirs) | `tests/harness/transmission/settings.json:10`, `tests/harness/transmission/settings.json:35`, `tests/harness/transmission/settings.json:43-53`, `crates/harness/src/docker.rs:128` | `PLANNED` |
-| `SEC-13` | HIGH | Security & Exposure (Harness `netprep` Host Sysctl Mutation & Over-Privileged `priv-runner`) | `tests/harness/compose.yaml:41-49`, `crates/priv-runner/src/main.rs:122` | `PLANNED` |
+| `SEC-11` | MEDIUM | Security & Exposure (Committed Static WireGuard Keys & Committed `.run/` Binary Artifacts) | `tests/harness/keys/client.key:1`, `tests/harness/keys/server.key:1`, `tests/harness/keys/server.conf:4`, `tests/harness/keys/wg0.conf:4`, `tests/harness/.gitignore:1`, `tests/harness/.run/t10/footprint.txt:1` | `FIXED` |
+| `SEC-12` | MEDIUM | Security & Exposure (Insecure Test Harness Transmission Defaults & `0777` Host Dirs) | `tests/harness/transmission/settings.json:10`, `tests/harness/transmission/settings.json:35`, `tests/harness/transmission/settings.json:43-53`, `crates/harness/src/docker.rs:128` | `FIXED` |
+| `SEC-13` | HIGH | Security & Exposure (Harness `netprep` Host Sysctl Mutation & Over-Privileged `priv-runner`) | `tests/harness/compose.yaml:41-49`, `crates/priv-runner/src/main.rs:122` | `FIXED` |
 | `FC-01` | HIGH | Fail-Closed (Firewall Opened Before Semantic/Kernel/Net Validation; Partial Startup & Missing WG Module Not Reverted to `drop_all`) | `src/startup.rs:48-67`, `src/startup.rs:108-171`, `src/tunnel/kernel.rs:113-145`, `src/main.rs:45` | `FIXED` |
 | `FC-02` | HIGH | Fail-Closed (Future Handshake Clock-Skew Bug Causes Fail-Open Health & Watchdog Stall) | `src/health.rs:10-18`, `src/health.rs:29`, `src/health.rs:69-73`, `src/run.rs:37-43` | `FIXED` |
 | `FC-03` | HIGH | Fail-Closed (Missing Validation in `config::parse`: Optional `DNS`, Port `0`, `/0` Address, All-Zero Keys, IPv6-Only `Address`/`AllowedIPs`) | `src/config.rs:175-179`, `src/config.rs:191-198`, `src/config.rs:233-238`, `src/config.rs:263-271`, `src/config.rs:281-294`, `src/config.rs:296-318`, `src/net/mod.rs:96-121` | `FIXED` |
@@ -38,9 +38,9 @@
 | `FC-05` | MEDIUM | Fail-Closed (Signal Cancellation During Startup & Unbounded Config Read) | `src/main.rs:38-70`, `src/startup.rs:103-106`, `src/startup.rs:121-171` | `FIXED` |
 | `SECRET-01` | HIGH | Secrets Handling (Missing `zeroize` on Keys, Config Buffers & Future PIA Credentials) | `Cargo.toml:10-16`, `src/config.rs:11-18`, `src/config.rs:27-47`, `src/config.rs:263-271`, `src/startup.rs:42-51`, `src/main.rs:41-69` | `FIXED` |
 | `SECRET-02` | MEDIUM | Secrets Handling (Resolver Symlink Following, Non-Atomic Writes & Config Value Echoing) | `src/net/mod.rs:351-369`, `src/config.rs:169`, `src/config.rs:177`, `src/config.rs:210`, `src/config.rs:299`, `src/config.rs:316`, `tests/harness/control/src/main.rs:152` | `FIXED` |
-| `SC-01` | HIGH | Supply-Chain & Build Security (Unpinned Base Images, Unpinned Packages & Unpinned GitHub Actions) | `docker/Dockerfile:9`, `docker/Dockerfile:16-21`, `crates/priv-runner/Dockerfile:2-4`, `tests/harness/compose.yaml:42,73,91,157,186`, `tests/harness/capture/Dockerfile:1-2`, `tests/harness/lan-client/Dockerfile:1-2`, `tests/harness/vpn-server/Dockerfile:1-2`, `tests/harness/control/Dockerfile:1-8`, `tests/harness/internet/Dockerfile:1-7`, `.github/workflows/ci.yml:10-14,60,84,98,120` | `PLANNED` |
+| `SC-01` | HIGH | Supply-Chain & Build Security (Unpinned Base Images, Unpinned Packages & Unpinned GitHub Actions) | `docker/Dockerfile:9`, `docker/Dockerfile:16-21`, `crates/priv-runner/Dockerfile:2-4`, `tests/harness/compose.yaml:42,73,91,157,186`, `tests/harness/capture/Dockerfile:1-2`, `tests/harness/lan-client/Dockerfile:1-2`, `tests/harness/vpn-server/Dockerfile:1-2`, `tests/harness/control/Dockerfile:1-8`, `tests/harness/internet/Dockerfile:1-7`, `.github/workflows/ci.yml:10-14,60,84,98,120` | `PARTIAL` |
 | `SC-02` | HIGH | Supply-Chain & Build Security (`rustables` C++ `libclang` Build Chain, `regex` Bloat & Triple Netlink Stack) | `Cargo.toml`, `Cargo.lock`, `src/firewall/nft.rs`, `src/firewall/mod.rs` | `FIXED` |
-| `SC-03` | MEDIUM | Supply-Chain & Build Security (Missing `cargo-audit`/`cargo-deny` in CI & `T11` Blind to Static C Libraries) | `.github/workflows/ci.yml:9-24`, `crates/harness/src/boundary.rs:152-172`, `crates/ci-check/src/lib.rs:169-207`, `Cargo.lock:1-1031` | `PLANNED` |
+| `SC-03` | MEDIUM | Supply-Chain & Build Security (Missing `cargo-audit`/`cargo-deny` in CI & `T11` Blind to Static C Libraries) | `.github/workflows/ci.yml:9-24`, `crates/harness/src/boundary.rs:152-172`, `crates/ci-check/src/lib.rs:169-207`, `Cargo.lock:1-1031` | `PARTIAL` |
 | `KISS-01` | MEDIUM | KISS / Test Hygiene (Test-Only Helpers Compiled Into Prod Binary) | `src/firewall/mod.rs:85-99,154-179`, `src/net/mod.rs:392-401`, `src/run.rs:24-44`, `src/tunnel/kernel.rs:18-26` | `FIXED` |
 | `KISS-02` | LOW | YAGNI (Speculative Single-Impl Async Traits `Tunnel` and `Steps`) | `src/tunnel/mod.rs:11-16`, `src/tunnel/kernel.rs:85`, `src/startup.rs:13-20` | `FIXED` |
 | `KISS-03` | LOW | DRY (Duplicated Netlink/Link/Neighbour/Harness Helpers) | `src/net/mod.rs:82-92,170-178,440-467`, `src/tunnel/kernel.rs:64-71`, `src/startup.rs:121-122`, `src/run.rs:50-56`, `tests/net.rs:55-63,247-269`, `crates/harness/src/tests/t4.rs:76-85`, `crates/harness/src/tests/t5.rs:44-53`, `crates/harness/src/tests/t9.rs:11`, `crates/harness/src/tests/t12.rs:17` | `FIXED` |
@@ -90,7 +90,7 @@
 - **Description:** Neither `tests/harness/compose.yaml` (`vpn` and `transmission-vpn`), `docs/plan/SPEC.md`, nor `README.md` configures `cap_drop: [ALL]` (retaining Docker defaults including `CAP_NET_RAW`), `security_opt: ["no-new-privileges:true"]`, or `read_only: true`. `docker/Dockerfile` sets no `USER` directive.
 - **Exploit / Risk:** Any process holding default `CAP_NET_RAW` (e.g. `transmission-vpn`) can open an `AF_PACKET` raw socket and inject/sniff raw L2 Ethernet frames directly on `eth0`, completely bypassing `inet` nftables filter hooks. Missing `read_only: true` and `no-new-privileges:true` expands post-compromise persistence.
 - **Planned Fix or Accepted-Risk Rationale:** Document and test `cap_drop: [ALL]` + minimal `cap_add: [NET_ADMIN]` (only on `vpn`, zero caps on `transmission-vpn`), `security_opt: ["no-new-privileges:true"]`, and `read_only: true` (with explicit writable tmpfs/bind mounts only for `/etc/resolv.conf` and forwarded port file) in Compose specs and harness Compose.
-- **Status:** `PLANNED`
+- **Status:** `FIXED` — commits `336810e`, `cbbdb8f` (`tests/harness/compose.yaml` `cap_drop: [ALL]`, `cap_add: [NET_ADMIN]` on `vpn` only, `read_only: true`, `no-new-privileges:true`, verified by `T20`; `docs/plan/SPEC.md`/`README.md` doc sync tracked under `KISS-04` for Wave 5B)
 
 #### `SEC-05` — Docker Embedded DNS `127.0.0.11` Loopback Exfiltration Channel
 - **ID:** `SEC-05`
@@ -160,7 +160,7 @@
 - **Description:** Static WireGuard private keys (`client.key`, `server.key`, `server.conf`, `wg0.conf`) are committed in git (`tests/harness/keys/README.txt:1` marks them test-only). `tests/harness/.run/` is listed in `tests/harness/.gitignore:1`, yet tracked binary artifacts (`t10/footprint.txt`, `*.pcap`, `*.bin`, `*.torrent`) remain committed in git.
 - **Exploit / Risk:** Committed private keys trigger secret scanners and risk accidental copy-paste reuse; committed `.run/` 32 MiB `.bin`/`.pcap` artifacts bloat git and diverge from docs.
 - **Planned Fix or Accepted-Risk Rationale:** Untrack `tests/harness/.run/` from git and replace committed static harness keys with ephemeral runtime-generated or isolated test fixtures.
-- **Status:** `PLANNED`
+- **Status:** `FIXED` — commit `336810e` (`tests/harness/.run/` untracked, static keys in `tests/harness/keys/` removed, replaced by ephemeral per-run X25519 keys in `crates/harness/src/keys.rs` and `crates/priv-runner/src/main.rs`)
 
 #### `SEC-12` — Insecure Test Harness Transmission Defaults & `0777` Host Dirs
 - **ID:** `SEC-12`
@@ -170,7 +170,7 @@
 - **Description:** `settings.json` enables `"port-forwarding-enabled": true` (UPnP/NAT-PMP probes), `"bind-address-ipv6": "::"`, disables RPC auth/whitelists, and `crates/harness/src/docker.rs:128` sets mode `0777` on `.run/<test_id>/{pcap,seed,watch,torrents,leech}`.
 - **Exploit / Risk:** Local users on a shared Linux host can tamper with `0777` harness artifacts; `settings.json` acts as an insecure copy-paste template in `README.md:61`.
 - **Planned Fix or Accepted-Risk Rationale:** Disable UPnP/NAT-PMP (`"port-forwarding-enabled": false`), lock down IPv6 bind in `settings.json`, document RPC hardening, and tighten harness directory permissions.
-- **Status:** `PLANNED`
+- **Status:** `FIXED` — commit `336810e` (`tests/harness/transmission/settings.json` `port-forwarding-enabled: false` & `bind-address-ipv6: "::1"`, `crates/harness/src/docker.rs` `0755`/`0700` host dirs + `HARNESS_UID`/`HARNESS_GID`, `tests/harness/control/src/main.rs` `/run/vpn/wg.conf` `0600` + unlink)
 
 #### `SEC-13` — Harness `netprep` Host Sysctl Mutation & Over-Privileged `priv-runner`
 - **ID:** `SEC-13`
@@ -180,7 +180,7 @@
 - **Description:** `tests/harness/compose.yaml:41-49` (`netprep`) runs `sysctl -w net.ipv6.conf.default.disable_ipv6=1` inside the host network namespace, permanently mutating the host kernel sysctl until reboot. `crates/priv-runner/src/main.rs:122` runs tests with `--privileged` instead of minimal capabilities.
 - **Exploit / Risk:** Running the test harness silently mutates host networking state outside the test containers (violating test isolation and host-immutability constraints); `--privileged` masks missing-capability bugs that would fail under least-privilege `NET_ADMIN`.
 - **Planned Fix or Accepted-Risk Rationale:** Remove host sysctl mutation from `netprep` (isolate sysctls per-container via Compose `sysctls:` or test-container netns) and scope `priv-runner` to minimal capabilities (`--cap-add NET_ADMIN --cap-add NET_RAW`) instead of `--privileged`.
-- **Status:** `PLANNED`
+- **Status:** `FIXED` — commit `336810e` (`netprep` host sysctl mutation removed from `tests/harness/compose.yaml`, per-container IPv6 disable `sysctls`, `crates/priv-runner/src/main.rs` scoped from `--privileged` to `--cap-drop ALL --security-opt no-new-privileges:true` + per-target minimal caps)
 
 ---
 
@@ -272,7 +272,7 @@
 - **Description:** All Dockerfiles use mutable tags (`rust:1-bookworm`, `rust:1.91-alpine`, `alpine:3.20`, `lscr.io/linuxserver/transmission:4.0.6`) with zero `@sha256:...` digest pinning, unpinned `apt-get`/`apk` installs, and `.github/workflows/ci.yml` uses mutable action tags (`@v4`, `@v3`) instead of commit SHAs.
 - **Exploit / Risk:** Upstream tag compromise or silent image rebuild injects malicious compilers/packages into product images or CI runners.
 - **Planned Fix or Accepted-Risk Rationale:** Pin builder and base image digests in `docker/Dockerfile` (and harness Dockerfiles) via `@sha256:...`, and pin GitHub Actions to full 40-char commit SHAs.
-- **Status:** `PLANNED`
+- **Status:** `PARTIAL` — commit `336810e` (multi-arch `@sha256:...` digests pinned across `docker/Dockerfile`, `crates/priv-runner/Dockerfile`, `tests/harness/*/Dockerfile`, and `tests/harness/compose.yaml`; `.github/workflows/ci.yml` action SHA-pinning remains for Wave 5B)
 
 #### `SC-02` — `rustables` C++ `libclang` Build Chain, `regex` Bloat & Triple Netlink Stack
 - **ID:** `SC-02`
@@ -292,7 +292,7 @@
 - **Description:** `.github/workflows/ci.yml` runs no `cargo audit`, `cargo deny`, or `cargo fmt --check`, and does not trigger on `pull_request`. `boundary.rs:152-172` (`check_elf`) checks only `DT_NEEDED` and `nftnl_`/`mnl_socket`, so statically linked C crypto libraries (`ring`, `aws-lc-rs`, `openssl-sys`) compiled into a static musl binary pass `T11` and `ci-check image` silently.
 - **Exploit / Risk:** Wave 4 TLS/HTTP dependencies could silently pull in C/assembly libraries violating "no non-libc C libs in product image" or vulnerable crates without CI failing.
 - **Planned Fix or Accepted-Risk Rationale:** Add `cargo audit` and `cargo deny` (banning unapproved C/sys crates) locally and in `ci.yml` (plus `pull_request` trigger and `cargo fmt --check`), and extend `boundary.rs` / `ci-check` to check `Cargo.lock`/ELF symbols for forbidden C libraries.
-- **Status:** `PLANNED`
+- **Status:** `PARTIAL` — commit `804f555` (`crates/harness/src/boundary.rs`, `T11`, and `crates/ci-check` extended to detect static C symbols/bytes and activated `cargo tree` dependency graphs respecting `D-71`; `.github/workflows/ci.yml` `cargo-audit`/`cargo-deny`/PR trigger/CI wiring remains for Wave 5B)
 
 ---
 
@@ -326,7 +326,7 @@
 - **Description:** `link_index`, `rtnetlink::new_connection` + `tokio::spawn` + `abort` (`run.rs` opens a new netlink socket every 5s), and netlink query helpers are duplicated across `src/net`, `src/tunnel/kernel.rs`, `src/startup.rs`, `src/run.rs`, and `tests/net.rs`; `start_transfer` and server address constants are duplicated across harness tests `t4`/`t5` and `t9`/`t12`.
 - **Exploit / Risk:** Socket churn in `run.rs` and divergent fixes during Waves 2–5 refactors.
 - **Planned Fix or Accepted-Risk Rationale:** Centralize RAII `Nl` netlink handle + `link_index` in `src/net/`, reuse persistent handle in `run.rs`, and share harness helpers in `crates/harness/src/tests/window.rs`.
-- **Status:** `FIXED` — commit `3291730` (`src/net/mod.rs` `Nl`, `src/tunnel/kernel.rs`, `src/startup.rs`, `src/run.rs`, `tests/net.rs`, `tests/tunnel.rs`; Wave 5 harness dedup remains)
+- **Status:** `FIXED` — commits `3291730`, `804f555` (`src/net/mod.rs` `Nl`, `src/tunnel/kernel.rs`, `src/startup.rs`, `src/run.rs`, `tests/net.rs`, `tests/tunnel.rs`; Wave 5A harness DRY helpers extracted in `crates/harness/src/tests/window.rs` and `t4.rs`/`t5.rs`/`t9.rs`/`t12.rs`)
 
 #### `KISS-04` — Broken `spikes/`, Stale `README.md`/`docs/`/`.github/workflows/ci.yml` Drift & Harness Nits
 - **ID:** `KISS-04`
@@ -336,7 +336,7 @@
 - **Description:** `spikes/arp-silence/Dockerfile` references deleted files (`ruleset.nft`, `entrypoint.sh`); unused spike crates (`s1-firewall`, `s2-wireguard`, `s4-docker`) clutter the repo; `docker/Dockerfile:13` references `rustables-sys`; `.github/workflows/ci.yml:14` installs `libclang-dev` for that stale CI pipeline; `README.md`, `docs/done-audit.md`, and `docs/plan/*` contain stale Wave 5/6 and `rusty-mediabox` path drift; `ci-check control` misses `T12`; minor nits exist in `pcap.rs:197`, `t5.rs:38`, and `t12.rs:186`.
 - **Exploit / Risk:** Stale documentation and broken spike files confuse operators and security reviewers about actual repo state and controls.
 - **Planned Fix or Accepted-Risk Rationale:** Remove `spikes/`, reconcile `README.md`, `docs/`, `docker/Dockerfile`, and `.github/workflows/ci.yml` with the hardened Wave 2–5 architecture, and fix harness `ci-check`/`t5`/`t12`/`pcap.rs` nits.
-- **Status:** `PARTIAL` — commit `3291730` (`spikes/` removed; `README.md`, `docs/`, `.github/workflows/ci.yml`, and harness nits remain for Wave 5)
+- **Status:** `PARTIAL` — commits `3291730`, `336810e`, `804f555` (`spikes/` removed; Wave 5A resolved `docker/Dockerfile:13` dead `libclang-dev` comments/env, `pcap.rs:197`, `t5.rs:38`, `t12.rs:186`, and `ci-check control` `T12` enforcement; `README.md`, `docs/`, and `.github/workflows/ci.yml` remain for Wave 5B)
 
 ---
 
