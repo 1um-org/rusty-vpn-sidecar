@@ -5,7 +5,7 @@
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     use tokio::signal::unix::{signal, SignalKind};
-    use vpn_sidecar::tunnel::{KernelTunnel, Tunnel};
+    use vpn_sidecar::tunnel::KernelTunnel;
     use vpn_sidecar::{health, run, startup};
 
     let args: Vec<String> = std::env::args().skip(1).collect();

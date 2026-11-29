@@ -14,6 +14,7 @@ use rtnetlink::packet_core::{
     NetlinkHeader, NetlinkMessage, NetlinkPayload, NLM_F_ACK, NLM_F_REQUEST,
 };
 use rtnetlink::packet_route::address::AddressAttribute;
+use rtnetlink::packet_route::link::LinkAttribute;
 use rtnetlink::packet_route::neighbour::{
     NeighbourAddress, NeighbourAttribute, NeighbourMessage, NeighbourState,
 };
@@ -23,7 +24,7 @@ use rtnetlink::packet_route::neighbour_table::{
 use rtnetlink::packet_route::route::{RouteAddress, RouteAttribute, RouteMessage, RouteScope};
 use rtnetlink::packet_route::rule::RuleAction;
 use rtnetlink::packet_route::{AddressFamily, RouteNetlinkMessage};
-use rtnetlink::{Handle, IpVersion, RouteMessageBuilder};
+use rtnetlink::{Handle, RouteMessageBuilder};
 
 use crate::config::IpCidr;
 
@@ -59,14 +60,17 @@ fn nl<E: fmt::Display>(op: &'static str) -> impl FnOnce(E) -> NetError {
     }
 }
 
+/// Errno of a netlink error reply (the kernel sends it negated).
+fn errno_of(e: &rtnetlink::Error) -> Option<i32> {
+    match e {
+        rtnetlink::Error::NetlinkError(m) => m.code.map(NonZeroI32::get).map(i32::abs),
+        _ => None,
+    }
+}
+
 /// True when a netlink error is EEXIST (object already present).
 fn is_exists(e: &rtnetlink::Error) -> bool {
-    match e {
-        rtnetlink::Error::NetlinkError(m) => {
-            m.code.map(NonZeroI32::get).map(i32::abs) == Some(libc::EEXIST)
-        }
-        _ => false,
-    }
+    errno_of(e) == Some(libc::EEXIST)
 }
 
 /// Maps an rtnetlink result to `Ok` on success or EEXIST.
@@ -78,16 +82,93 @@ fn ok_or_exists(op: &'static str, r: Result<(), rtnetlink::Error>) -> Result<(),
     }
 }
 
-/// Index of a link by name.
-async fn link_index(h: &Handle, ifname: &str) -> Result<u32, NetError> {
-    h.link()
+/// A netlink handle whose connection task is aborted when dropped.
+pub struct Nl {
+    handle: Handle,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Nl {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Nl {
+    /// Opens an rtnetlink connection and spawns its background driver task.
+    pub fn connect() -> Result<Self, NetError> {
+        let (conn, handle, _) = rtnetlink::new_connection().map_err(nl("netlink connect"))?;
+        let task = tokio::spawn(conn);
+        Ok(Self { handle, task })
+    }
+
+    /// Underlying rtnetlink handle.
+    pub fn handle(&self) -> &Handle {
+        &self.handle
+    }
+
+    /// Returns `true` if the background connection task is still running.
+    pub fn is_alive(&self) -> bool {
+        !self.task.is_finished()
+    }
+
+    /// Index of the named link, or `None` if it does not exist.
+    pub async fn link_index(&self, ifname: &str) -> Result<Option<u32>, NetError> {
+        link_index_on(&self.handle, ifname).await
+    }
+
+    /// Index of the named link, returning [`NetError::NoInterface`] if absent.
+    pub async fn require_link_index(&self, ifname: &str) -> Result<u32, NetError> {
+        require_link_index_on(&self.handle, ifname).await
+    }
+
+    /// Interface name for `index`, or `None` if no such link exists.
+    pub async fn link_name_by_index(&self, index: u32) -> Result<Option<String>, NetError> {
+        match self
+            .handle
+            .link()
+            .get()
+            .match_index(index)
+            .execute()
+            .try_next()
+            .await
+        {
+            Ok(Some(m)) => Ok(link_name_from_attributes(&m.attributes)),
+            Ok(None) => Ok(None),
+            Err(e) if errno_of(&e) == Some(libc::ENODEV) => Ok(None),
+            Err(e) => Err(nl("link get")(e)),
+        }
+    }
+}
+
+fn link_name_from_attributes(attrs: &[LinkAttribute]) -> Option<String> {
+    attrs.iter().find_map(|a| match a {
+        LinkAttribute::IfName(name) => Some(name.clone()),
+        _ => None,
+    })
+}
+
+/// Index of a link by name, or `None` if it does not exist (`ENODEV`).
+async fn link_index_on(h: &Handle, ifname: &str) -> Result<Option<u32>, NetError> {
+    match h
+        .link()
         .get()
         .match_name(ifname.to_string())
         .execute()
         .try_next()
         .await
-        .map_err(nl("link get"))?
-        .map(|l| l.header.index)
+    {
+        Ok(Some(m)) => Ok(Some(m.header.index)),
+        Ok(None) => Ok(None),
+        Err(e) if errno_of(&e) == Some(libc::ENODEV) => Ok(None),
+        Err(e) => Err(nl("link get")(e)),
+    }
+}
+
+/// Index of a link by name, returning [`NetError::NoInterface`] if absent.
+async fn require_link_index_on(h: &Handle, ifname: &str) -> Result<u32, NetError> {
+    link_index_on(h, ifname)
+        .await?
         .ok_or_else(|| NetError::NoInterface(ifname.to_string()))
 }
 
@@ -107,7 +188,7 @@ pub async fn add_addresses(
     if v4.is_empty() {
         return Ok(skipped);
     }
-    let idx = link_index(h, ifname).await?;
+    let idx = require_link_index_on(h, ifname).await?;
     for a in v4 {
         let r = h
             .address()
@@ -229,7 +310,7 @@ pub async fn add_endpoint_route(
 /// RTM_SETNEIGHTBL (table `arp_cache`). Used instead of writing /proc/sys,
 /// which is read-only in the container.
 pub async fn set_arp_base_reachable_ms(h: &Handle, ifname: &str, ms: u64) -> Result<(), NetError> {
-    let idx = link_index(h, ifname).await?;
+    let idx = require_link_index_on(h, ifname).await?;
     let header = NeighbourTableHeader {
         family: AddressFamily::Inet,
     };
@@ -268,7 +349,7 @@ pub async fn set_arp_base_reachable_ms(h: &Handle, ifname: &str, ms: u64) -> Res
 
 /// Replaces the main-table default route with one via `ifname`.
 pub async fn set_default_route(h: &Handle, ifname: &str) -> Result<(), NetError> {
-    let idx = link_index(h, ifname).await?;
+    let idx = require_link_index_on(h, ifname).await?;
     let r = RouteMessageBuilder::<Ipv4Addr>::new()
         .output_interface(idx)
         .build();
@@ -388,18 +469,6 @@ pub async fn ipv4_addresses(h: &Handle, index: u32) -> Result<Vec<(Ipv4Addr, u8)
     Ok(out)
 }
 
-/// All IPv4 policy rules.
-pub async fn ipv4_rules(
-    h: &Handle,
-) -> Result<Vec<rtnetlink::packet_route::rule::RuleMessage>, NetError> {
-    h.rule()
-        .get(IpVersion::V4)
-        .execute()
-        .try_collect()
-        .await
-        .map_err(nl("rule dump"))
-}
-
 /// Re-adds the IPv4 neighbour entry for `ip` on `ifname` as NUD_REACHABLE with
 /// its current link-layer address (replace). The entry stays confirmed, so the
 /// kernel sends no ARP probe for the next hop, yet a gratuitous ARP from a
@@ -409,7 +478,7 @@ pub async fn ipv4_rules(
 /// is no usable entry (missing, INCOMPLETE, FAILED or no link-layer address).
 /// Never touches the firewall.
 pub async fn refresh_neighbour(h: &Handle, ifname: &str, ip: Ipv4Addr) -> Result<bool, NetError> {
-    let idx = link_index(h, ifname).await?;
+    let idx = require_link_index_on(h, ifname).await?;
     let Some(entry) = neighbour_entry(h, idx, ip).await? else {
         return Ok(false);
     };
@@ -569,5 +638,14 @@ mod tests {
         std::fs::remove_file(&p).ok();
         assert!(write_resolver(&p, &[IpAddr::V4(Ipv4Addr::LOCALHOST)]).is_err());
         assert!(!p.exists());
+    }
+
+    #[test]
+    fn link_name_from_attributes_extracts_ifname() {
+        assert_eq!(link_name_from_attributes(&[]), None);
+        assert_eq!(
+            link_name_from_attributes(&[LinkAttribute::Mtu(1500), LinkAttribute::IfName("eth0".into())]),
+            Some("eth0".to_string())
+        );
     }
 }

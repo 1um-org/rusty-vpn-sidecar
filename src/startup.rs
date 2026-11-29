@@ -6,20 +6,79 @@
 //! The reply rule and its table are independent of wg0: they survive the
 //! steady-state loop, its re-establish, and wg0 being deleted at shutdown.
 
+#[cfg(any(target_os = "linux", test))]
 use crate::config::{parse, WgConfig};
 
-/// The side-effecting steps of startup. `LinuxSteps` is the real one; tests
-/// use a fake that records calls.
-#[allow(async_fn_in_trait)]
-pub trait Steps {
-    async fn drop_all(&mut self) -> Result<(), String>;
-    async fn read_config(&mut self) -> Result<String, String>;
-    async fn firewall(&mut self, cfg: &WgConfig) -> Result<(), String>;
-    async fn tunnel_up(&mut self, cfg: &WgConfig) -> Result<(), String>;
-    async fn net_setup(&mut self, cfg: &WgConfig) -> Result<(), String>;
+#[cfg(any(target_os = "linux", test))]
+enum Backend<'a> {
+    #[cfg(target_os = "linux")]
+    Real(&'a mut LinuxSteps),
+    #[cfg(test)]
+    Fake(&'a mut tests::Fake),
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Backend<'_> {
+    async fn drop_all(&mut self) -> Result<(), String> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Backend::Real(s) => s.drop_all().await,
+            #[cfg(test)]
+            Backend::Fake(s) => s.step("drop_all"),
+        }
+    }
+
+    async fn read_config(&mut self) -> Result<String, String> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Backend::Real(s) => s.read_config().await,
+            #[cfg(test)]
+            Backend::Fake(s) => {
+                s.step("read")?;
+                Ok(s.text.clone())
+            }
+        }
+    }
+
+    async fn firewall(&mut self, cfg: &WgConfig) -> Result<(), String> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Backend::Real(s) => s.firewall(cfg).await,
+            #[cfg(test)]
+            Backend::Fake(s) => {
+                let _ = cfg;
+                s.step("firewall")
+            }
+        }
+    }
+
+    async fn tunnel_up(&mut self, cfg: &WgConfig) -> Result<(), String> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Backend::Real(s) => s.tunnel_up(cfg).await,
+            #[cfg(test)]
+            Backend::Fake(s) => {
+                let _ = cfg;
+                s.step("tunnel")
+            }
+        }
+    }
+
+    async fn net_setup(&mut self, cfg: &WgConfig) -> Result<(), String> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Backend::Real(s) => s.net_setup(cfg).await,
+            #[cfg(test)]
+            Backend::Fake(s) => {
+                let _ = cfg;
+                s.step("net")
+            }
+        }
+    }
 }
 
 /// Logs `msg` and returns it, for use as an error value.
+#[cfg(any(target_os = "linux", test))]
 fn fail(log: &mut dyn FnMut(&str), msg: String) -> String {
     log(&msg);
     msg
@@ -29,8 +88,14 @@ fn fail(log: &mut dyn FnMut(&str), msg: String) -> String {
 /// "startup complete" at the end. On the first error, logs it and returns it.
 /// The drop-all ruleset is applied before anything else, so a failure at any
 /// later step leaves all traffic blocked.
-pub async fn startup<S: Steps>(
-    steps: &mut S,
+#[cfg(target_os = "linux")]
+pub async fn startup(steps: &mut LinuxSteps, log: &mut dyn FnMut(&str)) -> Result<WgConfig, String> {
+    run_startup(Backend::Real(steps), log).await
+}
+
+#[cfg(any(target_os = "linux", test))]
+async fn run_startup(
+    mut steps: Backend<'_>,
     log: &mut dyn FnMut(&str),
 ) -> Result<WgConfig, String> {
     log("apply drop-all firewall");
@@ -92,10 +157,7 @@ impl LinuxSteps {
     pub fn next_hop(&self) -> Option<std::net::Ipv4Addr> {
         self.next_hop
     }
-}
 
-#[cfg(target_os = "linux")]
-impl Steps for LinuxSteps {
     async fn drop_all(&mut self) -> Result<(), String> {
         crate::firewall::apply_drop_all().map_err(|e| e.to_string())
     }
@@ -110,64 +172,58 @@ impl Steps for LinuxSteps {
     }
 
     async fn tunnel_up(&mut self, cfg: &WgConfig) -> Result<(), String> {
-        use crate::tunnel::Tunnel as _;
         self.tunnel.up(cfg).await.map_err(|e| e.to_string())
     }
 
     async fn net_setup(&mut self, cfg: &WgConfig) -> Result<(), String> {
-        use std::net::{Ipv4Addr, SocketAddr};
+        use std::net::SocketAddr;
         use std::path::Path;
 
-        let (conn, h, _) = rtnetlink::new_connection().map_err(|e| format!("netlink: {e}"))?;
-        let task = tokio::spawn(conn);
-        let result: Result<Ipv4Addr, String> = async {
-            // The gateway must be read before the default route is replaced.
-            let gw = crate::net::default_gateway_v4(&h)
-                .await
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "no IPv4 default gateway".to_string())?;
-            let SocketAddr::V4(endpoint) = cfg.peer.endpoint else {
-                return Err("endpoint must be IPv4".to_string());
-            };
-            let next_hop = crate::net::add_endpoint_route(&h, *endpoint.ip(), &gw)
-                .await
-                .map_err(|e| e.to_string())?;
-            // Reply rule before set_default_route, so no reply from eth0 can
-            // follow a wg0 default.
-            let eth0_addrs = crate::net::ipv4_addresses(&h, gw.oif)
-                .await
-                .map_err(|e| e.to_string())?;
-            let &(src, prefix) = eth0_addrs
-                .iter()
-                .find(|&&(a, p)| crate::net::on_link(gw.addr, &[(a, p)]))
-                .or(eth0_addrs.first())
-                .ok_or_else(|| "no IPv4 address on eth0".to_string())?;
-            crate::net::add_reply_rule(
-                &h,
-                src,
-                prefix,
-                &gw,
-                crate::net::REPLY_TABLE,
-                crate::net::REPLY_RULE_PRIORITY,
-            )
+        let nl = crate::net::Nl::connect().map_err(|e| e.to_string())?;
+        let h = nl.handle();
+        // The gateway must be read before the default route is replaced.
+        let gw = crate::net::default_gateway_v4(h)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "no IPv4 default gateway".to_string())?;
+        let SocketAddr::V4(endpoint) = cfg.peer.endpoint else {
+            return Err("endpoint must be IPv4".to_string());
+        };
+        let next_hop = crate::net::add_endpoint_route(h, *endpoint.ip(), &gw)
             .await
             .map_err(|e| e.to_string())?;
-            crate::net::set_arp_base_reachable_ms(&h, "eth0", crate::net::ARP_BASE_REACHABLE_MS)
-                .await
-                .map_err(|e| e.to_string())?;
-            crate::net::add_addresses(&h, "wg0", &cfg.interface.addresses)
-                .await
-                .map_err(|e| e.to_string())?;
-            crate::net::set_default_route(&h, "wg0")
-                .await
-                .map_err(|e| e.to_string())?;
-            crate::net::write_resolver(Path::new("/etc/resolv.conf"), &cfg.interface.dns)
-                .map_err(|e| format!("resolv.conf: {e}"))?;
-            Ok(next_hop)
-        }
-        .await;
-        task.abort();
-        self.next_hop = Some(result?);
+        // Reply rule before set_default_route, so no reply from eth0 can
+        // follow a wg0 default.
+        let eth0_addrs = crate::net::ipv4_addresses(h, gw.oif)
+            .await
+            .map_err(|e| e.to_string())?;
+        let &(src, prefix) = eth0_addrs
+            .iter()
+            .find(|&&(a, p)| crate::net::on_link(gw.addr, &[(a, p)]))
+            .or(eth0_addrs.first())
+            .ok_or_else(|| "no IPv4 address on eth0".to_string())?;
+        crate::net::add_reply_rule(
+            h,
+            src,
+            prefix,
+            &gw,
+            crate::net::REPLY_TABLE,
+            crate::net::REPLY_RULE_PRIORITY,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        crate::net::set_arp_base_reachable_ms(h, "eth0", crate::net::ARP_BASE_REACHABLE_MS)
+            .await
+            .map_err(|e| e.to_string())?;
+        crate::net::add_addresses(h, "wg0", &cfg.interface.addresses)
+            .await
+            .map_err(|e| e.to_string())?;
+        crate::net::set_default_route(h, "wg0")
+            .await
+            .map_err(|e| e.to_string())?;
+        crate::net::write_resolver(Path::new("/etc/resolv.conf"), &cfg.interface.dns)
+            .map_err(|e| format!("resolv.conf: {e}"))?;
+        self.next_hop = Some(next_hop);
         Ok(())
     }
 }
@@ -195,10 +251,10 @@ mod tests {
     /// Records every step call; `fail` names the step that returns an error.
     /// `text` is what the `read` step returns.
     #[derive(Default)]
-    struct Fake {
+    pub(super) struct Fake {
         calls: Vec<&'static str>,
         fail: Option<&'static str>,
-        text: String,
+        pub(super) text: String,
     }
 
     impl Fake {
@@ -216,7 +272,7 @@ mod tests {
             }
         }
 
-        fn step(&mut self, name: &'static str) -> Result<(), String> {
+        pub(super) fn step(&mut self, name: &'static str) -> Result<(), String> {
             self.calls.push(name);
             if self.fail == Some(name) {
                 Err(format!("{name} failed"))
@@ -226,30 +282,11 @@ mod tests {
         }
     }
 
-    impl Steps for Fake {
-        async fn drop_all(&mut self) -> Result<(), String> {
-            self.step("drop_all")
-        }
-        async fn read_config(&mut self) -> Result<String, String> {
-            self.step("read")?;
-            Ok(self.text.clone())
-        }
-        async fn firewall(&mut self, _cfg: &WgConfig) -> Result<(), String> {
-            self.step("firewall")
-        }
-        async fn tunnel_up(&mut self, _cfg: &WgConfig) -> Result<(), String> {
-            self.step("tunnel")
-        }
-        async fn net_setup(&mut self, _cfg: &WgConfig) -> Result<(), String> {
-            self.step("net")
-        }
-    }
-
     /// Runs startup and returns the result and every logged line.
     async fn run(steps: &mut Fake) -> (Result<WgConfig, String>, Vec<String>) {
         let mut logs = Vec::new();
         let mut log = |l: &str| logs.push(l.to_string());
-        let res = startup(steps, &mut log).await;
+        let res = run_startup(Backend::Fake(steps), &mut log).await;
         drop(log);
         (res, logs)
     }

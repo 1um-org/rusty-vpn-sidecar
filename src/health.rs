@@ -20,8 +20,6 @@ pub fn is_fresh(last: Option<SystemTime>, now: SystemTime, max: Duration) -> boo
 /// Checks the kernel WireGuard device `wg0` for a fresh handshake.
 #[cfg(target_os = "linux")]
 pub async fn check() -> Result<(), String> {
-    use crate::tunnel::Tunnel as _;
-
     let last = crate::tunnel::KernelTunnel::new("wg0")
         .last_handshake()
         .await

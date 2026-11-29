@@ -5,10 +5,10 @@ use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, SystemTime};
 
 use base64::Engine;
-use futures::TryStreamExt;
 use rtnetlink::RouteMessageBuilder;
 use vpn_sidecar::config::{IpCidr, Interface, Key, Peer, WgConfig};
-use vpn_sidecar::tunnel::{KernelTunnel, Tunnel};
+use vpn_sidecar::net::Nl;
+use vpn_sidecar::tunnel::KernelTunnel;
 
 const IFACE: &str = "sbwg-test";
 
@@ -45,43 +45,26 @@ fn build_cfg() -> WgConfig {
 }
 
 async fn link_exists() -> bool {
-    let (conn, handle, _) = rtnetlink::new_connection().expect("netlink connect");
-    let task = tokio::spawn(conn);
-    let found = handle
-        .link()
-        .get()
-        .match_name(IFACE.to_string())
-        .execute()
-        .try_next()
-        .await
-        .map(|m| m.is_some())
-        .unwrap_or(false);
-    task.abort();
-    found
+    let nl = Nl::connect().expect("netlink connect");
+    nl.link_index(IFACE).await.is_ok_and(|o| o.is_some())
 }
 
 /// Adds a /32 route to the tunnel peer's inner address and sends one datagram,
 /// so the kernel has traffic to trigger a handshake with.
 async fn provoke_handshake() {
-    let (conn, handle, _) = rtnetlink::new_connection().expect("netlink connect");
-    let task = tokio::spawn(conn);
-    let idx = handle
-        .link()
-        .get()
-        .match_name(IFACE.to_string())
-        .execute()
-        .try_next()
-        .await
-        .expect("get link")
-        .expect("link missing")
-        .header
-        .index;
+    let nl = Nl::connect().expect("netlink connect");
+    let idx = nl.require_link_index(IFACE).await.expect("get link");
     let route = RouteMessageBuilder::<Ipv4Addr>::new()
         .destination_prefix(Ipv4Addr::new(10, 233, 0, 1), 32)
         .output_interface(idx)
         .build();
-    handle.route().add(route).replace().execute().await.expect("add route");
-    task.abort();
+    nl.handle()
+        .route()
+        .add(route)
+        .replace()
+        .execute()
+        .await
+        .expect("add route");
 
     let sock = UdpSocket::bind("0.0.0.0:0").expect("bind udp");
     let _ = sock.send_to(b"sb-handshake-probe", "10.233.0.1:9");

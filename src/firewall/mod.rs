@@ -5,7 +5,7 @@
 //! the old ruleset for the new one atomically. There is no removal function.
 
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 
 use rustables::error::BuilderError;
 use rustables::{
@@ -81,23 +81,6 @@ pub fn apply_drop_all() -> Result<(), FirewallError> {
         .map_err(|e| FirewallError::Netlink(format!("{e:?}")))
 }
 
-/// The ruleset `nft list ruleset` prints for the table after `apply_drop_all()`.
-pub fn expected_drop_all_ruleset() -> String {
-    format!(
-        "table inet {TABLE} {{\n\
-         \tchain input {{\n\
-         \t\ttype filter hook input priority filter; policy drop;\n\
-         \t\tiifname \"lo\" accept\n\
-         \t}}\n\
-         \n\
-         \tchain output {{\n\
-         \t\ttype filter hook output priority filter; policy drop;\n\
-         \t\toifname \"lo\" accept\n\
-         \t}}\n\
-         }}\n"
-    )
-}
-
 /// Replace the kill-switch ruleset so that only `endpoint` (the VPN peer, UDP)
 /// and the wg0 tunnel carry traffic, plus loopback and RPC on eth0.
 pub fn apply(endpoint: SocketAddr) -> Result<(), FirewallError> {
@@ -148,67 +131,4 @@ where
     let rule = build(rule).map_err(|e| FirewallError::Build(format!("{e:?}")))?;
     rule.accept().add_to_batch(batch);
     Ok(())
-}
-
-/// The ruleset `nft list ruleset` prints for the table after `apply(endpoint)`.
-pub fn expected_ruleset(endpoint: SocketAddr) -> String {
-    let (kw, ip) = match endpoint.ip() {
-        IpAddr::V4(a) => ("ip", a.to_string()),
-        IpAddr::V6(a) => ("ip6", a.to_string()),
-    };
-    let port = endpoint.port();
-    format!(
-        "table inet {TABLE} {{\n\
-         \tchain input {{\n\
-         \t\ttype filter hook input priority filter; policy drop;\n\
-         \t\tiifname \"lo\" accept\n\
-         \t\tiifname \"eth0\" {kw} saddr {ip} udp sport {port} ct state established accept\n\
-         \t\tiifname \"wg0\" accept\n\
-         \t\tiifname \"eth0\" tcp dport {RPC_PORT} accept\n\
-         \t}}\n\
-         \n\
-         \tchain output {{\n\
-         \t\ttype filter hook output priority filter; policy drop;\n\
-         \t\toifname \"lo\" accept\n\
-         \t\toifname \"eth0\" {kw} daddr {ip} udp dport {port} accept\n\
-         \t\toifname \"wg0\" accept\n\
-         \t\toifname \"eth0\" tcp sport {RPC_PORT} ct state established accept\n\
-         \t}}\n\
-         }}\n"
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn expected_ruleset_v4() {
-        let ep: SocketAddr = "10.9.9.9:51820".parse().unwrap();
-        let want = "table inet vpn_sidecar {\n\
-\tchain input {\n\
-\t\ttype filter hook input priority filter; policy drop;\n\
-\t\tiifname \"lo\" accept\n\
-\t\tiifname \"eth0\" ip saddr 10.9.9.9 udp sport 51820 ct state established accept\n\
-\t\tiifname \"wg0\" accept\n\
-\t\tiifname \"eth0\" tcp dport 9091 accept\n\
-\t}\n\
-\n\tchain output {\n\
-\t\ttype filter hook output priority filter; policy drop;\n\
-\t\toifname \"lo\" accept\n\
-\t\toifname \"eth0\" ip daddr 10.9.9.9 udp dport 51820 accept\n\
-\t\toifname \"wg0\" accept\n\
-\t\toifname \"eth0\" tcp sport 9091 ct state established accept\n\
-\t}\n\
-}\n";
-        assert_eq!(expected_ruleset(ep), want);
-    }
-
-    #[test]
-    fn expected_ruleset_v6_uses_ip6() {
-        let ep: SocketAddr = "[2001:db8::1]:51820".parse().unwrap();
-        let s = expected_ruleset(ep);
-        assert!(s.contains("iifname \"eth0\" ip6 saddr 2001:db8::1 udp sport 51820 ct state"));
-        assert!(s.contains("oifname \"eth0\" ip6 daddr 2001:db8::1 udp dport 51820 accept"));
-    }
 }

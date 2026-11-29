@@ -1,6 +1,8 @@
 //! Privileged tests for src/net. Run inside a container whose eth0 is on a
 //! docker network (run with `cargo run -p priv-runner --locked -- net`).
 
+mod common;
+
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::unix::fs::MetadataExt;
 use std::time::Duration;
@@ -12,44 +14,24 @@ use rtnetlink::packet_route::neighbour::{
 use rtnetlink::packet_route::route::{RouteAddress, RouteAttribute, RouteMessage, RouteScope};
 use rtnetlink::packet_route::rule::{RuleAction, RuleAttribute, RuleMessage};
 use rtnetlink::packet_route::AddressFamily;
-use rtnetlink::{new_connection, LinkUnspec, LinkWireguard, RouteMessageBuilder};
+use rtnetlink::{LinkUnspec, LinkWireguard, RouteMessageBuilder};
 use vpn_sidecar::config::IpCidr;
-use vpn_sidecar::net::{self, Gateway, REPLY_RULE_PRIORITY, REPLY_TABLE};
+use vpn_sidecar::net::{self, Gateway, Nl, REPLY_RULE_PRIORITY, REPLY_TABLE};
 
 const WG: &str = "wgnet0";
 
-async fn setup() -> (rtnetlink::Handle, u32, u32) {
-    let (conn, h, _) = new_connection().expect("netlink");
-    tokio::spawn(conn);
+async fn setup() -> (Nl, u32, u32) {
+    let nl = Nl::connect().expect("netlink");
+    let h = nl.handle();
     let _ = h.link().add(LinkWireguard::new(WG).build()).execute().await;
-    let wg = h
-        .link()
-        .get()
-        .match_name(WG.to_string())
-        .execute()
-        .try_next()
-        .await
-        .unwrap()
-        .expect("wgnet0")
-        .header
-        .index;
+    let wg = nl.require_link_index(WG).await.expect("wgnet0");
     h.link()
         .set(LinkUnspec::new_with_index(wg).up().build())
         .execute()
         .await
         .unwrap();
-    let eth0 = h
-        .link()
-        .get()
-        .match_name("eth0".to_string())
-        .execute()
-        .try_next()
-        .await
-        .unwrap()
-        .expect("eth0")
-        .header
-        .index;
-    (h, wg, eth0)
+    let eth0 = nl.require_link_index("eth0").await.expect("eth0");
+    (nl, wg, eth0)
 }
 
 fn route_table(r: &RouteMessage) -> u32 {
@@ -86,9 +68,10 @@ fn destination(r: &RouteMessage) -> Option<Ipv4Addr> {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "needs a privileged Linux container: cargo run -p priv-runner --locked -- net"]
 async fn apply_is_idempotent_and_routes_as_specified() {
-    let (h, wg, eth0) = setup().await;
-    let (eth0_ip, eth0_prefix) = net::ipv4_addresses(&h, eth0).await.unwrap()[0];
-    let gw: Gateway = net::default_gateway_v4(&h)
+    let (nl, wg, eth0) = setup().await;
+    let h = nl.handle();
+    let (eth0_ip, eth0_prefix) = net::ipv4_addresses(h, eth0).await.unwrap()[0];
+    let gw: Gateway = net::default_gateway_v4(h)
         .await
         .unwrap()
         .expect("default gateway");
@@ -104,13 +87,13 @@ async fn apply_is_idempotent_and_routes_as_specified() {
     let ino_before = std::fs::metadata(resolv).unwrap().ino();
 
     for _ in 0..2 {
-        let skipped = net::add_addresses(&h, WG, &addrs).await.unwrap();
+        let skipped = net::add_addresses(h, WG, &addrs).await.unwrap();
         assert_eq!(skipped.len(), 1, "fd00::2 must be skipped");
-        let next_hop = net::add_endpoint_route(&h, endpoint, &gw).await.unwrap();
+        let next_hop = net::add_endpoint_route(h, endpoint, &gw).await.unwrap();
         assert_eq!(next_hop, endpoint, "endpoint is on eth0's prefix, so it is on-link");
-        net::set_default_route(&h, WG).await.unwrap();
+        net::set_default_route(h, WG).await.unwrap();
         net::add_reply_rule(
-            &h,
+            h,
             eth0_ip,
             eth0_prefix,
             &gw,
@@ -124,7 +107,7 @@ async fn apply_is_idempotent_and_routes_as_specified() {
 
     // Address on wgnet0: exactly 10.233.0.2/32.
     assert_eq!(
-        net::ipv4_addresses(&h, wg).await.unwrap(),
+        net::ipv4_addresses(h, wg).await.unwrap(),
         vec![("10.233.0.2".parse().unwrap(), 32)]
     );
 
@@ -144,7 +127,7 @@ async fn apply_is_idempotent_and_routes_as_specified() {
     assert_eq!(oif(defaults[0]), Some(wg), "default oif must be wgnet0");
 
     // Endpoint host route: on-link via eth0 (endpoint is inside eth0's prefix).
-    assert!(net::on_link(endpoint, &net::ipv4_addresses(&h, eth0).await.unwrap()));
+    assert!(net::on_link(endpoint, &net::ipv4_addresses(h, eth0).await.unwrap()));
     let ep = main
         .iter()
         .find(|r| r.header.destination_prefix_length == 32 && destination(r) == Some(endpoint))
@@ -154,10 +137,10 @@ async fn apply_is_idempotent_and_routes_as_specified() {
     assert_eq!(ep.header.scope, RouteScope::Link);
 
     // Reply table: exactly one default, via the gateway on eth0.
-    check_reply_table(&h, eth0, eth0_ip, eth0_prefix, &gw).await;
+    check_reply_table(h, eth0, eth0_ip, eth0_prefix, &gw).await;
 
     // Policy rule for the eth0 address: one rule, action ToTable, priority.
-    let matching = reply_rules(&h, eth0_ip).await;
+    let matching = reply_rules(h, eth0_ip).await;
     assert_eq!(matching.len(), 1, "one reply rule, no duplicates");
     assert!(
         matches!(matching[0].header.action, RuleAction::ToTable),
@@ -174,13 +157,13 @@ async fn apply_is_idempotent_and_routes_as_specified() {
 
     // The reply rule and table do not depend on wg0: deleting wgnet0 keeps them.
     h.link().del(wg).execute().await.unwrap();
-    let after_del = reply_rules(&h, eth0_ip).await;
+    let after_del = reply_rules(h, eth0_ip).await;
     assert_eq!(after_del.len(), 1, "reply rule survives wg0 deletion");
     assert!(after_del[0]
         .attributes
         .iter()
         .any(|a| matches!(a, RuleAttribute::Priority(p) if *p == REPLY_RULE_PRIORITY)));
-    check_reply_table(&h, eth0, eth0_ip, eth0_prefix, &gw).await;
+    check_reply_table(h, eth0, eth0_ip, eth0_prefix, &gw).await;
 
     // resolv.conf: exact content, same inode.
     assert_eq!(
@@ -192,7 +175,7 @@ async fn apply_is_idempotent_and_routes_as_specified() {
 
 /// IPv4 policy rules whose source is `src`.
 async fn reply_rules(h: &rtnetlink::Handle, src: Ipv4Addr) -> Vec<RuleMessage> {
-    net::ipv4_rules(h)
+    common::ipv4_rules(h)
         .await
         .unwrap()
         .into_iter()
@@ -274,8 +257,9 @@ fn lladdr(m: &NeighbourMessage) -> Option<Vec<u8>> {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "needs a privileged Linux container: cargo run -p priv-runner --locked -- net"]
 async fn a_gateway_neighbour_is_pinned_permanent_with_same_mac() {
-    let (h, _wg, eth0) = setup().await;
-    let gw: Gateway = net::default_gateway_v4(&h)
+    let (nl, _wg, eth0) = setup().await;
+    let h = nl.handle();
+    let gw: Gateway = net::default_gateway_v4(h)
         .await
         .unwrap()
         .expect("default gateway");
@@ -286,17 +270,17 @@ async fn a_gateway_neighbour_is_pinned_permanent_with_same_mac() {
     sock.send_to(b"arp", (gw.addr, 9)).unwrap();
     std::thread::sleep(Duration::from_secs(1));
 
-    let before = neighbour(&h, eth0, gw.addr).await.expect("gateway neighbour");
+    let before = neighbour(h, eth0, gw.addr).await.expect("gateway neighbour");
     let mac = lladdr(&before).expect("gateway link-layer address");
 
-    assert!(net::refresh_neighbour(&h, "eth0", gw.addr).await.unwrap());
-    let after = neighbour(&h, eth0, gw.addr).await.expect("gateway neighbour after refresh");
+    assert!(net::refresh_neighbour(h, "eth0", gw.addr).await.unwrap());
+    let after = neighbour(h, eth0, gw.addr).await.expect("gateway neighbour after refresh");
     assert_eq!(after.header.state, NeighbourState::Reachable);
     assert_eq!(lladdr(&after), Some(mac.clone()));
 
     // Already reachable: still Ok(true), entry unchanged.
-    assert!(net::refresh_neighbour(&h, "eth0", gw.addr).await.unwrap());
-    let again = neighbour(&h, eth0, gw.addr).await.expect("gateway neighbour");
+    assert!(net::refresh_neighbour(h, "eth0", gw.addr).await.unwrap());
+    let again = neighbour(h, eth0, gw.addr).await.expect("gateway neighbour");
     assert_eq!(again.header.state, NeighbourState::Reachable);
     assert_eq!(lladdr(&again), Some(mac));
 }

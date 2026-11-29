@@ -3,19 +3,19 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use futures::TryStreamExt;
-use rtnetlink::{Handle, LinkUnspec, LinkWireguard};
+use rtnetlink::{LinkUnspec, LinkWireguard};
 use wireguard_uapi::linux::set::{AllowedIp, Device, Peer, WgDeviceF};
 use wireguard_uapi::{DeviceInterface, WgSocket};
 
 use crate::config::WgConfig;
-use crate::tunnel::{Tunnel, TunnelError};
+use crate::net::{NetError, Nl};
+use crate::tunnel::TunnelError;
 
 /// Maps the errno returned by a wireguard link-add request to a `TunnelError`.
 /// EOPNOTSUPP is what the kernel returns when no `wireguard` link kind is
 /// registered (module absent or not loadable); EAFNOSUPPORT is treated the
 /// same way.
-pub fn classify_link_add_errno(errno: i32) -> TunnelError {
+fn classify_link_add_errno(errno: i32) -> TunnelError {
     match errno {
         libc::EOPNOTSUPP | libc::EAFNOSUPPORT => TunnelError::KernelWireGuardMissing,
         other => TunnelError::Netlink(format!(
@@ -37,37 +37,12 @@ fn nl_err(e: rtnetlink::Error) -> TunnelError {
     TunnelError::Netlink(e.to_string())
 }
 
+fn net_err(e: NetError) -> TunnelError {
+    TunnelError::Netlink(e.to_string())
+}
+
 fn wg_err(e: impl std::fmt::Display) -> TunnelError {
     TunnelError::WireGuard(e.to_string())
-}
-
-/// A netlink handle whose connection task is aborted when dropped.
-struct Nl {
-    handle: Handle,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for Nl {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-fn netlink() -> Result<Nl, TunnelError> {
-    let (conn, handle, _) =
-        rtnetlink::new_connection().map_err(|e| TunnelError::Netlink(e.to_string()))?;
-    let task = tokio::spawn(conn);
-    Ok(Nl { handle, task })
-}
-
-/// Index of the named link, or None if it does not exist.
-async fn link_index(h: &Handle, name: &str) -> Result<Option<u32>, TunnelError> {
-    match h.link().get().match_name(name.to_string()).execute().try_next().await {
-        Ok(Some(m)) => Ok(Some(m.header.index)),
-        Ok(None) => Ok(None),
-        Err(e) if errno_of(&e) == Some(libc::ENODEV) => Ok(None),
-        Err(e) => Err(nl_err(e)),
-    }
 }
 
 pub struct KernelTunnel {
@@ -107,12 +82,10 @@ impl KernelTunnel {
         let mut wg = WgSocket::connect().map_err(wg_err)?;
         wg.set_device(device).map_err(wg_err)
     }
-}
 
-impl Tunnel for KernelTunnel {
-    async fn up(&mut self, cfg: &WgConfig) -> Result<(), TunnelError> {
-        let nl = netlink()?;
-        let h = &nl.handle;
+    pub async fn up(&mut self, cfg: &WgConfig) -> Result<(), TunnelError> {
+        let nl = Nl::connect().map_err(net_err)?;
+        let h = nl.handle();
 
         match h.link().add(LinkWireguard::new(&self.ifname).build()).execute().await {
             Ok(()) => {}
@@ -123,8 +96,10 @@ impl Tunnel for KernelTunnel {
             },
         }
 
-        let idx = link_index(h, &self.ifname)
-            .await?
+        let idx = nl
+            .link_index(&self.ifname)
+            .await
+            .map_err(net_err)?
             .ok_or_else(|| TunnelError::Netlink(format!("link {} not found after add", self.ifname)))?;
 
         if let Some(mtu) = cfg.interface.mtu {
@@ -145,22 +120,21 @@ impl Tunnel for KernelTunnel {
         Ok(())
     }
 
-    async fn down(&mut self) -> Result<(), TunnelError> {
-        let nl = netlink()?;
-        let h = &nl.handle;
-        let Some(idx) = link_index(h, &self.ifname).await? else {
+    pub async fn down(&mut self) -> Result<(), TunnelError> {
+        let nl = Nl::connect().map_err(net_err)?;
+        let Some(idx) = nl.link_index(&self.ifname).await.map_err(net_err)? else {
             return Ok(());
         };
-        match h.link().del(idx).execute().await {
+        match nl.handle().link().del(idx).execute().await {
             Ok(()) => Ok(()),
             Err(e) if errno_of(&e) == Some(libc::ENODEV) => Ok(()),
             Err(e) => Err(nl_err(e)),
         }
     }
 
-    async fn last_handshake(&self) -> Result<Option<SystemTime>, TunnelError> {
-        let nl = netlink()?;
-        if link_index(&nl.handle, &self.ifname).await?.is_none() {
+    pub async fn last_handshake(&self) -> Result<Option<SystemTime>, TunnelError> {
+        let nl = Nl::connect().map_err(net_err)?;
+        if nl.link_index(&self.ifname).await.map_err(net_err)?.is_none() {
             return Ok(None);
         }
         let mut wg = WgSocket::connect().map_err(wg_err)?;

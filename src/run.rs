@@ -21,7 +21,7 @@ pub const RECONNECT_AFTER: Duration = Duration::from_secs(180);
 
 /// What the loop does on one tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Action {
+enum Action {
     Nothing,
     Refresh,
     Reestablish,
@@ -29,7 +29,7 @@ pub enum Action {
 
 /// Decides the action for one tick. `since_last_reset` is the time since the
 /// last re-establish (or since the loop started).
-pub fn decide(
+fn decide(
     last_handshake: Option<SystemTime>,
     now: SystemTime,
     since_last_reset: Duration,
@@ -43,25 +43,25 @@ pub fn decide(
     }
 }
 
-/// Refreshes the next hop's neighbour entry on eth0. Opens and closes its own
-/// netlink connection so a dropped connection cannot wedge the loop.
+/// Refreshes the next hop's neighbour entry on eth0 using an open netlink handle.
 #[cfg(target_os = "linux")]
-async fn refresh_next_hop(next_hop: Ipv4Addr) -> Result<bool, String> {
-    let (conn, h, _) = rtnetlink::new_connection().map_err(|e| format!("netlink: {e}"))?;
-    let task = tokio::spawn(conn);
-    let result = crate::net::refresh_neighbour(&h, "eth0", next_hop)
+async fn refresh_next_hop(nl: &crate::net::Nl, next_hop: Ipv4Addr) -> Result<bool, String> {
+    crate::net::refresh_neighbour(nl.handle(), "eth0", next_hop)
         .await
-        .map_err(|e| e.to_string());
-    task.abort();
-    result
+        .map_err(|e| e.to_string())
 }
 
 /// Runs the loop until the process exits. `log` receives one line per event.
 #[cfg(target_os = "linux")]
 pub async fn run(cfg: &crate::config::WgConfig, next_hop: Ipv4Addr, log: &mut dyn FnMut(&str)) {
-    use crate::tunnel::Tunnel as _;
-
     let tunnel = crate::tunnel::KernelTunnel::new("wg0");
+    let mut nl = match crate::net::Nl::connect() {
+        Ok(nl) => Some(nl),
+        Err(e) => {
+            log(&format!("netlink connect failed: {e}"));
+            None
+        }
+    };
     let mut refreshed_once = false;
     let mut last_reset = std::time::Instant::now();
     let mut ticker = tokio::time::interval(CHECK_INTERVAL);
@@ -79,19 +79,38 @@ pub async fn run(cfg: &crate::config::WgConfig, next_hop: Ipv4Addr, log: &mut dy
 
         match decide(last, SystemTime::now(), last_reset.elapsed()) {
             Action::Nothing => {}
-            Action::Refresh => match refresh_next_hop(next_hop).await {
-                Ok(true) => {
-                    if !refreshed_once {
-                        refreshed_once = true;
-                        log(&format!(
-                            "refreshed endpoint next hop {next_hop} (REACHABLE)"
-                        ));
+            Action::Refresh => {
+                let conn = match nl.as_ref().filter(|n| n.is_alive()) {
+                    Some(n) => Ok(n),
+                    None => match crate::net::Nl::connect() {
+                        Ok(n) => Ok(&*nl.insert(n)),
+                        Err(e) => {
+                            nl = None;
+                            Err(e.to_string())
+                        }
+                    },
+                };
+                let res = match conn {
+                    Ok(n) => refresh_next_hop(n, next_hop).await,
+                    Err(e) => Err(e),
+                };
+                match res {
+                    Ok(true) => {
+                        if !refreshed_once {
+                            refreshed_once = true;
+                            log(&format!(
+                                "refreshed endpoint next hop {next_hop} (REACHABLE)"
+                            ));
+                        }
+                    }
+                    // No usable neighbour entry this tick; try again on the next one.
+                    Ok(false) => {}
+                    Err(e) => {
+                        nl = None;
+                        log(&format!("refresh next hop failed: {e}"));
                     }
                 }
-                // No usable neighbour entry this tick; try again on the next one.
-                Ok(false) => {}
-                Err(e) => log(&format!("refresh next hop failed: {e}")),
-            },
+            }
             Action::Reestablish => {
                 log("handshake stale, re-establishing tunnel");
                 if let Err(e) = tunnel.reapply(cfg) {
