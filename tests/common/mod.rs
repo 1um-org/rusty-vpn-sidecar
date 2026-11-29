@@ -6,56 +6,170 @@ use rtnetlink::{Handle, IpVersion};
 use vpn_sidecar::net::NetError;
 
 #[cfg(target_os = "linux")]
-#[allow(dead_code)]
-const RPC_PORT: u16 = 9091;
+const BASELINE_FORWARD: &str = "\tchain forward {\n\
+\t\ttype filter hook forward priority filter; policy drop;\n\
+\t\tct state invalid drop\n\
+\t\tmeta nfproto ipv6 drop\n\
+\t}\n";
 
-/// The ruleset `nft list ruleset` prints for the table after `apply_drop_all()`.
+#[cfg(target_os = "linux")]
+const BASELINE_INPUT: &str = "\tchain input {\n\
+\t\ttype filter hook input priority filter; policy drop;\n\
+\t\tct state invalid drop\n\
+\t\tmeta nfproto ipv6 drop\n\
+\t\tip saddr 127.0.0.11 drop\n\
+\t\tip daddr 127.0.0.11 drop\n\
+\t\tiifname \"lo\" accept\n";
+
+#[cfg(target_os = "linux")]
+const BASELINE_OUTPUT: &str = "\tchain output {\n\
+\t\ttype filter hook output priority filter; policy drop;\n\
+\t\tct state invalid drop\n\
+\t\tmeta nfproto ipv6 drop\n\
+\t\tip daddr 127.0.0.11 drop\n\
+\t\tip saddr 127.0.0.11 drop\n\
+\t\toifname \"lo\" accept\n";
+
+#[cfg(target_os = "linux")]
+fn format_cidr(cidr: vpn_sidecar::env::Ipv4Cidr) -> String {
+    let p = u32::from(cidr.prefix.min(32));
+    let mask = if p == 0 { 0 } else { u32::MAX << (32 - p) };
+    let net = std::net::Ipv4Addr::from(u32::from(cidr.addr) & mask);
+    if cidr.prefix == 32 {
+        net.to_string()
+    } else {
+        format!("{net}/{}", cidr.prefix)
+    }
+}
+
+/// The ruleset `nft list table inet vpn_sidecar` prints after `apply_drop_all()`.
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
 pub fn expected_drop_all_ruleset() -> String {
     let table = vpn_sidecar::firewall::TABLE;
     format!(
         "table inet {table} {{\n\
-         \tchain input {{\n\
-         \t\ttype filter hook input priority filter; policy drop;\n\
-         \t\tiifname \"lo\" accept\n\
-         \t}}\n\
-         \n\
-         \tchain output {{\n\
-         \t\ttype filter hook output priority filter; policy drop;\n\
-         \t\toifname \"lo\" accept\n\
-         \t}}\n\
+         {BASELINE_FORWARD}\n\
+         {BASELINE_INPUT}\t}}\n\n\
+         {BASELINE_OUTPUT}\t}}\n\
          }}\n"
     )
 }
 
-/// The ruleset `nft list ruleset` prints for the table after `apply(endpoint)`.
+/// The ruleset `nft list table inet vpn_sidecar` prints after `apply_bootstrap(...)`.
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
-pub fn expected_ruleset(endpoint: std::net::SocketAddr) -> String {
+pub fn expected_bootstrap_ruleset(
+    outer_iface: &str,
+    targets: &[(std::net::Ipv4Addr, u16)],
+) -> String {
+    use std::collections::HashSet;
+    use std::fmt::Write as _;
+
     let table = vpn_sidecar::firewall::TABLE;
-    let (kw, ip) = match endpoint.ip() {
-        std::net::IpAddr::V4(a) => ("ip", a.to_string()),
-        std::net::IpAddr::V6(a) => ("ip6", a.to_string()),
-    };
-    let port = endpoint.port();
+    let mut unique = Vec::new();
+    let mut seen = HashSet::new();
+    for &t in targets {
+        if seen.insert(t) {
+            unique.push(t);
+        }
+    }
+
+    let mut input_extra = String::new();
+    let mut output_extra = String::new();
+    for (ip, port) in unique {
+        let _ = writeln!(
+            input_extra,
+            "\t\tiifname \"{outer_iface}\" ip saddr {ip} tcp sport {port} ct state established,related accept"
+        );
+        let _ = writeln!(
+            output_extra,
+            "\t\toifname \"{outer_iface}\" ip daddr {ip} tcp dport {port} accept"
+        );
+    }
+
     format!(
         "table inet {table} {{\n\
-         \tchain input {{\n\
-         \t\ttype filter hook input priority filter; policy drop;\n\
-         \t\tiifname \"lo\" accept\n\
-         \t\tiifname \"eth0\" {kw} saddr {ip} udp sport {port} ct state established accept\n\
-         \t\tiifname \"wg0\" accept\n\
-         \t\tiifname \"eth0\" tcp dport {RPC_PORT} accept\n\
-         \t}}\n\
-         \n\
-         \tchain output {{\n\
-         \t\ttype filter hook output priority filter; policy drop;\n\
-         \t\toifname \"lo\" accept\n\
-         \t\toifname \"eth0\" {kw} daddr {ip} udp dport {port} accept\n\
-         \t\toifname \"wg0\" accept\n\
-         \t\toifname \"eth0\" tcp sport {RPC_PORT} ct state established accept\n\
-         \t}}\n\
+         {BASELINE_FORWARD}\n\
+         {BASELINE_INPUT}{input_extra}\t}}\n\n\
+         {BASELINE_OUTPUT}{output_extra}\t}}\n\
+         }}\n"
+    )
+}
+
+/// The ruleset `nft list table inet vpn_sidecar` prints after `apply_runtime(...)`.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+pub fn expected_runtime_ruleset(cfg: &vpn_sidecar::firewall::RuntimeFirewallConfig) -> String {
+    use std::collections::HashSet;
+    use std::fmt::Write as _;
+
+    let table = vpn_sidecar::firewall::TABLE;
+    let outer = &cfg.outer_iface;
+    let ep_ip = cfg.endpoint_ip;
+    let ep_port = cfg.endpoint_port;
+    let mark_hex = format!("0x{:08x}", cfg.wg_fwmark);
+
+    let mut cidrs = Vec::new();
+    let mut seen_cidrs = HashSet::new();
+    for &c in &cfg.rpc_allow_cidrs {
+        let formatted = format_cidr(c);
+        if seen_cidrs.insert(formatted.clone()) {
+            cidrs.push(formatted);
+        }
+    }
+
+    let mut input_extra = String::new();
+    let _ = writeln!(
+        input_extra,
+        "\t\tiifname \"{outer}\" ip saddr {ep_ip} udp sport {ep_port} ct state established accept"
+    );
+    let _ = writeln!(
+        input_extra,
+        "\t\tiifname \"wg0\" meta nfproto ipv4 ct state established,related accept"
+    );
+    if let Some(pf) = cfg.forwarded_port {
+        let _ = writeln!(
+            input_extra,
+            "\t\tiifname \"wg0\" meta nfproto ipv4 tcp dport {pf} accept"
+        );
+        let _ = writeln!(
+            input_extra,
+            "\t\tiifname \"wg0\" meta nfproto ipv4 udp dport {pf} accept"
+        );
+    }
+    for cidr in &cidrs {
+        for &port in &cfg.rpc_ports {
+            let _ = writeln!(
+                input_extra,
+                "\t\tiifname \"{outer}\" ip saddr {cidr} tcp dport {port} accept"
+            );
+        }
+    }
+
+    let mut output_extra = String::new();
+    let _ = writeln!(
+        output_extra,
+        "\t\toifname \"{outer}\" meta mark {mark_hex} ip daddr {ep_ip} udp dport {ep_port} accept"
+    );
+    let _ = writeln!(
+        output_extra,
+        "\t\toifname \"wg0\" meta nfproto ipv4 accept"
+    );
+    for cidr in &cidrs {
+        for &port in &cfg.rpc_ports {
+            let _ = writeln!(
+                output_extra,
+                "\t\toifname \"{outer}\" ip daddr {cidr} tcp sport {port} ct state established accept"
+            );
+        }
+    }
+
+    format!(
+        "table inet {table} {{\n\
+         {BASELINE_FORWARD}\n\
+         {BASELINE_INPUT}{input_extra}\t}}\n\n\
+         {BASELINE_OUTPUT}{output_extra}\t}}\n\
          }}\n"
     )
 }

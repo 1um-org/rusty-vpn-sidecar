@@ -377,7 +377,24 @@ impl LinuxSteps {
     }
 
     async fn firewall(&mut self, cfg: &WgConfig) -> Result<(), String> {
-        crate::firewall::apply(cfg.peer.endpoint).map_err(|e| e.to_string())
+        let outer = self
+            .outer
+            .as_ref()
+            .ok_or_else(|| "outer network not validated".to_string())?;
+        let std::net::SocketAddr::V4(endpoint) = cfg.peer.endpoint else {
+            return Err("endpoint must be IPv4".to_string());
+        };
+        let env = SidecarEnv::default();
+        let fw_cfg = crate::firewall::RuntimeFirewallConfig {
+            outer_iface: outer.iface.clone(),
+            endpoint_ip: *endpoint.ip(),
+            endpoint_port: endpoint.port(),
+            wg_fwmark: 0xca6c,
+            rpc_ports: env.rpc_ports,
+            rpc_allow_cidrs: env.rpc_allow_cidrs,
+            forwarded_port: None,
+        };
+        crate::firewall::apply_runtime(&fw_cfg).map_err(|e| e.to_string())
     }
 
     async fn tunnel_up(&mut self, cfg: &WgConfig) -> Result<(), String> {

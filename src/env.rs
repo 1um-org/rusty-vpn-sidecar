@@ -4,6 +4,12 @@ use std::collections::HashSet;
 use std::fmt;
 use std::net::Ipv4Addr;
 
+/// Maximum number of ports permitted in `RPC_PORTS`.
+pub const MAX_RPC_PORTS: usize = 8;
+
+/// Maximum number of IPv4 CIDRs permitted in `RPC_ALLOW_CIDR`.
+pub const MAX_RPC_CIDRS: usize = 16;
+
 /// An IPv4 CIDR block (`addr/prefix`, with `1 <= prefix <= 32`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Ipv4Cidr {
@@ -122,6 +128,11 @@ fn parse_rpc_ports(raw: &str) -> Result<Vec<u16>, EnvError> {
                 "RPC_PORTS must be a non-empty comma-separated list of ports",
             ));
         }
+        if ports.len() >= MAX_RPC_PORTS {
+            return Err(EnvError::new(format!(
+                "RPC_PORTS exceeds maximum of {MAX_RPC_PORTS} entries"
+            )));
+        }
         if !item.bytes().all(|b| b.is_ascii_digit()) {
             return Err(EnvError::new(
                 "RPC_PORTS contains an invalid port (must be 1..=65535)",
@@ -149,6 +160,11 @@ fn parse_allow_cidrs(raw: &str) -> Result<Vec<Ipv4Cidr>, EnvError> {
             return Err(EnvError::new(
                 "RPC_ALLOW_CIDR must be a non-empty comma-separated list of IPv4 CIDRs",
             ));
+        }
+        if cidrs.len() >= MAX_RPC_CIDRS {
+            return Err(EnvError::new(format!(
+                "RPC_ALLOW_CIDR exceeds maximum of {MAX_RPC_CIDRS} entries"
+            )));
         }
         let Some((addr_s, prefix_s)) = item.split_once('/') else {
             return Err(EnvError::new(
@@ -305,5 +321,39 @@ mod tests {
             }
         }
         assert!(load(&[("OUTER_IFACE", "eth012345678901")]).is_ok()); // 15 bytes ok
+    }
+
+    #[test]
+    fn rpc_ports_accepts_max_8_and_rejects_9_without_echoing_value() {
+        let ok = (9001..=9008)
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let env = load(&[("RPC_PORTS", &ok)]).unwrap();
+        assert_eq!(env.rpc_ports.len(), MAX_RPC_PORTS);
+
+        let too_many = (9001..=9009)
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let err = load(&[("RPC_PORTS", &too_many)]).unwrap_err();
+        assert!(!err.to_string().contains("9009"));
+    }
+
+    #[test]
+    fn rpc_allow_cidr_accepts_max_16_and_rejects_17_without_echoing_value() {
+        let ok = (0..16)
+            .map(|i| format!("10.{i}.0.0/16"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let env = load(&[("RPC_ALLOW_CIDR", &ok)]).unwrap();
+        assert_eq!(env.rpc_allow_cidrs.len(), MAX_RPC_CIDRS);
+
+        let too_many = (0..17)
+            .map(|i| format!("10.{i}.0.0/16"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let err = load(&[("RPC_ALLOW_CIDR", &too_many)]).unwrap_err();
+        assert!(!err.to_string().contains("10.16.0.0/16"));
     }
 }
