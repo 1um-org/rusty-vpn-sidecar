@@ -509,6 +509,42 @@ fn is_desired_reply_rule(r: &RuleMessage, src: Ipv4Addr, table: u32, priority: u
         && !rule_has_disallowed_attrs(r, true, false)
 }
 
+fn is_wg_rule(r: &RuleMessage) -> bool {
+    rule_priority(r) == Some(WG_RULE_PRIORITY) || rule_table(r) == WG_TABLE
+}
+
+async fn del_route(h: &Handle, route: RouteMessage) -> Result<(), NetError> {
+    match h.route().del(route).execute().await {
+        Ok(()) => Ok(()),
+        Err(e) if matches!(errno_of(&e), Some(libc::ENOENT) | Some(libc::ESRCH)) => Ok(()),
+        Err(e) => Err(nl("route delete")(e)),
+    }
+}
+
+/// Idempotently removes any IPv4 policy rules at `WG_RULE_PRIORITY` (`200`) or
+/// referencing `WG_TABLE` (`51820`), and deletes any routes in `WG_TABLE`.
+pub async fn clear_tunnel_routing(h: &Handle) -> Result<(), NetError> {
+    for r in ipv4_rules(h).await? {
+        if is_wg_rule(&r) {
+            del_rule(h, r).await?;
+        }
+    }
+
+    let routes: Vec<RouteMessage> = h
+        .route()
+        .get(RouteMessageBuilder::<Ipv4Addr>::new().table_id(WG_TABLE).build())
+        .execute()
+        .try_collect()
+        .await
+        .map_err(nl("route dump"))?;
+    for r in routes {
+        if route_table(&r) == WG_TABLE {
+            del_route(h, r).await?;
+        }
+    }
+    Ok(())
+}
+
 async fn ensure_wg_rule(h: &Handle, fwmark: u32) -> Result<(), NetError> {
     let existing = ipv4_rules(h).await?;
     let had_desired = existing.iter().any(|r| is_desired_wg_rule(r, fwmark));
@@ -530,7 +566,7 @@ async fn ensure_wg_rule(h: &Handle, fwmark: u32) -> Result<(), NetError> {
 
     let mut kept_one = !had_desired;
     for r in existing {
-        if rule_priority(&r) == Some(WG_RULE_PRIORITY) || rule_table(&r) == WG_TABLE {
+        if is_wg_rule(&r) {
             if is_desired_wg_rule(&r, fwmark) && !kept_one {
                 kept_one = true;
                 continue;
@@ -1046,5 +1082,32 @@ mod tests {
             REPLY_TABLE,
             REPLY_RULE_PRIORITY
         ));
+    }
+
+    #[test]
+    fn wg_rule_cleanup_predicate_matches_priority_or_table() {
+        let by_both = base_wg_rule(0xca6c);
+        assert!(is_wg_rule(&by_both));
+
+        let mut by_prio_only = base_wg_rule(0xca6c);
+        by_prio_only.attributes = vec![
+            RuleAttribute::Priority(WG_RULE_PRIORITY),
+            RuleAttribute::Table(RT_TABLE_MAIN),
+        ];
+        assert!(is_wg_rule(&by_prio_only));
+
+        let mut by_table_only = RuleMessage::default();
+        by_table_only.attributes = vec![
+            RuleAttribute::Priority(500),
+            RuleAttribute::Table(WG_TABLE),
+        ];
+        assert!(is_wg_rule(&by_table_only));
+
+        let mut unrelated = RuleMessage::default();
+        unrelated.attributes = vec![
+            RuleAttribute::Priority(REPLY_RULE_PRIORITY),
+            RuleAttribute::Table(REPLY_TABLE),
+        ];
+        assert!(!is_wg_rule(&unrelated));
     }
 }

@@ -73,15 +73,8 @@ pub struct RuntimeFirewallConfig {
 }
 
 fn validate_outer_iface(iface: &str) -> Result<(), FirewallError> {
-    if iface.is_empty()
-        || iface.len() > 15
-        || iface == LO_IFACE
-        || iface == WG_IFACE
-        || !iface.bytes().all(|b| b.is_ascii_graphic() && b != b'/')
-    {
-        return Err(FirewallError::Build("outer_iface is invalid".into()));
-    }
-    Ok(())
+    crate::env::validate_outer_iface_name(iface)
+        .map_err(|_| FirewallError::Build("outer_iface is invalid".into()))
 }
 
 fn validate_ipv4_peer(ip: Ipv4Addr, what: &str) -> Result<(), FirewallError> {

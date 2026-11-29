@@ -407,6 +407,12 @@ fn validate_allowed_ips(line: usize, allowed_ips: &[IpCidr]) -> Result<(), Confi
     Ok(())
 }
 
+/// Decodes a standard-base64 32-byte non-zero WireGuard key without echoing
+/// key material in any error message.
+pub fn parse_key_str(name: &str, value: &str) -> Result<Key, ConfigError> {
+    parse_key(0, name, value)
+}
+
 fn parse_key(line: usize, name: &str, value: &str) -> Result<Key, ConfigError> {
     let mut buf = Zeroizing::new([0u8; 48]);
     let n = match STANDARD.decode_slice(value, &mut *buf) {
@@ -481,4 +487,28 @@ fn parse_endpoint(line: usize, value: &str) -> Result<SocketAddr, ConfigError> {
     let sa = SocketAddr::V4(SocketAddrV4::new(ip, port));
     validate_endpoint(line, sa)?;
     Ok(sa)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_key_str_validates_base64_length_and_nonzero_without_echoing_input() {
+        let valid_b64 = STANDARD.encode([7u8; 32]);
+        assert_eq!(parse_key_str("server_key", &valid_b64).unwrap().0, [7u8; 32]);
+
+        let zero_b64 = STANDARD.encode([0u8; 32]);
+        assert!(parse_key_str("server_key", &zero_b64).is_err());
+
+        let short_b64 = STANDARD.encode([7u8; 31]);
+        assert!(parse_key_str("server_key", &short_b64).is_err());
+
+        let long_b64 = STANDARD.encode([7u8; 64]);
+        assert!(parse_key_str("server_key", &long_b64).is_err());
+
+        let bad_b64 = "not-valid-b64-SECRET_VAL!";
+        let err = parse_key_str("server_key", bad_b64).unwrap_err();
+        assert!(!err.to_string().contains("SECRET_VAL"));
+    }
 }

@@ -1,8 +1,16 @@
 //! Validated environment variable configuration for `vpn-sidecar`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::net::Ipv4Addr;
+use std::path::{Component, Path, PathBuf};
+
+use zeroize::Zeroizing;
+
+use crate::pia::config::PiaEnv;
+
+/// Default WireGuard configuration file path in static mode.
+pub const DEFAULT_WG_CONFIG_PATH: &str = "/config/wg0.conf";
 
 /// Maximum number of ports permitted in `RPC_PORTS`.
 pub const MAX_RPC_PORTS: usize = 8;
@@ -30,6 +38,10 @@ impl EnvError {
             message: message.into(),
         }
     }
+}
+
+pub(crate) fn env_err(message: impl Into<String>) -> EnvError {
+    EnvError::new(message)
 }
 
 impl fmt::Display for EnvError {
@@ -119,6 +131,202 @@ impl SidecarEnv {
     }
 }
 
+/// Selected VPN startup mode, validated before the drop-all firewall is replaced.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum VpnMode {
+    Static { wg_config_path: PathBuf },
+    Pia(PiaEnv),
+}
+
+/// Combined sidecar network/RPC settings and VPN mode configuration.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ResolvedEnv {
+    pub sidecar: SidecarEnv,
+    pub mode: VpnMode,
+}
+
+impl ResolvedEnv {
+    /// Loads and validates environment variables from the process environment,
+    /// defaulting `WG_CONFIG_PATH` to [`DEFAULT_WG_CONFIG_PATH`].
+    pub fn from_env() -> Result<Self, EnvError> {
+        Self::from_env_with_default_wg_path(Path::new(DEFAULT_WG_CONFIG_PATH))
+    }
+
+    /// Loads and validates environment variables from the process environment,
+    /// using `default_wg_path` when `WG_CONFIG_PATH` is unset in static mode.
+    pub fn from_env_with_default_wg_path(default_wg_path: &Path) -> Result<Self, EnvError> {
+        let mut map = collect_process_env()?;
+        Self::from_map(&mut map, default_wg_path)
+    }
+
+    /// Loads and validates environment variables from an iterator of `(key, value)` pairs.
+    pub fn from_iter<'a, I>(iter: I) -> Result<Self, EnvError>
+    where
+        I: IntoIterator<Item = (&'a str, &'a str)>,
+    {
+        Self::from_iter_with_default_wg_path(iter, Path::new(DEFAULT_WG_CONFIG_PATH))
+    }
+
+    /// Loads and validates environment variables from `(key, value)` pairs,
+    /// using `default_wg_path` when `WG_CONFIG_PATH` is unset in static mode.
+    pub fn from_iter_with_default_wg_path<'a, I>(
+        iter: I,
+        default_wg_path: &Path,
+    ) -> Result<Self, EnvError>
+    where
+        I: IntoIterator<Item = (&'a str, &'a str)>,
+    {
+        let mut map = collect_iter_env(iter)?;
+        Self::from_map(&mut map, default_wg_path)
+    }
+
+    fn from_map(
+        map: &mut BTreeMap<String, Zeroizing<String>>,
+        default_wg_path: &Path,
+    ) -> Result<Self, EnvError> {
+        let sidecar =
+            SidecarEnv::from_fallible_lookup(|k| Ok(map.get(k).map(|v| v.as_str().to_string())))?;
+
+        let has_any_pia = map.keys().any(|k| k.starts_with("PIA_"));
+        let is_pia = match map.get("VPN_MODE").map(|v| v.as_str()) {
+            Some("static") => false,
+            Some("pia") => true,
+            Some(_) => {
+                return Err(EnvError::new("VPN_MODE must be \"static\" or \"pia\""));
+            }
+            None => has_any_pia,
+        };
+
+        let mode = if is_pia {
+            VpnMode::Pia(PiaEnv::from_map(map)?)
+        } else {
+            let wg_config_path = match map.get("WG_CONFIG_PATH") {
+                Some(raw) => validate_file_path(
+                    "WG_CONFIG_PATH",
+                    raw.as_str(),
+                    PathPolicy::Absolute,
+                )?,
+                None => default_wg_path.to_path_buf(),
+            };
+            VpnMode::Static { wg_config_path }
+        };
+
+        Ok(Self { sidecar, mode })
+    }
+}
+
+fn is_relevant_key(key: &str) -> bool {
+    matches!(
+        key,
+        "VPN_MODE" | "WG_CONFIG_PATH" | "RPC_PORTS" | "RPC_ALLOW_CIDR" | "OUTER_IFACE"
+    ) || key.starts_with("PIA_")
+}
+
+pub(crate) fn collect_process_env() -> Result<BTreeMap<String, Zeroizing<String>>, EnvError> {
+    let mut map = BTreeMap::new();
+    for (k_os, v_os) in std::env::vars_os() {
+        let key = match k_os.to_str() {
+            Some(s) => {
+                if !is_relevant_key(s) {
+                    continue;
+                }
+                s.to_string()
+            }
+            None => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStrExt;
+                    if k_os.as_bytes().starts_with(b"PIA_") {
+                        return Err(EnvError::new("PIA_* environment key is not valid UTF-8"));
+                    }
+                }
+                continue;
+            }
+        };
+        let val = v_os
+            .into_string()
+            .map(Zeroizing::new)
+            .map_err(|_| EnvError::new(format!("{key} is not valid UTF-8")))?;
+        map.insert(key, val);
+    }
+    Ok(map)
+}
+
+pub(crate) fn collect_iter_env<'a, I>(
+    iter: I,
+) -> Result<BTreeMap<String, Zeroizing<String>>, EnvError>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    let mut map = BTreeMap::new();
+    for (k, v) in iter {
+        if !is_relevant_key(k) {
+            continue;
+        }
+        if map
+            .insert(k.to_string(), Zeroizing::new(v.to_string()))
+            .is_some()
+        {
+            return Err(EnvError::new(format!("duplicate environment variable {k}")));
+        }
+    }
+    Ok(map)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PathPolicy {
+    AnyRelativeOrAbsolute,
+    Absolute,
+    AbsoluteWithNonRootParent,
+}
+
+pub(crate) fn validate_file_path(
+    key: &str,
+    raw: &str,
+    policy: PathPolicy,
+) -> Result<PathBuf, EnvError> {
+    if raw.is_empty() || raw.contains('\0') || raw.ends_with('/') {
+        return Err(EnvError::new(format!("{key} is not a valid file path")));
+    }
+    let path = Path::new(raw);
+    if path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(EnvError::new(format!("{key} must not contain '..'")));
+    }
+    match policy {
+        PathPolicy::AnyRelativeOrAbsolute => {}
+        PathPolicy::Absolute => {
+            if !path.is_absolute() {
+                return Err(EnvError::new(format!("{key} must be an absolute path")));
+            }
+        }
+        PathPolicy::AbsoluteWithNonRootParent => {
+            if !path.is_absolute()
+                || !path.parent().is_some_and(|p| p != Path::new("/"))
+            {
+                return Err(EnvError::new(format!(
+                    "{key} must be an absolute path with a non-root parent directory"
+                )));
+            }
+        }
+    }
+    Ok(path.to_path_buf())
+}
+
+pub(crate) fn parse_nonzero_u16(key: &str, raw: &str) -> Result<u16, EnvError> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(EnvError::new(format!(
+            "{key} contains an invalid port (must be 1..=65535)"
+        )));
+    }
+    raw.parse::<u16>()
+        .ok()
+        .filter(|&p| p != 0)
+        .ok_or_else(|| EnvError::new(format!("{key} contains an invalid port (must be 1..=65535)")))
+}
+
 fn parse_rpc_ports(raw: &str) -> Result<Vec<u16>, EnvError> {
     let mut ports = Vec::new();
     let mut seen = HashSet::new();
@@ -133,18 +341,7 @@ fn parse_rpc_ports(raw: &str) -> Result<Vec<u16>, EnvError> {
                 "RPC_PORTS exceeds maximum of {MAX_RPC_PORTS} entries"
             )));
         }
-        if !item.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(EnvError::new(
-                "RPC_PORTS contains an invalid port (must be 1..=65535)",
-            ));
-        }
-        let port = item
-            .parse::<u16>()
-            .ok()
-            .filter(|&p| p != 0)
-            .ok_or_else(|| {
-                EnvError::new("RPC_PORTS contains an invalid port (must be 1..=65535)")
-            })?;
+        let port = parse_nonzero_u16("RPC_PORTS", item)?;
         if !seen.insert(port) {
             return Err(EnvError::new("RPC_PORTS contains duplicate ports"));
         }
@@ -195,15 +392,22 @@ fn parse_allow_cidrs(raw: &str) -> Result<Vec<Ipv4Cidr>, EnvError> {
     Ok(cidrs)
 }
 
-fn parse_outer_iface(raw: &str) -> Result<String, EnvError> {
-    if raw.is_empty()
-        || raw.len() > 15
-        || raw == "lo"
-        || raw == "wg0"
-        || !raw.bytes().all(|b| b.is_ascii_graphic() && b != b'/')
+/// Validates a non-loopback, non-`wg0` outer Linux interface name (`1..=15` ASCII
+/// graphic bytes, no `'/'`). Never includes the raw interface name in errors.
+pub fn validate_outer_iface_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty()
+        || name.len() > 15
+        || name == "lo"
+        || name == "wg0"
+        || !name.bytes().all(|b| b.is_ascii_graphic() && b != b'/')
     {
-        return Err(EnvError::new("OUTER_IFACE is invalid"));
+        return Err("outer interface name is invalid");
     }
+    Ok(())
+}
+
+fn parse_outer_iface(raw: &str) -> Result<String, EnvError> {
+    validate_outer_iface_name(raw).map_err(|_| EnvError::new("OUTER_IFACE is invalid"))?;
     Ok(raw.to_string())
 }
 
@@ -355,5 +559,71 @@ mod tests {
             .join(",");
         let err = load(&[("RPC_ALLOW_CIDR", &too_many)]).unwrap_err();
         assert!(!err.to_string().contains("10.16.0.0/16"));
+    }
+
+    #[test]
+    fn resolved_env_defaults_to_static_and_validates_wg_config_path() {
+        let env = ResolvedEnv::from_iter([]).unwrap();
+        assert_eq!(
+            env.mode,
+            VpnMode::Static {
+                wg_config_path: PathBuf::from(DEFAULT_WG_CONFIG_PATH),
+            }
+        );
+
+        let custom = ResolvedEnv::from_iter([
+            ("VPN_MODE", "static"),
+            ("WG_CONFIG_PATH", "/etc/wireguard/custom.conf"),
+        ])
+        .unwrap();
+        assert_eq!(
+            custom.mode,
+            VpnMode::Static {
+                wg_config_path: PathBuf::from("/etc/wireguard/custom.conf"),
+            }
+        );
+
+        for bad_mode in ["", "STATIC", "PIA", "wireguard", "auto"] {
+            assert!(
+                ResolvedEnv::from_iter([("VPN_MODE", bad_mode)]).is_err(),
+                "{bad_mode}"
+            );
+        }
+
+        for bad_path in [
+            "",
+            "wg0.conf",
+            "config/wg0.conf",
+            "/config/../wg0.conf",
+            "/config/wg0.conf/",
+            "/",
+            "/config/wg0.conf\0",
+        ] {
+            assert!(
+                ResolvedEnv::from_iter([("WG_CONFIG_PATH", bad_path)]).is_err(),
+                "{bad_path}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolved_env_detects_pia_from_any_pia_prefix_and_fails_closed_on_partial() {
+        // Partial known PIA_* var triggers PIA mode and fails closed (never falls back to static).
+        assert!(ResolvedEnv::from_iter([("PIA_USER", "p123")]).is_err());
+
+        // Unknown PIA_* var triggers PIA mode and fails closed.
+        assert!(ResolvedEnv::from_iter([("PIA_UNKNOWN", "1")]).is_err());
+
+        // Explicit VPN_MODE=pia without PIA_* fails closed.
+        assert!(ResolvedEnv::from_iter([("VPN_MODE", "pia")]).is_err());
+
+        // Complete PIA config auto-detects PIA mode when VPN_MODE is unset.
+        let pia = ResolvedEnv::from_iter([
+            ("PIA_SERVER_IP", "198.51.100.10"),
+            ("PIA_SERVER_CN", "lon401.privacy.network"),
+            ("PIA_TOKEN", "tok123"),
+        ])
+        .unwrap();
+        assert!(matches!(pia.mode, VpnMode::Pia(_)));
     }
 }

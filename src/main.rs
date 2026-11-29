@@ -1,5 +1,6 @@
-//! vpn-sidecar entry point. No arguments: bring the tunnel up from
-//! /config/wg0.conf and stay running. `health`: check the tunnel and exit.
+//! vpn-sidecar entry point. No arguments: bring the tunnel up from static
+//! config (`/config/wg0.conf` or `WG_CONFIG_PATH`) or PIA ENV and stay running.
+//! `health`: check the tunnel and exit.
 
 #[cfg(target_os = "linux")]
 #[tokio::main(flavor = "current_thread")]
@@ -40,7 +41,7 @@ async fn main() -> std::process::ExitCode {
     };
 
     let session = async {
-        let mut steps = startup::LinuxSteps::new("/config/wg0.conf");
+        let mut steps = startup::LinuxSteps::from_env();
         let mut log = |line: &str| eprintln!("vpn-sidecar: {line}");
         let cfg = startup::startup(&mut steps, &mut log).await?;
         let next_hop = steps

@@ -1,8 +1,11 @@
-//! Startup sequence: apply a drop-all kill-switch first, then read and parse
-//! the config, validate environment and outer networking before replacing the
-//! drop-all firewall, then apply endpoint rules, bring up the tunnel, and set
-//! addresses, routes, the reply rule and DNS. Any failure after replacing
-//! `drop_all` deletes any partial `wg0` and atomically restores `drop_all`.
+//! Startup sequence: apply a drop-all kill-switch first, then validate
+//! environment (`static` or `pia` mode), config / CA cert, and outer
+//! networking before replacing `drop_all`. In `static` mode, applies runtime
+//! firewall, brings up `wg0`, and configures routing/DNS. In `pia` mode,
+//! applies bootstrap HTTPS firewall, registers an ephemeral WG key, configures
+//! `wg0` + routing/DNS under bootstrap isolation, and atomically switches to
+//! runtime firewall. Any post-`drop_all` error deletes partial `wg0` and
+//! restores `drop_all`.
 
 use std::io::Read as _;
 use std::path::Path;
@@ -10,30 +13,41 @@ use std::path::Path;
 use zeroize::Zeroizing;
 
 #[cfg(any(target_os = "linux", test))]
+use rustls_pki_types::TrustAnchor;
+
+#[cfg(any(target_os = "linux", test))]
 use crate::config::{parse, WgConfig};
 #[cfg(any(target_os = "linux", test))]
-use crate::env::SidecarEnv;
+use crate::env::{ResolvedEnv, SidecarEnv, VpnMode};
+#[cfg(any(target_os = "linux", test))]
+use crate::pia::config::PiaEnv;
+#[cfg(any(target_os = "linux", test))]
+use crate::pia::PiaRegistration;
 
-/// Maximum permitted size of `wg0.conf` (64 KiB).
+/// Maximum permitted size of `wg0.conf` or `PIA_CA_CERT` PEM files (64 KiB).
 pub const MAX_CONFIG_BYTES: u64 = 65_536;
 
-/// Reads a WireGuard configuration file safely into a zeroized buffer.
+/// Reads a regular file safely into a zeroized byte buffer up to `max_bytes`.
 /// Rejects symlinks, non-regular files (directories, FIFOs, sockets, devices),
-/// and files larger than [`MAX_CONFIG_BYTES`].
-pub fn read_config(path: &Path) -> Result<Zeroizing<String>, String> {
+/// and files larger than `max_bytes`.
+pub fn read_bounded_file(
+    path: &Path,
+    max_bytes: u64,
+    kind: &str,
+) -> Result<Zeroizing<Vec<u8>>, String> {
     let meta = std::fs::symlink_metadata(path)
         .map_err(|e| format!("read {}: {e}", path.display()))?;
     if !meta.file_type().is_file() {
         return Err(format!(
-            "read {}: config must be a regular file",
+            "read {}: {kind} must be a regular file",
             path.display()
         ));
     }
-    if meta.len() > MAX_CONFIG_BYTES {
+    if meta.len() > max_bytes {
         return Err(format!(
             "read {}: exceeds {} byte limit",
             path.display(),
-            MAX_CONFIG_BYTES
+            max_bytes
         ));
     }
 
@@ -52,29 +66,35 @@ pub fn read_config(path: &Path) -> Result<Zeroizing<String>, String> {
         .map_err(|e| format!("read {}: {e}", path.display()))?;
     if !f_meta.file_type().is_file() {
         return Err(format!(
-            "read {}: config must be a regular file",
+            "read {}: {kind} must be a regular file",
             path.display()
         ));
     }
-    if f_meta.len() > MAX_CONFIG_BYTES {
+    if f_meta.len() > max_bytes {
         return Err(format!(
             "read {}: exceeds {} byte limit",
             path.display(),
-            MAX_CONFIG_BYTES
+            max_bytes
         ));
     }
 
-    let mut raw = Zeroizing::new(Vec::with_capacity(MAX_CONFIG_BYTES as usize + 1));
-    f.take(MAX_CONFIG_BYTES + 1)
+    let mut raw = Zeroizing::new(Vec::with_capacity(max_bytes as usize + 1));
+    f.take(max_bytes + 1)
         .read_to_end(&mut raw)
         .map_err(|e| format!("read {}: {e}", path.display()))?;
-    if raw.len() > MAX_CONFIG_BYTES as usize {
+    if raw.len() > max_bytes as usize {
         return Err(format!(
             "read {}: exceeds {} byte limit",
             path.display(),
-            MAX_CONFIG_BYTES
+            max_bytes
         ));
     }
+    Ok(raw)
+}
+
+/// Reads a WireGuard configuration file safely into a zeroized UTF-8 string.
+pub fn read_config(path: &Path) -> Result<Zeroizing<String>, String> {
+    let raw = read_bounded_file(path, MAX_CONFIG_BYTES, "config")?;
     let text = std::str::from_utf8(&raw)
         .map_err(|e| format!("read {}: invalid UTF-8: {e}", path.display()))?;
     Ok(Zeroizing::new(text.to_owned()))
@@ -99,58 +119,91 @@ impl Backend<'_> {
         }
     }
 
-    async fn read_config(&mut self) -> Result<Zeroizing<String>, String> {
+    fn read_env(&mut self) -> Result<(ResolvedEnv, Option<TrustAnchor<'static>>), String> {
         match self {
             #[cfg(target_os = "linux")]
-            Backend::Real(s) => s.read_config().await,
+            Backend::Real(s) => s.read_env(),
+            #[cfg(test)]
+            Backend::Fake(s) => s.read_env(),
+        }
+    }
+
+    async fn read_config(&mut self, path: &Path) -> Result<Zeroizing<String>, String> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Backend::Real(s) => s.read_config(path).await,
             #[cfg(test)]
             Backend::Fake(s) => {
+                s.read_path = Some(path.to_path_buf());
                 s.step("read")?;
                 Ok(Zeroizing::new(s.text.clone()))
             }
         }
     }
 
-    fn read_env(&mut self) -> Result<SidecarEnv, String> {
+    async fn validate_net(&mut self, env: &SidecarEnv) -> Result<(), String> {
         match self {
             #[cfg(target_os = "linux")]
-            Backend::Real(s) => s.read_env(),
+            Backend::Real(s) => s.validate_net(env).await,
             #[cfg(test)]
             Backend::Fake(s) => {
-                s.step("env")?;
-                SidecarEnv::from_lookup(|k| {
-                    s.env_pairs
-                        .iter()
-                        .find(|(ek, _)| *ek == k)
-                        .map(|(_, v)| (*v).to_string())
-                })
-                .map_err(|e| e.to_string())
-            }
-        }
-    }
-
-    async fn validate_net(&mut self, cfg: &WgConfig, env: &SidecarEnv) -> Result<(), String> {
-        match self {
-            #[cfg(target_os = "linux")]
-            Backend::Real(s) => s.validate_net(cfg, env).await,
-            #[cfg(test)]
-            Backend::Fake(s) => {
-                let _ = cfg;
                 s.validate_env = Some(env.clone());
                 s.step("validate_net")
             }
         }
     }
 
-    async fn firewall(&mut self, cfg: &WgConfig, env: &SidecarEnv) -> Result<(), String> {
+    async fn bootstrap_fw(&mut self, pia: &PiaEnv) -> Result<(), String> {
         match self {
             #[cfg(target_os = "linux")]
-            Backend::Real(s) => s.firewall(cfg, env).await,
+            Backend::Real(s) => s.bootstrap_fw(pia).await,
+            #[cfg(test)]
+            Backend::Fake(s) => {
+                s.bootstrap_targets = Some(crate::pia::bootstrap_targets(pia));
+                s.step("bootstrap_fw")
+            }
+        }
+    }
+
+    async fn pia_register(
+        &mut self,
+        pia: &PiaEnv,
+        anchor: &TrustAnchor<'static>,
+    ) -> Result<PiaRegistration, String> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Backend::Real(s) => s.pia_register(pia, anchor).await,
+            #[cfg(test)]
+            Backend::Fake(s) => {
+                let _ = (pia, anchor);
+                s.step("pia_register")?;
+                let cfg = parse(&s.text).map_err(|e| format!("fake pia config: {e}"))?;
+                Ok(PiaRegistration {
+                    wg_config: cfg,
+                    server_vip: std::net::Ipv4Addr::new(10, 0, 0, 1),
+                    token: crate::pia::config::RedactedString::new("fake-tok".into()),
+                })
+            }
+        }
+    }
+
+    async fn runtime_fw(
+        &mut self,
+        cfg: &WgConfig,
+        env: &SidecarEnv,
+        step_name: &'static str,
+    ) -> Result<(), String> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Backend::Real(s) => {
+                let _ = step_name;
+                s.firewall(cfg, env).await
+            }
             #[cfg(test)]
             Backend::Fake(s) => {
                 let _ = cfg;
                 s.firewall_env = Some(env.clone());
-                s.step("firewall")
+                s.step(step_name)
             }
         }
     }
@@ -187,6 +240,15 @@ impl Backend<'_> {
             Backend::Fake(s) => s.step("tunnel_down"),
         }
     }
+
+    async fn clear_tunnel_routing(&mut self) -> Result<(), String> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Backend::Real(s) => s.clear_tunnel_routing().await,
+            #[cfg(test)]
+            Backend::Fake(s) => s.step("clear_tunnel_routing"),
+        }
+    }
 }
 
 /// Logs `msg` and returns it, for use as an error value.
@@ -198,23 +260,23 @@ fn fail(log: &mut dyn FnMut(&str), msg: String) -> String {
 
 /// Runs the startup sequence. Logs one line before each step and
 /// "startup complete" at the end. On the first error, logs it and returns it.
-/// The drop-all ruleset is applied before anything else, and all config, ENV,
-/// and outer-network checks run before `drop_all` is replaced. Any failure in
-/// post-`drop_all` setup deletes partial `wg0` and restores `drop_all`.
+/// The drop-all ruleset is applied before anything else, and all ENV, config,
+/// CA cert, and outer-network checks run before `drop_all` is replaced. Any
+/// failure in post-`drop_all` setup deletes partial `wg0` and restores `drop_all`.
 #[cfg(target_os = "linux")]
 pub async fn startup(steps: &mut LinuxSteps, log: &mut dyn FnMut(&str)) -> Result<WgConfig, String> {
     run_startup(Backend::Real(steps), log).await
 }
 
 #[cfg(any(target_os = "linux", test))]
-async fn apply_and_setup(
+async fn apply_static(
     steps: &mut Backend<'_>,
     cfg: &WgConfig,
     env: &SidecarEnv,
     log: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
     log("apply firewall");
-    steps.firewall(cfg, env).await?;
+    steps.runtime_fw(cfg, env, "firewall").await?;
 
     log("tunnel up");
     steps.tunnel_up(cfg).await?;
@@ -223,6 +285,56 @@ async fn apply_and_setup(
     steps.net_setup(cfg).await?;
 
     Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+async fn apply_pia(
+    steps: &mut Backend<'_>,
+    pia: &PiaEnv,
+    anchor: &TrustAnchor<'static>,
+    env: &SidecarEnv,
+    log: &mut dyn FnMut(&str),
+) -> Result<WgConfig, String> {
+    log("delete stale wg0");
+    steps.tunnel_down().await?;
+
+    log("clear stale tunnel routing");
+    steps.clear_tunnel_routing().await?;
+
+    log("apply bootstrap firewall");
+    steps.bootstrap_fw(pia).await?;
+
+    log("register PIA WireGuard key");
+    let reg = steps.pia_register(pia, anchor).await?;
+    let cfg = reg.wg_config.clone();
+
+    log("tunnel up");
+    steps.tunnel_up(&cfg).await?;
+
+    log("address, routes, reply rule, dns");
+    steps.net_setup(&cfg).await?;
+
+    log("apply firewall");
+    steps.runtime_fw(&cfg, env, "runtime_fw").await?;
+
+    Ok(cfg)
+}
+
+#[cfg(any(target_os = "linux", test))]
+async fn rollback_and_fail(
+    steps: &mut Backend<'_>,
+    log: &mut dyn FnMut(&str),
+    err: String,
+) -> Result<WgConfig, String> {
+    log(&err);
+    log("rollback: delete wg0 and restore drop-all firewall");
+    if let Err(de) = steps.tunnel_down().await {
+        log(&format!("rollback: wg0 delete failed: {de}"));
+    }
+    if let Err(fe) = steps.drop_all().await {
+        log(&format!("rollback: restore drop-all failed: {fe}"));
+    }
+    Err(err)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -235,61 +347,69 @@ async fn run_startup(
         return Err(fail(log, e));
     }
 
-    log("read config");
-    let config_text = match steps.read_config().await {
-        Ok(t) => t,
-        Err(e) => return Err(fail(log, e)),
-    };
-
-    log("parse config");
-    let parsed = parse(&config_text);
-    drop(config_text);
-    let cfg = match parsed {
-        Ok(cfg) => cfg,
-        Err(e) => return Err(fail(log, format!("config: {e}"))),
-    };
-
     log("validate environment");
-    let env = match steps.read_env() {
-        Ok(env) => env,
+    let (resolved, pia_anchor) = match steps.read_env() {
+        Ok(v) => v,
         Err(e) => return Err(fail(log, format!("env: {e}"))),
     };
+    let env = resolved.sidecar;
 
-    log("validate network");
-    if let Err(e) = steps.validate_net(&cfg, &env).await {
-        return Err(fail(log, e));
-    }
+    match resolved.mode {
+        VpnMode::Static { wg_config_path } => {
+            log("read config");
+            let config_text = match steps.read_config(&wg_config_path).await {
+                Ok(t) => t,
+                Err(e) => return Err(fail(log, e)),
+            };
 
-    match apply_and_setup(&mut steps, &cfg, &env, log).await {
-        Ok(()) => {
-            log("startup complete");
-            Ok(cfg)
+            log("parse config");
+            let parsed = parse(&config_text);
+            drop(config_text);
+            let cfg = match parsed {
+                Ok(cfg) => cfg,
+                Err(e) => return Err(fail(log, format!("config: {e}"))),
+            };
+            if !cfg.peer.endpoint.is_ipv4() {
+                return Err(fail(log, "endpoint must be IPv4".to_string()));
+            }
+
+            log("validate network");
+            if let Err(e) = steps.validate_net(&env).await {
+                return Err(fail(log, e));
+            }
+
+            match apply_static(&mut steps, &cfg, &env, log).await {
+                Ok(()) => {
+                    log("startup complete");
+                    Ok(cfg)
+                }
+                Err(e) => rollback_and_fail(&mut steps, log, e).await,
+            }
         }
-        Err(e) => {
-            log(&e);
-            log("rollback: delete wg0 and restore drop-all firewall");
-            if let Err(de) = steps.tunnel_down().await {
-                log(&format!("rollback: wg0 delete failed: {de}"));
+        VpnMode::Pia(pia) => {
+            let Some(anchor) = pia_anchor else {
+                return Err(fail(log, "missing PIA CA anchor".to_string()));
+            };
+
+            log("validate network");
+            if let Err(e) = steps.validate_net(&env).await {
+                return Err(fail(log, e));
             }
-            if let Err(fe) = steps.drop_all().await {
-                log(&format!("rollback: restore drop-all failed: {fe}"));
+
+            match apply_pia(&mut steps, &pia, &anchor, &env, log).await {
+                Ok(cfg) => {
+                    log("startup complete");
+                    Ok(cfg)
+                }
+                Err(e) => rollback_and_fail(&mut steps, log, e).await,
             }
-            Err(e)
         }
     }
 }
 
 #[cfg(any(target_os = "linux", test))]
 fn validate_outer_iface_name(name: &str, context: &str) -> Result<(), String> {
-    if name.is_empty()
-        || name.len() > 15
-        || name == "lo"
-        || name == "wg0"
-        || !name.bytes().all(|b| b.is_ascii_graphic() && b != b'/')
-    {
-        return Err(format!("{context} is invalid"));
-    }
-    Ok(())
+    crate::env::validate_outer_iface_name(name).map_err(|_| format!("{context} is invalid"))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -312,24 +432,34 @@ struct ValidatedOuter {
     addrs: Vec<(std::net::Ipv4Addr, u8)>,
 }
 
-/// The real steps, driven over netlink and the kernel firewall API.
+/// The real steps, driven over netlink, the kernel firewall API, and PIA TLS.
 #[cfg(target_os = "linux")]
 pub struct LinuxSteps {
     config_path: std::path::PathBuf,
     tunnel: crate::tunnel::KernelTunnel,
     outer: Option<ValidatedOuter>,
     next_hop: Option<std::net::Ipv4Addr>,
+    pia_registration: Option<PiaRegistration>,
 }
 
 #[cfg(target_os = "linux")]
 impl LinuxSteps {
+    /// Creates `LinuxSteps` using `config_path` as the fallback static config
+    /// path when `WG_CONFIG_PATH` is unset.
     pub fn new(config_path: impl Into<std::path::PathBuf>) -> Self {
         Self {
             config_path: config_path.into(),
             tunnel: crate::tunnel::KernelTunnel::new("wg0"),
             outer: None,
             next_hop: None,
+            pia_registration: None,
         }
+    }
+
+    /// Creates `LinuxSteps` configured from environment variables, defaulting
+    /// static config path to `/config/wg0.conf`.
+    pub fn from_env() -> Self {
+        Self::new(crate::env::DEFAULT_WG_CONFIG_PATH)
     }
 
     /// The endpoint next hop (endpoint itself when on-link, else the gateway),
@@ -343,22 +473,31 @@ impl LinuxSteps {
         self.outer.as_ref().map(|o| o.iface.as_str())
     }
 
+    /// The active PIA registration (including `server_vip` and token), if PIA
+    /// mode ran.
+    pub fn pia_registration(&self) -> Option<&PiaRegistration> {
+        self.pia_registration.as_ref()
+    }
+
     async fn drop_all(&mut self) -> Result<(), String> {
         crate::firewall::apply_drop_all().map_err(|e| e.to_string())
     }
 
-    async fn read_config(&mut self) -> Result<Zeroizing<String>, String> {
-        read_config(&self.config_path)
+    async fn read_config(&mut self, path: &Path) -> Result<Zeroizing<String>, String> {
+        read_config(path)
     }
 
-    fn read_env(&mut self) -> Result<SidecarEnv, String> {
-        SidecarEnv::from_env().map_err(|e| e.to_string())
-    }
-
-    async fn validate_net(&mut self, cfg: &WgConfig, env: &SidecarEnv) -> Result<(), String> {
-        let std::net::SocketAddr::V4(_) = cfg.peer.endpoint else {
-            return Err("endpoint must be IPv4".to_string());
+    fn read_env(&mut self) -> Result<(ResolvedEnv, Option<TrustAnchor<'static>>), String> {
+        let resolved = ResolvedEnv::from_env_with_default_wg_path(&self.config_path)
+            .map_err(|e| e.to_string())?;
+        let anchor = match &resolved.mode {
+            VpnMode::Static { .. } => None,
+            VpnMode::Pia(pia) => Some(crate::pia::load_pia_ca_anchor(pia)?),
         };
+        Ok((resolved, anchor))
+    }
+
+    async fn validate_net(&mut self, env: &SidecarEnv) -> Result<(), String> {
         let nl = crate::net::Nl::connect().map_err(|e| e.to_string())?;
         let h = nl.handle();
         let (iface, gw) = match env.outer_iface.as_deref() {
@@ -396,6 +535,44 @@ impl LinuxSteps {
         Ok(())
     }
 
+    async fn bootstrap_fw(&mut self, pia: &PiaEnv) -> Result<(), String> {
+        let outer = self
+            .outer
+            .as_ref()
+            .ok_or_else(|| "outer network not validated".to_string())?;
+        let targets = crate::pia::bootstrap_targets(pia);
+        crate::firewall::apply_bootstrap(&outer.iface, &targets).map_err(|e| e.to_string())
+    }
+
+    async fn pia_register(
+        &mut self,
+        pia: &PiaEnv,
+        anchor: &TrustAnchor<'static>,
+    ) -> Result<PiaRegistration, String> {
+        let outer = self
+            .outer
+            .as_ref()
+            .ok_or_else(|| "outer network not validated".to_string())?;
+        let nl = crate::net::Nl::connect().map_err(|e| e.to_string())?;
+        let h = nl.handle();
+        crate::net::add_endpoint_route(h, pia.server_ip, &outer.gw)
+            .await
+            .map_err(|e| e.to_string())?;
+        if matches!(pia.auth, crate::pia::config::PiaAuth::UserPass { .. })
+            && pia.meta_ip != pia.server_ip
+        {
+            crate::net::add_endpoint_route(h, pia.meta_ip, &outer.gw)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+
+        let reg = crate::pia::bootstrap(pia, anchor)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.pia_registration = Some(reg.clone());
+        Ok(reg)
+    }
+
     async fn firewall(&mut self, cfg: &WgConfig, env: &SidecarEnv) -> Result<(), String> {
         let outer = self
             .outer
@@ -422,6 +599,13 @@ impl LinuxSteps {
 
     async fn tunnel_down(&mut self) -> Result<(), String> {
         self.tunnel.down().await.map_err(|e| e.to_string())
+    }
+
+    async fn clear_tunnel_routing(&mut self) -> Result<(), String> {
+        let nl = crate::net::Nl::connect().map_err(|e| e.to_string())?;
+        crate::net::clear_tunnel_routing(nl.handle())
+            .await
+            .map_err(|e| e.to_string())
     }
 
     async fn net_setup(&mut self, cfg: &WgConfig) -> Result<(), String> {
@@ -468,6 +652,9 @@ impl LinuxSteps {
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv4Addr;
+    use std::path::PathBuf;
+
     use super::*;
 
     const PRIV: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
@@ -487,16 +674,38 @@ mod tests {
         .join("\n")
     }
 
+    fn pia_userpass_env() -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("PIA_SERVER_IP", "198.51.100.10"),
+            ("PIA_SERVER_CN", "lon401.privacy.network"),
+            ("PIA_META_IP", "203.0.113.5"),
+            ("PIA_META_CN", "www.privateinternetaccess.com"),
+            ("PIA_USER", "u1"),
+            ("PIA_PASS", "p1"),
+        ]
+    }
+
+    fn pia_token_env() -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("PIA_SERVER_IP", "198.51.100.10"),
+            ("PIA_SERVER_CN", "lon401.privacy.network"),
+            ("PIA_META_IP", "203.0.113.5"),
+            ("PIA_TOKEN", "tok123"),
+        ]
+    }
+
     /// Records every step call; `fail` names the step that returns an error.
-    /// `text` is what the `read` step returns.
+    /// `text` is what the `read` / `pia_register` step parses.
     #[derive(Default)]
     pub(super) struct Fake {
         calls: Vec<&'static str>,
         fail: Option<&'static str>,
         pub(super) text: String,
         pub(super) env_pairs: Vec<(&'static str, &'static str)>,
+        pub(super) read_path: Option<PathBuf>,
         pub(super) validate_env: Option<SidecarEnv>,
         pub(super) firewall_env: Option<SidecarEnv>,
+        pub(super) bootstrap_targets: Option<Vec<(Ipv4Addr, u16)>>,
     }
 
     impl Fake {
@@ -512,6 +721,19 @@ mod tests {
                 fail: Some(step),
                 ..Fake::good()
             }
+        }
+
+        pub(super) fn read_env(
+            &mut self,
+        ) -> Result<(ResolvedEnv, Option<TrustAnchor<'static>>), String> {
+            self.step("env")?;
+            let resolved = ResolvedEnv::from_iter(self.env_pairs.iter().copied())
+                .map_err(|e| e.to_string())?;
+            let anchor = match &resolved.mode {
+                VpnMode::Static { .. } => None,
+                VpnMode::Pia(pia) => Some(crate::pia::load_pia_ca_anchor(pia)?),
+            };
+            Ok((resolved, anchor))
         }
 
         pub(super) fn step(&mut self, name: &'static str) -> Result<(), String> {
@@ -542,8 +764,8 @@ mod tests {
             steps.calls,
             vec![
                 "drop_all",
-                "read",
                 "env",
+                "read",
                 "validate_net",
                 "firewall",
                 "tunnel",
@@ -554,9 +776,9 @@ mod tests {
             logs,
             vec![
                 "apply drop-all firewall",
+                "validate environment",
                 "read config",
                 "parse config",
-                "validate environment",
                 "validate network",
                 "apply firewall",
                 "tunnel up",
@@ -564,6 +786,7 @@ mod tests {
                 "startup complete",
             ]
         );
+        assert_eq!(steps.read_path, Some(PathBuf::from("/config/wg0.conf")));
         assert_eq!(steps.validate_env, Some(SidecarEnv::default()));
         assert_eq!(steps.firewall_env, Some(SidecarEnv::default()));
     }
@@ -575,15 +798,17 @@ mod tests {
                 ("RPC_PORTS", "9091,8080"),
                 ("RPC_ALLOW_CIDR", "192.168.50.0/24"),
                 ("OUTER_IFACE", "ens5"),
+                ("WG_CONFIG_PATH", "/etc/wg/alt.conf"),
             ],
             ..Fake::good()
         };
         let (res, _logs) = run(&mut steps).await;
         assert!(res.is_ok(), "{res:?}");
+        assert_eq!(steps.read_path, Some(PathBuf::from("/etc/wg/alt.conf")));
         let expected = SidecarEnv {
             rpc_ports: vec![9091, 8080],
             rpc_allow_cidrs: vec![crate::env::Ipv4Cidr {
-                addr: std::net::Ipv4Addr::new(192, 168, 50, 0),
+                addr: Ipv4Addr::new(192, 168, 50, 0),
                 prefix: 24,
             }],
             outer_iface: Some("ens5".to_string()),
@@ -601,8 +826,8 @@ mod tests {
             steps.calls,
             vec![
                 "drop_all",
-                "read",
                 "env",
+                "read",
                 "validate_net",
                 "firewall",
                 "tunnel_down",
@@ -623,15 +848,15 @@ mod tests {
         }
 
         assert!(validate_outer_addrs(&[]).is_err());
-        assert!(validate_outer_addrs(&[(std::net::Ipv4Addr::new(10, 0, 0, 2), 0)]).is_err());
+        assert!(validate_outer_addrs(&[(Ipv4Addr::new(10, 0, 0, 2), 0)]).is_err());
         assert!(validate_outer_addrs(&[
-            (std::net::Ipv4Addr::new(10, 0, 0, 2), 24),
-            (std::net::Ipv4Addr::new(10, 0, 0, 3), 33),
+            (Ipv4Addr::new(10, 0, 0, 2), 24),
+            (Ipv4Addr::new(10, 0, 0, 3), 33),
         ])
         .is_err());
         assert!(validate_outer_addrs(&[
-            (std::net::Ipv4Addr::new(10, 0, 0, 2), 24),
-            (std::net::Ipv4Addr::new(10, 0, 0, 3), 32),
+            (Ipv4Addr::new(10, 0, 0, 2), 24),
+            (Ipv4Addr::new(10, 0, 0, 3), 32),
         ])
         .is_ok());
     }
@@ -645,8 +870,8 @@ mod tests {
             steps.calls,
             vec![
                 "drop_all",
-                "read",
                 "env",
+                "read",
                 "validate_net",
                 "firewall",
                 "tunnel",
@@ -667,8 +892,8 @@ mod tests {
             steps.calls,
             vec![
                 "drop_all",
-                "read",
                 "env",
+                "read",
                 "validate_net",
                 "firewall",
                 "tunnel",
@@ -689,7 +914,7 @@ mod tests {
         };
         let (res, logs) = run(&mut steps).await;
         assert!(res.is_err());
-        assert_eq!(steps.calls, vec!["drop_all", "read"]);
+        assert_eq!(steps.calls, vec!["drop_all", "env", "read"]);
         assert_eq!(
             logs.first().map(String::as_str),
             Some("apply drop-all firewall")
@@ -704,7 +929,7 @@ mod tests {
         };
         let (res, _logs) = run(&mut steps).await;
         assert!(res.is_err());
-        assert_eq!(steps.calls, vec!["drop_all", "read", "env"]);
+        assert_eq!(steps.calls, vec!["drop_all", "env"]);
     }
 
     #[tokio::test]
@@ -712,7 +937,7 @@ mod tests {
         let mut steps = Fake::failing("validate_net");
         let (res, _logs) = run(&mut steps).await;
         assert_eq!(res.unwrap_err(), "validate_net failed");
-        assert_eq!(steps.calls, vec!["drop_all", "read", "env", "validate_net"]);
+        assert_eq!(steps.calls, vec!["drop_all", "env", "read", "validate_net"]);
     }
 
     #[tokio::test]
@@ -720,7 +945,7 @@ mod tests {
         let mut steps = Fake::failing("read");
         let (res, _logs) = run(&mut steps).await;
         assert_eq!(res.unwrap_err(), "read failed");
-        assert_eq!(steps.calls, vec!["drop_all", "read"]);
+        assert_eq!(steps.calls, vec!["drop_all", "env", "read"]);
     }
 
     #[tokio::test]
@@ -732,7 +957,114 @@ mod tests {
         assert_eq!(logs.last().map(String::as_str), Some("drop_all failed"));
     }
 
-    fn tmp_dir(name: &str) -> std::path::PathBuf {
+    #[tokio::test]
+    async fn pia_success_runs_steps_in_order_and_scopes_bootstrap_targets() {
+        let mut steps = Fake {
+            env_pairs: pia_userpass_env(),
+            ..Fake::good()
+        };
+        let (res, logs) = run(&mut steps).await;
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(
+            steps.calls,
+            vec![
+                "drop_all",
+                "env",
+                "validate_net",
+                "tunnel_down",
+                "clear_tunnel_routing",
+                "bootstrap_fw",
+                "pia_register",
+                "tunnel",
+                "net",
+                "runtime_fw",
+            ]
+        );
+        assert_eq!(
+            steps.bootstrap_targets,
+            Some(vec![
+                (Ipv4Addr::new(203, 0, 113, 5), 443),
+                (Ipv4Addr::new(198, 51, 100, 10), 1337),
+            ])
+        );
+        assert_eq!(logs.last().map(String::as_str), Some("startup complete"));
+
+        // With PIA_TOKEN set, meta_ip is omitted from bootstrap firewall targets.
+        let mut tok_steps = Fake {
+            env_pairs: pia_token_env(),
+            ..Fake::good()
+        };
+        let (res_tok, _) = run(&mut tok_steps).await;
+        assert!(res_tok.is_ok());
+        assert_eq!(
+            tok_steps.bootstrap_targets,
+            Some(vec![(Ipv4Addr::new(198, 51, 100, 10), 1337)])
+        );
+    }
+
+    #[tokio::test]
+    async fn pia_invalid_env_bad_ca_and_validate_net_stop_before_bootstrap() {
+        // Invalid PIA env
+        let mut bad_env = Fake {
+            env_pairs: vec![("PIA_USER", "only-user")],
+            ..Fake::good()
+        };
+        assert!(run(&mut bad_env).await.0.is_err());
+        assert_eq!(bad_env.calls, vec!["drop_all", "env"]);
+
+        // Bad PIA_CA_CERT path (nonexistent) fails upfront in env step before validate_net/bootstrap_fw
+        let mut bad_ca_env = pia_token_env();
+        bad_ca_env.push(("PIA_CA_CERT", "/nonexistent-pia-test-ca.crt"));
+        let mut bad_ca = Fake {
+            env_pairs: bad_ca_env,
+            ..Fake::good()
+        };
+        assert!(run(&mut bad_ca).await.0.is_err());
+        assert_eq!(bad_ca.calls, vec!["drop_all", "env"]);
+
+        // validate_net failure stops before bootstrap_fw
+        let mut net_fail = Fake {
+            env_pairs: pia_token_env(),
+            fail: Some("validate_net"),
+            ..Fake::good()
+        };
+        assert_eq!(run(&mut net_fail).await.0.unwrap_err(), "validate_net failed");
+        assert_eq!(net_fail.calls, vec!["drop_all", "env", "validate_net"]);
+    }
+
+    #[tokio::test]
+    async fn pia_failure_at_any_post_drop_all_step_rolls_back_wg0_and_restores_drop_all() {
+        for failing_step in [
+            "tunnel_down",
+            "clear_tunnel_routing",
+            "bootstrap_fw",
+            "pia_register",
+            "tunnel",
+            "net",
+            "runtime_fw",
+        ] {
+            let mut steps = Fake {
+                env_pairs: pia_userpass_env(),
+                fail: Some(failing_step),
+                ..Fake::good()
+            };
+            let (res, logs) = run(&mut steps).await;
+            assert_eq!(res.unwrap_err(), format!("{failing_step} failed"));
+            assert_eq!(
+                steps.calls.last().copied(),
+                Some("drop_all"),
+                "step {failing_step} must restore drop_all"
+            );
+            assert!(
+                steps.calls.windows(2).any(|w| w == ["tunnel_down", "drop_all"]),
+                "step {failing_step} must roll back wg0 then drop_all: {:?}",
+                steps.calls
+            );
+            assert!(!logs.iter().any(|l| l == "startup complete"));
+        }
+    }
+
+    fn tmp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("startup-test-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
