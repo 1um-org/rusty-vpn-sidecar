@@ -97,7 +97,7 @@ fn generate_x25519_keypair() -> Result<(Zeroizing<String>, String), String> {
         return Err("generated all-zero X25519 key".into());
     }
     Ok((
-        Zeroizing::new(STANDARD.encode(&*priv_bytes)),
+        Zeroizing::new(STANDARD.encode(*priv_bytes)),
         STANDARD.encode(public.as_bytes()),
     ))
 }
@@ -155,8 +155,8 @@ fn populate_ephemeral_keys(keys: &EphemeralKeys) -> Result<(), String> {
     create_private_dir(&keys.keys_dir)?;
     let (client_priv, client_pub) = generate_x25519_keypair()?;
     let (server_priv, server_pub) = generate_x25519_keypair()?;
-    let client_key = Zeroizing::new(format!("{}\n", &*client_priv));
-    let server_key = Zeroizing::new(format!("{}\n", &*server_priv));
+    let client_key = Zeroizing::new(format!("{}\n", client_priv.as_str()));
+    let server_key = Zeroizing::new(format!("{}\n", server_priv.as_str()));
     let server_conf = Zeroizing::new(format!(
         "[Interface]\n\
          Address = 10.233.0.1/24\n\
@@ -167,7 +167,7 @@ fn populate_ephemeral_keys(keys: &EphemeralKeys) -> Result<(), String> {
          [Peer]\n\
          PublicKey = {client_pub}\n\
          AllowedIPs = 10.233.0.2/32\n",
-        &*server_priv
+        server_priv.as_str()
     ));
 
     write_key_file(&keys.files[0], &client_key, 0o600)?;

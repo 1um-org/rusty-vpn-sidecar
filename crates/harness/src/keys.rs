@@ -78,8 +78,8 @@ pub fn generate(keys_dir: &Path) -> Result<()> {
     let (client_priv, client_pub) = generate_x25519_keypair()?;
     let (server_priv, server_pub) = generate_x25519_keypair()?;
 
-    let client_key = Zeroizing::new(format!("{}\n", &*client_priv));
-    let server_key = Zeroizing::new(format!("{}\n", &*server_priv));
+    let client_key = Zeroizing::new(format!("{}\n", client_priv.as_str()));
+    let server_key = Zeroizing::new(format!("{}\n", server_priv.as_str()));
     let server_conf = Zeroizing::new(format!(
         "[Interface]\n\
          Address = 10.233.0.1/24\n\
@@ -90,7 +90,7 @@ pub fn generate(keys_dir: &Path) -> Result<()> {
          [Peer]\n\
          PublicKey = {client_pub}\n\
          AllowedIPs = 10.233.0.2/32\n",
-        &*server_priv
+        server_priv.as_str()
     ));
     let wg0_conf = Zeroizing::new(format!(
         "[Interface]\n\
@@ -103,7 +103,7 @@ pub fn generate(keys_dir: &Path) -> Result<()> {
          Endpoint = 10.231.0.2:51820\n\
          AllowedIPs = 0.0.0.0/0\n\
          PersistentKeepalive = 25\n",
-        &*client_priv
+        client_priv.as_str()
     ));
 
     write_file_checked(&keys_dir.join("client.key"), &client_key, 0o600)?;

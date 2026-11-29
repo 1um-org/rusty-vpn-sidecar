@@ -792,7 +792,7 @@ fn b64_decode(input: &str) -> Option<Vec<u8>> {
         }
     };
     let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
+    for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let last = (idx + 1) * 4 == bytes.len();
         let pad = if last {
             chunk.iter().rev().take_while(|&&c| c == b'=').count()
