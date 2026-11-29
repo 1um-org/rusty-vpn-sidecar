@@ -11,6 +11,10 @@ use crate::config::WgConfig;
 use crate::net::{NetError, Nl};
 use crate::tunnel::{HandshakeStatus, TunnelError};
 
+/// Firewall mark (`51820`) set on the kernel WireGuard socket so encrypted
+/// endpoint UDP bypasses tunnel policy routing and passes the outer firewall.
+pub const WG_FWMARK: u32 = 0xca6c;
+
 /// Maps the errno returned by a wireguard link-add request to a `TunnelError`.
 /// EOPNOTSUPP, EAFNOSUPPORT, and ENOENT are returned by kernels/containers when
 /// no `wireguard` link kind is registered (module absent or cannot be loaded).
@@ -144,6 +148,18 @@ impl KernelTunnel {
             HandshakeStatus::At(t) => Ok(Some(t)),
         }
     }
+
+    /// Returns the non-zero kernel WireGuard `fwmark` configured on this
+    /// interface, or `None` if unset (`0`).
+    pub async fn fwmark(&self) -> Result<Option<u32>, TunnelError> {
+        let ifname = self.ifname.clone();
+        tokio::task::spawn_blocking(move || {
+            let dev = get_device_blocking(&ifname)?;
+            Ok((dev.fwmark != 0).then_some(dev.fwmark))
+        })
+        .await
+        .map_err(|e| TunnelError::WireGuard(format!("wireguard task failed: {e}")))?
+    }
 }
 
 fn reapply_blocking(ifname: &str, cfg: &WgConfig) -> Result<(), TunnelError> {
@@ -170,16 +186,20 @@ fn reapply_blocking(ifname: &str, cfg: &WgConfig) -> Result<(), TunnelError> {
     let device = Device::from_ifname(ifname)
         .flags(vec![WgDeviceF::ReplacePeers])
         .private_key(&cfg.interface.private_key.0)
+        .fwmark(WG_FWMARK)
         .peers(vec![peer]);
     let mut wg = WgSocket::connect().map_err(wg_err)?;
     wg.set_device(device).map_err(wg_err)
 }
 
-fn latest_handshake_blocking(ifname: &str) -> Result<Option<Duration>, TunnelError> {
+fn get_device_blocking(ifname: &str) -> Result<wireguard_uapi::get::Device, TunnelError> {
     let mut wg = WgSocket::connect().map_err(wg_err)?;
-    let dev = wg
-        .get_device(DeviceInterface::from_name(ifname))
-        .map_err(wg_err)?;
+    wg.get_device(DeviceInterface::from_name(ifname))
+        .map_err(wg_err)
+}
+
+fn latest_handshake_blocking(ifname: &str) -> Result<Option<Duration>, TunnelError> {
+    let dev = get_device_blocking(ifname)?;
     Ok(dev
         .peers
         .iter()
@@ -224,5 +244,11 @@ mod tests {
             }
             other => panic!("expected Netlink, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn wg_fwmark_matches_51820() {
+        assert_eq!(WG_FWMARK, 51820);
+        assert_eq!(WG_FWMARK, 0xca6c);
     }
 }

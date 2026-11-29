@@ -3,6 +3,7 @@
 //! All kernel state is changed over netlink (rtnetlink). Every function is
 //! idempotent: an existing address, route or rule is treated as success.
 
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr};
@@ -21,10 +22,12 @@ use rtnetlink::packet_route::neighbour::{
 use rtnetlink::packet_route::neighbour_table::{
     NeighbourTableAttribute, NeighbourTableHeader, NeighbourTableMessage, NeighbourTableParameter,
 };
-use rtnetlink::packet_route::route::{RouteAddress, RouteAttribute, RouteMessage, RouteScope};
-use rtnetlink::packet_route::rule::RuleAction;
+use rtnetlink::packet_route::route::{
+    RouteAddress, RouteAttribute, RouteMessage, RouteScope, RouteType,
+};
+use rtnetlink::packet_route::rule::{RuleAction, RuleAttribute, RuleFlags, RuleMessage};
 use rtnetlink::packet_route::{AddressFamily, RouteNetlinkMessage};
-use rtnetlink::{Handle, RouteMessageBuilder};
+use rtnetlink::{Handle, IpVersion, RouteMessageBuilder};
 
 use crate::config::IpCidr;
 
@@ -41,6 +44,10 @@ pub enum NetError {
     NoIpv4Dns,
     /// An IPv4 prefix length was outside 1..=32.
     InvalidPrefix(u8),
+    /// A policy routing fwmark was 0.
+    InvalidFwmark,
+    /// No IPv4 address was present on the outer interface.
+    NoOuterAddresses,
 }
 
 impl fmt::Display for NetError {
@@ -50,6 +57,8 @@ impl fmt::Display for NetError {
             NetError::NoInterface(name) => write!(f, "interface {name} not found"),
             NetError::NoIpv4Dns => write!(f, "no IPv4 DNS server given"),
             NetError::InvalidPrefix(p) => write!(f, "invalid IPv4 prefix length {p}: must be 1..=32"),
+            NetError::InvalidFwmark => write!(f, "fwmark must not be 0"),
+            NetError::NoOuterAddresses => write!(f, "no IPv4 address on outer interface"),
         }
     }
 }
@@ -204,9 +213,9 @@ pub async fn add_addresses(
     Ok(skipped)
 }
 
-/// ARP base reachable time set on eth0. Entries confirmed once stay REACHABLE
-/// for roughly 0.5-1.5 h, so the kernel sends no ARP probe during a tunnel
-/// outage or after the sidecar is killed.
+/// ARP base reachable time set on the outer interface. Entries confirmed once
+/// stay REACHABLE for roughly 0.5-1.5 h, so the kernel sends no ARP probe
+/// during a tunnel outage or after the sidecar is killed.
 pub const ARP_BASE_REACHABLE_MS: u64 = 3_600_000;
 
 /// The original IPv4 default gateway from the main table.
@@ -216,9 +225,12 @@ pub struct Gateway {
     pub oif: u32,
 }
 
-/// Reads the IPv4 default route with a gateway from the main table.
-/// Must run before the default route is replaced.
-pub async fn default_gateway_v4(h: &Handle) -> Result<Option<Gateway>, NetError> {
+/// Reads the IPv4 default route with a gateway from the main table, optionally
+/// scoped to output interface index `oif`.
+pub async fn default_gateway_v4_on(
+    h: &Handle,
+    oif: Option<u32>,
+) -> Result<Option<Gateway>, NetError> {
     let routes: Vec<RouteMessage> = h
         .route()
         .get(
@@ -230,24 +242,48 @@ pub async fn default_gateway_v4(h: &Handle) -> Result<Option<Gateway>, NetError>
         .try_collect()
         .await
         .map_err(nl("route dump"))?;
+    let mut best: Option<(u32, Gateway)> = None;
     for r in routes {
-        if r.header.destination_prefix_length != 0 || route_table(&r) != RT_TABLE_MAIN {
+        if r.header.destination_prefix_length != 0
+            || r.header.kind != RouteType::Unicast
+            || route_table(&r) != RT_TABLE_MAIN
+        {
             continue;
         }
         let mut gw = None;
-        let mut oif = None;
+        let mut route_oif = None;
         for a in &r.attributes {
             match a {
                 RouteAttribute::Gateway(RouteAddress::Inet(g)) => gw = Some(*g),
-                RouteAttribute::Oif(i) => oif = Some(*i),
+                RouteAttribute::Oif(i) => route_oif = Some(*i),
                 _ => {}
             }
         }
-        if let (Some(addr), Some(oif)) = (gw, oif) {
-            return Ok(Some(Gateway { addr, oif }));
+        if let (Some(addr), Some(found_oif)) = (gw, route_oif) {
+            if oif.is_none() || oif == Some(found_oif) {
+                let metric = route_metric(&r);
+                if best.is_none_or(|(m, _)| metric < m) {
+                    best = Some((metric, Gateway { addr, oif: found_oif }));
+                }
+            }
         }
     }
-    Ok(None)
+    Ok(best.map(|(_, gw)| gw))
+}
+
+/// Reads the IPv4 default route with a gateway from the main table.
+pub async fn default_gateway_v4(h: &Handle) -> Result<Option<Gateway>, NetError> {
+    default_gateway_v4_on(h, None).await
+}
+
+fn route_metric(r: &RouteMessage) -> u32 {
+    r.attributes
+        .iter()
+        .find_map(|a| match a {
+            RouteAttribute::Priority(p) => Some(*p),
+            _ => None,
+        })
+        .unwrap_or(0)
 }
 
 /// Table id of a route (the header byte is 0 for ids above 255).
@@ -277,12 +313,13 @@ pub fn network_v4(addr: Ipv4Addr, prefix: u8) -> Ipv4Addr {
     Ipv4Addr::from(u32::from(addr) & mask)
 }
 
-/// Host route to the VPN endpoint, so WireGuard's own UDP keeps leaving by
-/// eth0 once the default route moves.
+/// Host route to the VPN endpoint, so WireGuard's own marked UDP keeps
+/// leaving by the outer interface while unmarked traffic uses `WG_TABLE`.
 ///
 /// If the endpoint is on-link for the gateway's interface (`gw.oif`), the route
-/// is `endpoint/32` dev eth0, scope link, with no gateway, so the kernel never
-/// needs the gateway's neighbour entry. Otherwise the route goes via `gw.addr`.
+/// is `endpoint/32` dev `<gw.oif>`, scope link, with no gateway, so the kernel
+/// never needs the gateway's neighbour entry. Otherwise the route goes via
+/// `gw.addr`.
 ///
 /// Returns the next hop used for the endpoint: the endpoint itself when
 /// on-link, else `gw.addr`.
@@ -350,39 +387,199 @@ pub async fn set_arp_base_reachable_ms(h: &Handle, ifname: &str, ms: u64) -> Res
     Ok(())
 }
 
-/// Replaces the main-table default route with one via `ifname`.
-pub async fn set_default_route(h: &Handle, ifname: &str) -> Result<(), NetError> {
+/// Routing table that holds tunnel default and blackhole fallback routes.
+pub const WG_TABLE: u32 = 51820;
+
+/// Priority of the `not fwmark <WG_FWMARK> lookup 51820` policy rule.
+/// Above `main` (32766) and below `REPLY_RULE_PRIORITY` (100).
+pub const WG_RULE_PRIORITY: u32 = 200;
+
+/// Metric of the fail-closed `blackhole default` fallback route in `WG_TABLE`.
+pub const WG_BLACKHOLE_METRIC: u32 = 1000;
+
+/// Routing table that holds replies to connections arriving on the outer interface.
+pub const REPLY_TABLE: u32 = 51821;
+
+/// Priority of the reply policy rule. It must be below `WG_RULE_PRIORITY` (200)
+/// and `main` (32766), so replies from outer-interface addresses are looked up
+/// in `REPLY_TABLE` first.
+pub const REPLY_RULE_PRIORITY: u32 = 100;
+
+async fn ipv4_rules(h: &Handle) -> Result<Vec<RuleMessage>, NetError> {
+    h.rule()
+        .get(IpVersion::V4)
+        .execute()
+        .try_collect()
+        .await
+        .map_err(nl("rule dump"))
+}
+
+async fn del_rule(h: &Handle, rule: RuleMessage) -> Result<(), NetError> {
+    match h.rule().del(rule).execute().await {
+        Ok(()) => Ok(()),
+        Err(e) if errno_of(&e) == Some(libc::ENOENT) => Ok(()),
+        Err(e) => Err(nl("rule delete")(e)),
+    }
+}
+
+fn rule_table(r: &RuleMessage) -> u32 {
+    r.attributes
+        .iter()
+        .find_map(|a| match a {
+            RuleAttribute::Table(t) => Some(*t),
+            _ => None,
+        })
+        .unwrap_or(r.header.table as u32)
+}
+
+fn rule_priority(r: &RuleMessage) -> Option<u32> {
+    r.attributes.iter().find_map(|a| match a {
+        RuleAttribute::Priority(p) => Some(*p),
+        _ => None,
+    })
+}
+
+fn rule_fwmark(r: &RuleMessage) -> Option<u32> {
+    r.attributes.iter().find_map(|a| match a {
+        RuleAttribute::FwMark(m) => Some(*m),
+        _ => None,
+    })
+}
+
+fn rule_fwmask(r: &RuleMessage) -> Option<u32> {
+    r.attributes.iter().find_map(|a| match a {
+        RuleAttribute::FwMask(m) => Some(*m),
+        _ => None,
+    })
+}
+
+fn rule_source_v4(r: &RuleMessage) -> Option<Ipv4Addr> {
+    r.attributes.iter().find_map(|a| match a {
+        RuleAttribute::Source(IpAddr::V4(ip)) => Some(*ip),
+        _ => None,
+    })
+}
+
+fn rule_has_disallowed_attrs(r: &RuleMessage, allow_src: bool, allow_fwmark: bool) -> bool {
+    r.attributes.iter().any(|a| match a {
+        RuleAttribute::Priority(_) | RuleAttribute::Table(_) | RuleAttribute::Protocol(_) => false,
+        RuleAttribute::SuppressPrefixLen(v) => *v != u32::MAX,
+        RuleAttribute::SuppressIfGroup(v) => *v != u32::MAX,
+        RuleAttribute::Source(_) => !allow_src,
+        RuleAttribute::FwMark(_) | RuleAttribute::FwMask(_) => !allow_fwmark,
+        RuleAttribute::Destination(_)
+        | RuleAttribute::Iifname(_)
+        | RuleAttribute::Oifname(_)
+        | RuleAttribute::Goto(_)
+        | RuleAttribute::Realm(_)
+        | RuleAttribute::TunId(_)
+        | RuleAttribute::L3MDev(_)
+        | RuleAttribute::UidRange(_)
+        | RuleAttribute::IpProtocol(_)
+        | RuleAttribute::SourcePortRange(_)
+        | RuleAttribute::DestinationPortRange(_) => true,
+        RuleAttribute::Other(_) | _ => false,
+    })
+}
+
+fn is_desired_wg_rule(r: &RuleMessage, fwmark: u32) -> bool {
+    r.header.family == AddressFamily::Inet
+        && r.header.action == RuleAction::ToTable
+        && r.header.flags == RuleFlags::Invert
+        && r.header.dst_len == 0
+        && r.header.src_len == 0
+        && r.header.tos == 0
+        && rule_priority(r) == Some(WG_RULE_PRIORITY)
+        && rule_table(r) == WG_TABLE
+        && rule_fwmark(r) == Some(fwmark)
+        && rule_fwmask(r).unwrap_or(u32::MAX) == u32::MAX
+        && !rule_has_disallowed_attrs(r, false, true)
+}
+
+fn is_desired_reply_rule(r: &RuleMessage, src: Ipv4Addr, table: u32, priority: u32) -> bool {
+    r.header.family == AddressFamily::Inet
+        && r.header.action == RuleAction::ToTable
+        && r.header.flags.is_empty()
+        && r.header.src_len == 32
+        && r.header.dst_len == 0
+        && r.header.tos == 0
+        && rule_priority(r) == Some(priority)
+        && rule_table(r) == table
+        && rule_source_v4(r) == Some(src)
+        && !rule_has_disallowed_attrs(r, true, false)
+}
+
+async fn ensure_wg_rule(h: &Handle, fwmark: u32) -> Result<(), NetError> {
+    let existing = ipv4_rules(h).await?;
+    let had_desired = existing.iter().any(|r| is_desired_wg_rule(r, fwmark));
+    if !had_desired {
+        let mut req = h
+            .rule()
+            .add()
+            .v4()
+            .action(RuleAction::ToTable)
+            .table_id(WG_TABLE)
+            .priority(WG_RULE_PRIORITY)
+            .fw_mark(fwmark);
+        let msg = req.message_mut();
+        msg.header.table = 0;
+        msg.header.flags.insert(RuleFlags::Invert);
+        msg.attributes.push(RuleAttribute::FwMask(u32::MAX));
+        ok_or_exists("wg policy rule", req.execute().await)?;
+    }
+
+    let mut kept_one = !had_desired;
+    for r in existing {
+        if rule_priority(&r) == Some(WG_RULE_PRIORITY) || rule_table(&r) == WG_TABLE {
+            if is_desired_wg_rule(&r, fwmark) && !kept_one {
+                kept_one = true;
+                continue;
+            }
+            del_rule(h, r).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Installs `fwmark`-based tunnel policy routing without mutating `main`'s
+/// default route:
+/// - `WG_TABLE` (`51820`): `blackhole default metric 1000` (installed first so
+///   disappearance of `ifname` fails closed) and `default dev <ifname> metric 0`.
+/// - Priority `200`: `not fwmark <fwmark> lookup 51820` (idempotent, removing
+///   stale/duplicate rules at priority `200` or table `51820`).
+pub async fn apply_tunnel_routing(h: &Handle, ifname: &str, fwmark: u32) -> Result<(), NetError> {
+    if fwmark == 0 {
+        return Err(NetError::InvalidFwmark);
+    }
     let idx = require_link_index_on(h, ifname).await?;
-    let r = RouteMessageBuilder::<Ipv4Addr>::new()
-        .output_interface(idx)
+
+    let blackhole = RouteMessageBuilder::<Ipv4Addr>::new()
+        .table_id(WG_TABLE)
+        .kind(RouteType::BlackHole)
+        .priority(WG_BLACKHOLE_METRIC)
         .build();
     h.route()
-        .add(r)
+        .add(blackhole)
         .replace()
         .execute()
         .await
-        .map_err(nl("default route"))
+        .map_err(nl("wg blackhole route"))?;
+
+    let wg_default = RouteMessageBuilder::<Ipv4Addr>::new()
+        .table_id(WG_TABLE)
+        .output_interface(idx)
+        .priority(0)
+        .build();
+    h.route()
+        .add(wg_default)
+        .replace()
+        .execute()
+        .await
+        .map_err(nl("wg default route"))?;
+
+    ensure_wg_rule(h, fwmark).await
 }
 
-/// Routing table that holds the replies to connections arriving on eth0.
-pub const REPLY_TABLE: u32 = 51821;
-
-/// Priority of the reply policy rule. It must be below 32766 (the main table's
-/// rule), so replies from eth0's address are looked up in `REPLY_TABLE` first.
-pub const REPLY_RULE_PRIORITY: u32 = 100;
-
-/// Replies from `src` leave by eth0 through the original gateway, never wg0.
-///
-/// `table` gets two routes: the eth0 subnet (`network_v4(src, prefix)/prefix`)
-/// as a link-scope route on `gw.oif`, and a default via `gw.addr` on `gw.oif`.
-/// The policy rule `from src/32 lookup table` is added at `priority`.
-///
-/// Both routes are needed. With only the default, same-subnet clients would be
-/// sent via the gateway, and so would an on-link endpoint, which WireGuard can
-/// reach on eth0 while it caches eth0's source address.
-///
-/// `prefix` is the prefix length of `src` on eth0. Idempotent: routes are
-/// replaced, and EEXIST on the rule counts as success.
 fn validate_prefix_v4(prefix: u8) -> Result<(), NetError> {
     if !(1..=32).contains(&prefix) {
         return Err(NetError::InvalidPrefix(prefix));
@@ -390,28 +587,95 @@ fn validate_prefix_v4(prefix: u8) -> Result<(), NetError> {
     Ok(())
 }
 
-pub async fn add_reply_rule(
+async fn sync_reply_rules(
     h: &Handle,
-    src: Ipv4Addr,
-    prefix: u8,
+    srcs: &BTreeSet<Ipv4Addr>,
+    table: u32,
+    priority: u32,
+) -> Result<(), NetError> {
+    let existing = ipv4_rules(h).await?;
+    for &src in srcs {
+        if !existing
+            .iter()
+            .any(|r| is_desired_reply_rule(r, src, table, priority))
+        {
+            let mut req = h
+                .rule()
+                .add()
+                .v4()
+                .source_prefix(src, 32)
+                .action(RuleAction::ToTable)
+                .table_id(table)
+                .priority(priority);
+            if table > 255 {
+                req.message_mut().header.table = 0;
+            }
+            ok_or_exists("reply rule", req.execute().await)?;
+        }
+    }
+
+    let mut kept: HashSet<Ipv4Addr> = HashSet::with_capacity(srcs.len());
+    for r in existing {
+        if rule_priority(&r) == Some(priority) || rule_table(&r) == table {
+            let matching_src = rule_source_v4(&r)
+                .filter(|src| srcs.contains(src) && is_desired_reply_rule(&r, *src, table, priority));
+            if let Some(src) = matching_src {
+                if kept.insert(src) {
+                    continue;
+                }
+            }
+            del_rule(h, r).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Replies from outer-interface addresses leave by the outer interface through
+/// the original gateway, never `wg0`.
+///
+/// Validates `!addrs.is_empty()` and every prefix in `1..=32` before mutating
+/// kernel state. In `table`, installs each unique connected `<net>/<prefix>`
+/// (`prefix < 32`) as a link-scope route on `gw.oif` and `default via gw.addr
+/// dev gw.oif`, then idempotently installs `from <ip>/32 lookup <table>` at
+/// `priority` for all IPv4 addresses (with no L4 port selectors so Linux
+/// `rp_filter` `flowi4` lookups succeed).
+pub async fn add_reply_rules(
+    h: &Handle,
+    addrs: &[(Ipv4Addr, u8)],
     gw: &Gateway,
     table: u32,
     priority: u32,
 ) -> Result<(), NetError> {
-    validate_prefix_v4(prefix)?;
+    if addrs.is_empty() {
+        return Err(NetError::NoOuterAddresses);
+    }
+    for &(_, prefix) in addrs {
+        validate_prefix_v4(prefix)?;
+    }
 
-    let subnet = RouteMessageBuilder::<Ipv4Addr>::new()
-        .destination_prefix(network_v4(src, prefix), prefix)
-        .output_interface(gw.oif)
-        .scope(RouteScope::Link)
-        .table_id(table)
-        .build();
-    h.route()
-        .add(subnet)
-        .replace()
-        .execute()
-        .await
-        .map_err(nl("reply table subnet route"))?;
+    let mut subnets = BTreeSet::new();
+    let mut srcs = BTreeSet::new();
+    for &(ip, prefix) in addrs {
+        srcs.insert(ip);
+        if prefix < 32 {
+            subnets.insert((network_v4(ip, prefix), prefix));
+        }
+    }
+
+    for (net, prefix) in subnets {
+        let subnet = RouteMessageBuilder::<Ipv4Addr>::new()
+            .destination_prefix(net, prefix)
+            .output_interface(gw.oif)
+            .scope(RouteScope::Link)
+            .table_id(table)
+            .build();
+        h.route()
+            .add(subnet)
+            .replace()
+            .execute()
+            .await
+            .map_err(nl("reply table subnet route"))?;
+    }
 
     let default = RouteMessageBuilder::<Ipv4Addr>::new()
         .table_id(table)
@@ -425,17 +689,19 @@ pub async fn add_reply_rule(
         .await
         .map_err(nl("reply table route"))?;
 
-    let rule = h
-        .rule()
-        .add()
-        .v4()
-        .source_prefix(src, 32)
-        .action(RuleAction::ToTable)
-        .table_id(table)
-        .priority(priority)
-        .execute()
-        .await;
-    ok_or_exists("reply rule", rule)
+    sync_reply_rules(h, &srcs, table, priority).await
+}
+
+/// Convenience wrapper over [`add_reply_rules`] for a single address.
+pub async fn add_reply_rule(
+    h: &Handle,
+    src: Ipv4Addr,
+    prefix: u8,
+    gw: &Gateway,
+    table: u32,
+    priority: u32,
+) -> Result<(), NetError> {
+    add_reply_rules(h, &[(src, prefix)], gw, table, priority).await
 }
 
 /// Writes `nameserver <ip>` lines for the IPv4 entries of `dns`, in place:
@@ -709,8 +975,76 @@ mod tests {
     fn link_name_from_attributes_extracts_ifname() {
         assert_eq!(link_name_from_attributes(&[]), None);
         assert_eq!(
-            link_name_from_attributes(&[LinkAttribute::Mtu(1500), LinkAttribute::IfName("eth0".into())]),
-            Some("eth0".to_string())
+            link_name_from_attributes(&[LinkAttribute::Mtu(1500), LinkAttribute::IfName("ens5".into())]),
+            Some("ens5".to_string())
         );
+    }
+
+    fn base_wg_rule(fwmark: u32) -> RuleMessage {
+        let mut r = RuleMessage::default();
+        r.header.family = AddressFamily::Inet;
+        r.header.action = RuleAction::ToTable;
+        r.header.flags = RuleFlags::Invert;
+        r.attributes = vec![
+            RuleAttribute::Priority(WG_RULE_PRIORITY),
+            RuleAttribute::Table(WG_TABLE),
+            RuleAttribute::FwMark(fwmark),
+            RuleAttribute::FwMask(u32::MAX),
+        ];
+        r
+    }
+
+    #[test]
+    fn wg_rule_matcher_accepts_omitted_or_full_fwmask_and_rejects_stale_variants() {
+        let mark = 0xca6c;
+        assert!(is_desired_wg_rule(&base_wg_rule(mark), mark));
+
+        // Kernel omits FRA_FWMASK when mask is 0xffff_ffff.
+        let mut omitted_mask = base_wg_rule(mark);
+        omitted_mask.attributes.retain(|a| !matches!(a, RuleAttribute::FwMask(_)));
+        assert!(is_desired_wg_rule(&omitted_mask, mark));
+
+        // Wrong mark / partial mask / missing Invert / L4 port selector are all rejected.
+        assert!(!is_desired_wg_rule(&base_wg_rule(mark + 1), mark));
+
+        let mut partial_mask = base_wg_rule(mark);
+        partial_mask.attributes.retain(|a| !matches!(a, RuleAttribute::FwMask(_)));
+        partial_mask.attributes.push(RuleAttribute::FwMask(0xff));
+        assert!(!is_desired_wg_rule(&partial_mask, mark));
+
+        let mut no_invert = base_wg_rule(mark);
+        no_invert.header.flags = RuleFlags::empty();
+        assert!(!is_desired_wg_rule(&no_invert, mark));
+
+        let mut with_src = base_wg_rule(mark);
+        with_src.header.src_len = 32;
+        with_src.attributes.push(RuleAttribute::Source(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))));
+        assert!(!is_desired_wg_rule(&with_src, mark));
+    }
+
+    #[test]
+    fn reply_rule_matcher_rejects_l4_selectors_and_wrong_fields() {
+        let src = Ipv4Addr::new(192, 168, 1, 10);
+        let mut r = RuleMessage::default();
+        r.header.family = AddressFamily::Inet;
+        r.header.action = RuleAction::ToTable;
+        r.header.src_len = 32;
+        r.attributes = vec![
+            RuleAttribute::Priority(REPLY_RULE_PRIORITY),
+            RuleAttribute::Table(REPLY_TABLE),
+            RuleAttribute::Source(IpAddr::V4(src)),
+        ];
+        assert!(is_desired_reply_rule(&r, src, REPLY_TABLE, REPLY_RULE_PRIORITY));
+
+        let mut with_dport = r.clone();
+        with_dport.attributes.push(RuleAttribute::DestinationPortRange(
+            rtnetlink::packet_route::rule::RulePortRange { start: 9091, end: 9091 },
+        ));
+        assert!(!is_desired_reply_rule(
+            &with_dport,
+            src,
+            REPLY_TABLE,
+            REPLY_RULE_PRIORITY
+        ));
     }
 }

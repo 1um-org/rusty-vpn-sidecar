@@ -12,7 +12,7 @@ use std::time::Duration;
 const NET: &str = "sb-priv-net";
 const PEER: &str = "sb-priv-peer";
 const PEER_IP: &str = "10.241.0.2";
-const RUNNER_IP: &str = "10.241.0.3";
+const RUNNER_IP_BASE: u8 = 10;
 const KEYS_DIR: &str = "/src/tests/harness/keys";
 const HARNESS_IMAGE: &str = "harness-vpn-server";
 const RUNNER_IMAGE: &str = "vpn-sidecar-priv-runner";
@@ -117,13 +117,20 @@ fn run(targets: &[String]) -> Result<bool, String> {
     let endpoint = format!("{PEER_IP}:51820");
     let src_mount = format!("{repo_s}:/src:ro");
     let mut failed = false;
-    for name in targets {
+    for (idx, name) in targets.iter().enumerate() {
         println!("==> {name}");
         let mut args: Vec<String> = vec!["run".into(), "--rm".into(), "--privileged".into()];
         if DEFAULT_BRIDGE_TARGETS.contains(&name.as_str()) {
             args.extend(["--network", "bridge"].map(String::from));
         } else {
-            args.extend(["--network", NET, "--ip", RUNNER_IP].map(String::from));
+            // Flush peer ARP/neighbour cache and assign a distinct runner IP per target
+            // so consecutive containers never collide on stale MAC entries in sb-priv-peer.
+            let mut flush = docker(&["exec", PEER, "ip", "neigh", "flush", "all"]);
+            flush.stderr(Stdio::null());
+            let _ = docker_quiet(flush);
+            let host_octet = RUNNER_IP_BASE + u8::try_from(idx % 240).unwrap_or(0);
+            let runner_ip = format!("10.241.0.{host_octet}");
+            args.extend(["--network".into(), NET.into(), "--ip".into(), runner_ip]);
         }
         args.extend(
             [

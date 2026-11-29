@@ -7,7 +7,8 @@ use std::time::{Duration, SystemTime};
 use base64::Engine;
 use rtnetlink::RouteMessageBuilder;
 use vpn_sidecar::config::{IpCidr, Interface, Key, Peer, WgConfig};
-use vpn_sidecar::net::Nl;
+use vpn_sidecar::net::{self, Nl};
+use vpn_sidecar::tunnel::kernel::WG_FWMARK;
 use vpn_sidecar::tunnel::{HandshakeStatus, KernelTunnel};
 
 const IFACE: &str = "sbwg-test";
@@ -49,25 +50,29 @@ async fn link_exists() -> bool {
     nl.link_index(IFACE).await.is_ok_and(|o| o.is_some())
 }
 
-/// Adds a /32 route to the tunnel peer's inner address and sends one datagram,
-/// so the kernel has traffic to trigger a handshake with.
-async fn provoke_handshake() {
+/// Assigns `10.233.0.2/32` on `sbwg-test` and adds a /32 route to the tunnel
+/// peer's inner address so probe datagrams trigger a WireGuard handshake.
+async fn setup_probe_route(cfg: &WgConfig) {
     let nl = Nl::connect().expect("netlink connect");
+    let h = nl.handle();
+    net::add_addresses(h, IFACE, &cfg.interface.addresses)
+        .await
+        .expect("add tunnel address");
     let idx = nl.require_link_index(IFACE).await.expect("get link");
+    assert_eq!(
+        net::ipv4_addresses(h, idx).await.expect("ipv4_addresses"),
+        vec![(Ipv4Addr::new(10, 233, 0, 2), 32)]
+    );
     let route = RouteMessageBuilder::<Ipv4Addr>::new()
         .destination_prefix(Ipv4Addr::new(10, 233, 0, 1), 32)
         .output_interface(idx)
         .build();
-    nl.handle()
-        .route()
+    h.route()
         .add(route)
         .replace()
         .execute()
         .await
         .expect("add route");
-
-    let sock = UdpSocket::bind("0.0.0.0:0").expect("bind udp");
-    let _ = sock.send_to(b"sb-handshake-probe", "10.233.0.1:9");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -79,11 +84,25 @@ async fn kernel_tunnel_handshakes_and_tears_down() {
     tunnel.up(&cfg).await.expect("first up");
     tunnel.up(&cfg).await.expect("second up must be idempotent");
     assert!(link_exists().await, "link {IFACE} should exist after up");
+    assert_eq!(
+        tunnel.fwmark().await.expect("fwmark after up"),
+        Some(WG_FWMARK),
+        "kernel WireGuard fwmark must be 0x{WG_FWMARK:x}"
+    );
 
-    provoke_handshake().await;
+    tunnel.reapply(&cfg).await.expect("reapply");
+    assert_eq!(
+        tunnel.fwmark().await.expect("fwmark after reapply"),
+        Some(WG_FWMARK),
+        "kernel WireGuard fwmark must remain 0x{WG_FWMARK:x} after reapply"
+    );
 
+    setup_probe_route(&cfg).await;
+
+    let sock = UdpSocket::bind("10.233.0.2:0").expect("bind probe udp");
     let mut handshake = None;
     for _ in 0..40 {
+        let _ = sock.send_to(b"sb-handshake-probe", "10.233.0.1:9");
         if let Some(t) = tunnel.last_handshake().await.expect("last_handshake") {
             handshake = Some(t);
             break;

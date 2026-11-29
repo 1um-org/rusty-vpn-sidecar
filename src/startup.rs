@@ -135,19 +135,21 @@ impl Backend<'_> {
             Backend::Real(s) => s.validate_net(cfg, env).await,
             #[cfg(test)]
             Backend::Fake(s) => {
-                let _ = (cfg, env);
+                let _ = cfg;
+                s.validate_env = Some(env.clone());
                 s.step("validate_net")
             }
         }
     }
 
-    async fn firewall(&mut self, cfg: &WgConfig) -> Result<(), String> {
+    async fn firewall(&mut self, cfg: &WgConfig, env: &SidecarEnv) -> Result<(), String> {
         match self {
             #[cfg(target_os = "linux")]
-            Backend::Real(s) => s.firewall(cfg).await,
+            Backend::Real(s) => s.firewall(cfg, env).await,
             #[cfg(test)]
             Backend::Fake(s) => {
                 let _ = cfg;
+                s.firewall_env = Some(env.clone());
                 s.step("firewall")
             }
         }
@@ -208,10 +210,11 @@ pub async fn startup(steps: &mut LinuxSteps, log: &mut dyn FnMut(&str)) -> Resul
 async fn apply_and_setup(
     steps: &mut Backend<'_>,
     cfg: &WgConfig,
+    env: &SidecarEnv,
     log: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
     log("apply firewall");
-    steps.firewall(cfg).await?;
+    steps.firewall(cfg, env).await?;
 
     log("tunnel up");
     steps.tunnel_up(cfg).await?;
@@ -257,7 +260,7 @@ async fn run_startup(
         return Err(fail(log, e));
     }
 
-    match apply_and_setup(&mut steps, &cfg, log).await {
+    match apply_and_setup(&mut steps, &cfg, &env, log).await {
         Ok(()) => {
             log("startup complete");
             Ok(cfg)
@@ -276,12 +279,37 @@ async fn run_startup(
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn validate_outer_iface_name(name: &str, context: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.len() > 15
+        || name == "lo"
+        || name == "wg0"
+        || !name.bytes().all(|b| b.is_ascii_graphic() && b != b'/')
+    {
+        return Err(format!("{context} is invalid"));
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn validate_outer_addrs(addrs: &[(std::net::Ipv4Addr, u8)]) -> Result<(), String> {
+    if addrs.is_empty() {
+        return Err(crate::net::NetError::NoOuterAddresses.to_string());
+    }
+    for &(_, prefix) in addrs {
+        if !(1..=32).contains(&prefix) {
+            return Err(crate::net::NetError::InvalidPrefix(prefix).to_string());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 struct ValidatedOuter {
     gw: crate::net::Gateway,
     iface: String,
-    src: std::net::Ipv4Addr,
-    prefix: u8,
+    addrs: Vec<(std::net::Ipv4Addr, u8)>,
 }
 
 /// The real steps, driven over netlink and the kernel firewall API.
@@ -327,56 +355,48 @@ impl LinuxSteps {
         SidecarEnv::from_env().map_err(|e| e.to_string())
     }
 
-    async fn validate_net(&mut self, _cfg: &WgConfig, env: &SidecarEnv) -> Result<(), String> {
+    async fn validate_net(&mut self, cfg: &WgConfig, env: &SidecarEnv) -> Result<(), String> {
+        let std::net::SocketAddr::V4(_) = cfg.peer.endpoint else {
+            return Err("endpoint must be IPv4".to_string());
+        };
         let nl = crate::net::Nl::connect().map_err(|e| e.to_string())?;
         let h = nl.handle();
-        let gw = crate::net::default_gateway_v4(h)
-            .await
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "no IPv4 default gateway".to_string())?;
-        let iface = match env.outer_iface.as_deref() {
+        let (iface, gw) = match env.outer_iface.as_deref() {
             Some(requested) => {
+                validate_outer_iface_name(requested, "OUTER_IFACE")?;
                 let idx = nl
                     .require_link_index(requested)
                     .await
                     .map_err(|e| e.to_string())?;
-                if idx != gw.oif {
-                    return Err(
-                        "OUTER_IFACE does not match IPv4 default gateway interface".to_string()
-                    );
-                }
-                requested.to_string()
+                let gw = crate::net::default_gateway_v4_on(h, Some(idx))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("no IPv4 default gateway on {requested}"))?;
+                (requested.to_string(), gw)
             }
             None => {
+                let gw = crate::net::default_gateway_v4(h)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "no IPv4 default gateway".to_string())?;
                 let name = nl
                     .link_name_by_index(gw.oif)
                     .await
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| "default gateway interface not found".to_string())?;
-                if name.is_empty() || name == "lo" || name == "wg0" {
-                    return Err("default gateway interface is invalid".to_string());
-                }
-                name
+                validate_outer_iface_name(&name, "default gateway interface")?;
+                (name, gw)
             }
         };
         let addrs = crate::net::ipv4_addresses(h, gw.oif)
             .await
             .map_err(|e| e.to_string())?;
-        let &(src, prefix) = addrs
-            .iter()
-            .find(|&&(a, p)| crate::net::on_link(gw.addr, &[(a, p)]))
-            .or(addrs.first())
-            .ok_or_else(|| "no IPv4 address on outer interface".to_string())?;
-        self.outer = Some(ValidatedOuter {
-            gw,
-            iface,
-            src,
-            prefix,
-        });
+        validate_outer_addrs(&addrs)?;
+        self.outer = Some(ValidatedOuter { gw, iface, addrs });
         Ok(())
     }
 
-    async fn firewall(&mut self, cfg: &WgConfig) -> Result<(), String> {
+    async fn firewall(&mut self, cfg: &WgConfig, env: &SidecarEnv) -> Result<(), String> {
         let outer = self
             .outer
             .as_ref()
@@ -384,14 +404,13 @@ impl LinuxSteps {
         let std::net::SocketAddr::V4(endpoint) = cfg.peer.endpoint else {
             return Err("endpoint must be IPv4".to_string());
         };
-        let env = SidecarEnv::default();
         let fw_cfg = crate::firewall::RuntimeFirewallConfig {
             outer_iface: outer.iface.clone(),
             endpoint_ip: *endpoint.ip(),
             endpoint_port: endpoint.port(),
-            wg_fwmark: 0xca6c,
-            rpc_ports: env.rpc_ports,
-            rpc_allow_cidrs: env.rpc_allow_cidrs,
+            wg_fwmark: crate::tunnel::kernel::WG_FWMARK,
+            rpc_ports: env.rpc_ports.clone(),
+            rpc_allow_cidrs: env.rpc_allow_cidrs.clone(),
             forwarded_port: None,
         };
         crate::firewall::apply_runtime(&fw_cfg).map_err(|e| e.to_string())
@@ -420,12 +439,11 @@ impl LinuxSteps {
         let next_hop = crate::net::add_endpoint_route(h, *endpoint.ip(), &outer.gw)
             .await
             .map_err(|e| e.to_string())?;
-        // Reply rule before set_default_route, so no reply from outer iface can
-        // follow a wg0 default.
-        crate::net::add_reply_rule(
+        // Reply rules before apply_tunnel_routing, so no reply from any outer
+        // interface address can match WG_TABLE (`wg0` / `blackhole`).
+        crate::net::add_reply_rules(
             h,
-            outer.src,
-            outer.prefix,
+            &outer.addrs,
             &outer.gw,
             crate::net::REPLY_TABLE,
             crate::net::REPLY_RULE_PRIORITY,
@@ -438,7 +456,7 @@ impl LinuxSteps {
         crate::net::add_addresses(h, "wg0", &cfg.interface.addresses)
             .await
             .map_err(|e| e.to_string())?;
-        crate::net::set_default_route(h, "wg0")
+        crate::net::apply_tunnel_routing(h, "wg0", crate::tunnel::kernel::WG_FWMARK)
             .await
             .map_err(|e| e.to_string())?;
         crate::net::write_resolver(Path::new("/etc/resolv.conf"), &cfg.interface.dns)
@@ -477,6 +495,8 @@ mod tests {
         fail: Option<&'static str>,
         pub(super) text: String,
         pub(super) env_pairs: Vec<(&'static str, &'static str)>,
+        pub(super) validate_env: Option<SidecarEnv>,
+        pub(super) firewall_env: Option<SidecarEnv>,
     }
 
     impl Fake {
@@ -544,6 +564,76 @@ mod tests {
                 "startup complete",
             ]
         );
+        assert_eq!(steps.validate_env, Some(SidecarEnv::default()));
+        assert_eq!(steps.firewall_env, Some(SidecarEnv::default()));
+    }
+
+    #[tokio::test]
+    async fn custom_env_propagates_to_validate_net_and_firewall() {
+        let mut steps = Fake {
+            env_pairs: vec![
+                ("RPC_PORTS", "9091,8080"),
+                ("RPC_ALLOW_CIDR", "192.168.50.0/24"),
+                ("OUTER_IFACE", "ens5"),
+            ],
+            ..Fake::good()
+        };
+        let (res, _logs) = run(&mut steps).await;
+        assert!(res.is_ok(), "{res:?}");
+        let expected = SidecarEnv {
+            rpc_ports: vec![9091, 8080],
+            rpc_allow_cidrs: vec![crate::env::Ipv4Cidr {
+                addr: std::net::Ipv4Addr::new(192, 168, 50, 0),
+                prefix: 24,
+            }],
+            outer_iface: Some("ens5".to_string()),
+        };
+        assert_eq!(steps.validate_env.as_ref(), Some(&expected));
+        assert_eq!(steps.firewall_env.as_ref(), Some(&expected));
+    }
+
+    #[tokio::test]
+    async fn firewall_failure_rolls_back_wg0_and_restores_drop_all() {
+        let mut steps = Fake::failing("firewall");
+        let (res, logs) = run(&mut steps).await;
+        assert_eq!(res.unwrap_err(), "firewall failed");
+        assert_eq!(
+            steps.calls,
+            vec![
+                "drop_all",
+                "read",
+                "env",
+                "validate_net",
+                "firewall",
+                "tunnel_down",
+                "drop_all",
+            ]
+        );
+        assert!(logs.iter().any(|l| l.contains("rollback")));
+        assert!(!logs.iter().any(|l| l == "startup complete"));
+    }
+
+    #[test]
+    fn validate_outer_iface_and_addrs_reject_invalid_inputs() {
+        for bad in ["", "lo", "wg0", "too_long_iface_name", "en/0", "en 0"] {
+            assert!(validate_outer_iface_name(bad, "OUTER_IFACE").is_err(), "{bad}");
+        }
+        for good in ["ens5", "enp1s0", "wan0"] {
+            assert!(validate_outer_iface_name(good, "OUTER_IFACE").is_ok(), "{good}");
+        }
+
+        assert!(validate_outer_addrs(&[]).is_err());
+        assert!(validate_outer_addrs(&[(std::net::Ipv4Addr::new(10, 0, 0, 2), 0)]).is_err());
+        assert!(validate_outer_addrs(&[
+            (std::net::Ipv4Addr::new(10, 0, 0, 2), 24),
+            (std::net::Ipv4Addr::new(10, 0, 0, 3), 33),
+        ])
+        .is_err());
+        assert!(validate_outer_addrs(&[
+            (std::net::Ipv4Addr::new(10, 0, 0, 2), 24),
+            (std::net::Ipv4Addr::new(10, 0, 0, 3), 32),
+        ])
+        .is_ok());
     }
 
     #[tokio::test]

@@ -196,7 +196,9 @@ async fn recreate_tunnel(
         *nl = None;
         return Err(e.to_string());
     }
-    if let Err(e) = crate::net::set_default_route(h, "wg0").await {
+    if let Err(e) =
+        crate::net::apply_tunnel_routing(h, "wg0", crate::tunnel::kernel::WG_FWMARK).await
+    {
         *nl = None;
         return Err(e.to_string());
     }
