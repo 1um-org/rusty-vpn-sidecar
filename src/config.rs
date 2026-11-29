@@ -122,7 +122,10 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 fn err(line: usize, message: impl Into<String>) -> ConfigError {
-    ConfigError { line, message: message.into() }
+    ConfigError {
+        line,
+        message: message.into(),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -175,7 +178,10 @@ pub fn parse(text: &str) -> Result<WgConfig, ConfigError> {
                 if interface.is_some() {
                     return Err(err(line_no, "duplicate [Interface] section"));
                 }
-                interface = Some(RawInterface { header_line: line_no, ..Default::default() });
+                interface = Some(RawInterface {
+                    header_line: line_no,
+                    ..Default::default()
+                });
                 section = Some(Section::Interface);
             } else if name.eq_ignore_ascii_case("Peer") {
                 if peer.is_some() {
@@ -184,7 +190,10 @@ pub fn parse(text: &str) -> Result<WgConfig, ConfigError> {
                         "more than one [Peer] section; exactly one is required",
                     ));
                 }
-                peer = Some(RawPeer { header_line: line_no, ..Default::default() });
+                peer = Some(RawPeer {
+                    header_line: line_no,
+                    ..Default::default()
+                });
                 section = Some(Section::Peer);
             } else {
                 return Err(err(line_no, format!("unknown section [{name}]")));
@@ -200,7 +209,10 @@ pub fn parse(text: &str) -> Result<WgConfig, ConfigError> {
         let value = value.trim();
 
         let Some(sec) = section else {
-            return Err(err(line_no, format!("key {key} appears before any section")));
+            return Err(err(
+                line_no,
+                format!("key {key} appears before any section"),
+            ));
         };
         let lkey = key.to_ascii_lowercase();
         if !seen_keys.insert(lkey.clone()) {
@@ -227,9 +239,9 @@ pub fn parse(text: &str) -> Result<WgConfig, ConfigError> {
                         let items = split_list(line_no, "DNS", value)?;
                         let mut out = Vec::with_capacity(items.len());
                         for item in items {
-                            let ip = item.parse::<IpAddr>().map_err(|_| {
-                                err(line_no, "DNS entry is not a valid IP address")
-                            })?;
+                            let ip = item
+                                .parse::<IpAddr>()
+                                .map_err(|_| err(line_no, "DNS entry is not a valid IP address"))?;
                             out.push(ip);
                         }
                         validate_dns(line_no, &out)?;
@@ -399,10 +411,7 @@ fn validate_endpoint(line: usize, endpoint: SocketAddr) -> Result<(), ConfigErro
 
 fn validate_allowed_ips(line: usize, allowed_ips: &[IpCidr]) -> Result<(), ConfigError> {
     if !allowed_ips.iter().any(|c| c.addr.is_ipv4()) {
-        return Err(err(
-            line,
-            "AllowedIPs must contain at least one IPv4 CIDR",
-        ));
+        return Err(err(line, "AllowedIPs must contain at least one IPv4 CIDR"));
     }
     Ok(())
 }
@@ -496,7 +505,10 @@ mod tests {
     #[test]
     fn parse_key_str_validates_base64_length_and_nonzero_without_echoing_input() {
         let valid_b64 = STANDARD.encode([7u8; 32]);
-        assert_eq!(parse_key_str("server_key", &valid_b64).unwrap().0, [7u8; 32]);
+        assert_eq!(
+            parse_key_str("server_key", &valid_b64).unwrap().0,
+            [7u8; 32]
+        );
 
         let zero_b64 = STANDARD.encode([0u8; 32]);
         assert!(parse_key_str("server_key", &zero_b64).is_err());

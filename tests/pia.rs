@@ -139,10 +139,7 @@ struct EnvGuard {
 
 impl EnvGuard {
     fn capture() -> Self {
-        let saved = ENV_KEYS
-            .iter()
-            .map(|&k| (k, std::env::var_os(k)))
-            .collect();
+        let saved = ENV_KEYS.iter().map(|&k| (k, std::env::var_os(k))).collect();
         for &k in ENV_KEYS {
             std::env::remove_var(k);
         }
@@ -269,7 +266,9 @@ fn parse_query_params(target: &str) -> (&str, HashMap<String, String>) {
     (path, map)
 }
 
-async fn read_http_head<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<String> {
+async fn read_http_head<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+) -> std::io::Result<String> {
     let mut raw = Vec::new();
     let mut buf = [0u8; 2048];
     loop {
@@ -340,10 +339,7 @@ fn open_current_thread_netns() -> OwnedFd {
     unsafe { OwnedFd::from_raw_fd(std::os::fd::IntoRawFd::into_raw_fd(file)) }
 }
 
-fn configure_wg_srv(
-    srv_priv: &[u8; 32],
-    client_pub: Option<&[u8; 32]>,
-) -> Result<(), String> {
+fn configure_wg_srv(srv_priv: &[u8; 32], client_pub: Option<&[u8; 32]>) -> Result<(), String> {
     let mut device = SetDevice::from_ifname(WG_SRV_IFACE)
         .flags(vec![WgDeviceF::ReplacePeers])
         .private_key(srv_priv)
@@ -1097,7 +1093,10 @@ async fn fake_pia_tls_bootstrap_pf_lifecycle_and_fail_closed_e2e() {
         let err = startup(&mut steps, &mut log)
             .await
             .expect_err("wrong CA cert must fail startup");
-        assert!(err.contains("TLS") || err.contains("tls") || err.contains("Certificate"), "{err}");
+        assert!(
+            err.contains("TLS") || err.contains("tls") || err.contains("Certificate"),
+            "{err}"
+        );
         assert_eq!(table_listing(), expected_drop_all_ruleset());
         assert_eq!(main_nl.link_index("wg0").await.unwrap(), None);
         assert!(steps.take_pf_config().is_none());
@@ -1167,7 +1166,10 @@ async fn fake_pia_tls_bootstrap_pf_lifecycle_and_fail_closed_e2e() {
     };
     let rt_tbl = table_listing();
     assert_eq!(rt_tbl, expected_runtime_ruleset(&base_fw_cfg));
-    assert!(!rt_tbl.contains(&META_IP.to_string()), "bootstrap IP leaked into runtime");
+    assert!(
+        !rt_tbl.contains(&META_IP.to_string()),
+        "bootstrap IP leaked into runtime"
+    );
 
     let tunnel = KernelTunnel::new("wg0");
     assert_eq!(tunnel.fwmark().await.unwrap(), Some(WG_FWMARK));
@@ -1186,7 +1188,9 @@ async fn fake_pia_tls_bootstrap_pf_lifecycle_and_fail_closed_e2e() {
 
     let wg0_idx = main_nl.require_link_index("wg0").await.unwrap();
     assert_eq!(
-        net::ipv4_addresses(main_nl.handle(), wg0_idx).await.unwrap(),
+        net::ipv4_addresses(main_nl.handle(), wg0_idx)
+            .await
+            .unwrap(),
         vec![(PEER_TUN_IP, 32)]
     );
     assert_eq!(
@@ -1265,11 +1269,15 @@ async fn fake_pia_tls_bootstrap_pf_lifecycle_and_fail_closed_e2e() {
 
         // Inbound TCP & UDP to P1 over wg0 succeed; inbound TCP to 9091 over wg0 is BLOCKED.
         assert_eq!(
-            probe_tcp(&peer.probe_tx, PF_PORT_1).await.expect("TCP P1 open"),
+            probe_tcp(&peer.probe_tx, PF_PORT_1)
+                .await
+                .expect("TCP P1 open"),
             b"ping-tcp"
         );
         assert_eq!(
-            probe_udp(&peer.probe_tx, PF_PORT_1).await.expect("UDP P1 open"),
+            probe_udp(&peer.probe_tx, PF_PORT_1)
+                .await
+                .expect("UDP P1 open"),
             b"ping-udp"
         );
         assert!(
@@ -1289,7 +1297,10 @@ async fn fake_pia_tls_bootstrap_pf_lifecycle_and_fail_closed_e2e() {
         }
         {
             let st = peer.pf_state.lock().unwrap();
-            assert_eq!(st.get_sig_count, 1, "keepalive must not re-fetch getSignature");
+            assert_eq!(
+                st.get_sig_count, 1,
+                "keepalive must not re-fetch getSignature"
+            );
             assert!(
                 keepalive_ready && st.bind_port_count >= 2,
                 "keepalive bindPort must run: {}",
@@ -1320,11 +1331,15 @@ async fn fake_pia_tls_bootstrap_pf_lifecycle_and_fail_closed_e2e() {
         let p1_udp_before = acc_p1_udp.load(Ordering::Relaxed);
 
         assert_eq!(
-            probe_tcp(&peer.probe_tx, PF_PORT_2).await.expect("TCP P2 open"),
+            probe_tcp(&peer.probe_tx, PF_PORT_2)
+                .await
+                .expect("TCP P2 open"),
             b"ping-tcp"
         );
         assert_eq!(
-            probe_udp(&peer.probe_tx, PF_PORT_2).await.expect("UDP P2 open"),
+            probe_udp(&peer.probe_tx, PF_PORT_2)
+                .await
+                .expect("UDP P2 open"),
             b"ping-udp"
         );
         assert!(

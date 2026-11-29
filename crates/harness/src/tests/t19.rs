@@ -45,17 +45,26 @@ fn run_dummy_wg0() -> Result<()> {
 fn check_dummy_wg0(compose: &Compose) -> Result<()> {
     compose.up("vpn", &["net-holder", "lan-client", "internet"])?;
     window::wait_pcap_ready(compose, "eth0.pcap")?;
-    docker::wait_for("pre-drop_all reachability to 10.231.0.30:8099", Duration::from_secs(15), || {
-        Ok(compose
-            .exec("net-holder", &["nc", "-z", "-w", "2", "10.231.0.30", "8099"])
-            .is_ok_and(|o| o.code == 0))
-    })?;
+    docker::wait_for(
+        "pre-drop_all reachability to 10.231.0.30:8099",
+        Duration::from_secs(15),
+        || {
+            Ok(compose
+                .exec(
+                    "net-holder",
+                    &["nc", "-z", "-w", "2", "10.231.0.30", "8099"],
+                )
+                .is_ok_and(|o| o.code == 0))
+        },
+    )?;
     let pcap_start = window::read_pcap(compose, "eth0.pcap")?.len();
 
     compose.up("vpn", &["vpn"])?;
-    docker::wait_for("vpn to exit on unusable wg0", Duration::from_secs(60), || {
-        Ok(!compose.state("vpn")?.running)
-    })?;
+    docker::wait_for(
+        "vpn to exit on unusable wg0",
+        Duration::from_secs(60),
+        || Ok(!compose.state("vpn")?.running),
+    )?;
 
     let st = compose.state("vpn")?;
     if st.exit_code == 0 {
@@ -63,7 +72,10 @@ fn check_dummy_wg0(compose: &Compose) -> Result<()> {
     }
     let logs = compose.logs("vpn")?;
     if !logs.contains("WireGuard") && !logs.to_lowercase().contains("wireguard") {
-        return Err(format!("vpn logs did not mention WireGuard (exit {}):\n{logs}", st.exit_code));
+        return Err(format!(
+            "vpn logs did not mention WireGuard (exit {}):\n{logs}",
+            st.exit_code
+        ));
     }
 
     let wg_check = compose.exec("net-holder", &["ip", "link", "show", "wg0"])?;
@@ -73,7 +85,10 @@ fn check_dummy_wg0(compose: &Compose) -> Result<()> {
     let nft = window::nft_list(compose, "net-holder")?;
     window::assert_drop_all_ruleset(&nft)?;
 
-    let blocked_lan = compose.exec("net-holder", &["nc", "-z", "-w", "2", "10.231.0.30", "8099"])?;
+    let blocked_lan = compose.exec(
+        "net-holder",
+        &["nc", "-z", "-w", "2", "10.231.0.30", "8099"],
+    )?;
     if blocked_lan.code == 0 {
         return Err("net-holder still reached 10.231.0.30:8099 under drop_all".to_string());
     }
@@ -103,14 +118,8 @@ fn run_nocap_vpn() -> Result<()> {
          \x20   depends_on:\n\
          \x20     nocap-holder:\n\
          \x20       condition: service_started\n";
-    let override_yaml = window::holder_override_yaml(
-        &compose,
-        "nocap-holder",
-        holder_cmd,
-        "",
-        false,
-        vpn_extra,
-    );
+    let override_yaml =
+        window::holder_override_yaml(&compose, "nocap-holder", holder_cmd, "", false, vpn_extra);
     window::set_override(&mut compose, &override_yaml)?;
     let res = check_nocap_vpn(&compose);
     compose.down();
@@ -119,9 +128,11 @@ fn run_nocap_vpn() -> Result<()> {
 
 fn check_nocap_vpn(compose: &Compose) -> Result<()> {
     compose.up("vpn", &["nocap-holder", "vpn"])?;
-    docker::wait_for("capless vpn to exit non-zero", Duration::from_secs(30), || {
-        Ok(!compose.state("vpn")?.running)
-    })?;
+    docker::wait_for(
+        "capless vpn to exit non-zero",
+        Duration::from_secs(30),
+        || Ok(!compose.state("vpn")?.running),
+    )?;
     let st = compose.state("vpn")?;
     if st.exit_code == 0 {
         return Err("capless vpn unexpectedly exited 0".to_string());
@@ -131,13 +142,25 @@ fn check_nocap_vpn(compose: &Compose) -> Result<()> {
         return Err("capless vpn logged `startup complete`".to_string());
     }
     let lc = logs.to_lowercase();
-    if !lc.contains("eperm") && !lc.contains("operation not permitted") && !lc.contains("firewall") && !lc.contains("netlink") {
-        return Err(format!("capless vpn logs missing netfilter/permission error:\n{logs}"));
+    if !lc.contains("eperm")
+        && !lc.contains("operation not permitted")
+        && !lc.contains("firewall")
+        && !lc.contains("netlink")
+    {
+        return Err(format!(
+            "capless vpn logs missing netfilter/permission error:\n{logs}"
+        ));
     }
 
-    let nft_probe = compose.exec("nocap-holder", &["nft", "list", "table", "inet", "vpn_sidecar"])?;
+    let nft_probe = compose.exec(
+        "nocap-holder",
+        &["nft", "list", "table", "inet", "vpn_sidecar"],
+    )?;
     if nft_probe.code == 0 {
-        return Err(format!("capless vpn unexpectedly created vpn_sidecar nft table:\n{}", nft_probe.stdout));
+        return Err(format!(
+            "capless vpn unexpectedly created vpn_sidecar nft table:\n{}",
+            nft_probe.stdout
+        ));
     }
 
     let mac = window::mac_from_svc(compose, "nocap-holder")?;
@@ -148,6 +171,9 @@ fn check_nocap_vpn(compose: &Compose) -> Result<()> {
         0,
         "capless vpn leaked non-ARP packets",
     )?;
-    log(&format!("T19 (no NET_ADMIN): vpn exited {} immediately with 0 leaked traffic", st.exit_code));
+    log(&format!(
+        "T19 (no NET_ADMIN): vpn exited {} immediately with 0 leaked traffic",
+        st.exit_code
+    ));
     Ok(())
 }

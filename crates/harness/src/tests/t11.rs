@@ -44,6 +44,7 @@ fn check_readme(root: &Path) -> Result<()> {
         .iter()
         .find(|p| p.is_file())
         .ok_or_else(|| "README.md not found (looked in repo root)".to_string())?;
-    let text = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     boundary::check_readme(&text)
 }

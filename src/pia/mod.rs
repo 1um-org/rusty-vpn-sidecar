@@ -204,7 +204,8 @@ fn build_add_key_path(token: &str, pubkey_b64: &str) -> Zeroizing<String> {
     const ADD_KEY_PUBKEY_PARAM: &str = "&pubkey=";
     let pct_token = http::percent_encode_query(token);
     let pct_pubkey = http::percent_encode_query(pubkey_b64);
-    let total = ADD_KEY_PREFIX.len() + pct_token.len() + ADD_KEY_PUBKEY_PARAM.len() + pct_pubkey.len();
+    let total =
+        ADD_KEY_PREFIX.len() + pct_token.len() + ADD_KEY_PUBKEY_PARAM.len() + pct_pubkey.len();
     let mut path_and_query = Zeroizing::new(String::with_capacity(total));
     path_and_query.push_str(ADD_KEY_PREFIX);
     path_and_query.push_str(&pct_token);
@@ -450,7 +451,10 @@ mod tests {
         );
         let (cfg_dns, _) =
             parse_add_key_response(&env_dns, priv_k.clone(), json_no_dns.as_bytes()).unwrap();
-        assert_eq!(cfg_dns.interface.dns, vec![IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9))]);
+        assert_eq!(
+            cfg_dns.interface.dns,
+            vec![IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9))]
+        );
 
         // Reject invalid status / port / zero key / bad base64 / wrong key len / disallowed IPs / missing DNS
         let zero_key = STANDARD.encode([0u8; 32]);
@@ -546,10 +550,7 @@ mod tests {
             assert!(req.contains("GET /authv3/generateToken HTTP/1.1"));
             assert!(req.contains("Authorization: Basic dTE6cDE="));
             let body = br#"{"token":"tok+1/2="}"#;
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
-                body.len()
-            );
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
             tls.write_all(resp.as_bytes()).await.unwrap();
             tls.write_all(body).await.unwrap();
             tls.shutdown().await.unwrap();
@@ -565,10 +566,7 @@ mod tests {
             let body = format!(
                 r#"{{"status":"OK","server_ip":"203.0.113.99","server_key":"{wg_server_pub}","server_port":1337,"peer_ip":"10.20.30.40","server_vip":"10.20.30.1","dns_servers":["10.0.0.242"]}}"#
             );
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
-                body.len()
-            );
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
             tls.write_all(resp.as_bytes()).await.unwrap();
             tls.write_all(body.as_bytes()).await.unwrap();
             tls.shutdown().await.unwrap();

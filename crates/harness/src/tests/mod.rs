@@ -30,25 +30,105 @@ pub struct TestDef {
 
 pub fn all() -> Vec<TestDef> {
     vec![
-        TestDef { id: "T1", name: "tunnel up", run: t1::run },
-        TestDef { id: "T2", name: "tunnel killed mid-transfer", run: t2::run },
-        TestDef { id: "T3", name: "tunnel restored", run: t3::run },
-        TestDef { id: "T4", name: "sidecar process killed", run: t4::run },
-        TestDef { id: "T5", name: "sidecar container removed", run: t5::run },
-        TestDef { id: "T6", name: "DNS and IPv6", run: t6::run },
-        TestDef { id: "T7", name: "web UI", run: t7::run },
-        TestDef { id: "T8", name: "no-VPN profile", run: t8::run },
-        TestDef { id: "T9", name: "no kernel WireGuard", run: t9::run },
-        TestDef { id: "T10", name: "footprint", run: t10::run },
-        TestDef { id: "T11", name: "Rust boundary", run: t11::run },
-        TestDef { id: "T12", name: "Web UI from another subnet", run: t12::run },
-        TestDef { id: "T13", name: "wg0 -> 9091 blocked", run: t13::run },
-        TestDef { id: "T14", name: "disallowed source -> 9091 blocked", run: t14::run },
-        TestDef { id: "T15", name: "non-WG UDP to endpoint blocked", run: t15::run },
-        TestDef { id: "T16", name: "IPv6, forward, and invalid-state blocked", run: t16::run },
-        TestDef { id: "T17", name: "partial-startup error keeps drop_all", run: t17::run },
-        TestDef { id: "T18", name: "Fake-PIA TLS bootstrap and port forwarding", run: t18::run },
-        TestDef { id: "T19", name: "containerized missing WireGuard check", run: t19::run },
-        TestDef { id: "T20", name: "container hardening verification", run: t20::run },
+        TestDef {
+            id: "T1",
+            name: "tunnel up",
+            run: t1::run,
+        },
+        TestDef {
+            id: "T2",
+            name: "tunnel killed mid-transfer",
+            run: t2::run,
+        },
+        TestDef {
+            id: "T3",
+            name: "tunnel restored",
+            run: t3::run,
+        },
+        TestDef {
+            id: "T4",
+            name: "sidecar process killed",
+            run: t4::run,
+        },
+        TestDef {
+            id: "T5",
+            name: "sidecar container removed",
+            run: t5::run,
+        },
+        TestDef {
+            id: "T6",
+            name: "DNS and IPv6",
+            run: t6::run,
+        },
+        TestDef {
+            id: "T7",
+            name: "web UI",
+            run: t7::run,
+        },
+        TestDef {
+            id: "T8",
+            name: "no-VPN profile",
+            run: t8::run,
+        },
+        TestDef {
+            id: "T9",
+            name: "no kernel WireGuard",
+            run: t9::run,
+        },
+        TestDef {
+            id: "T10",
+            name: "footprint",
+            run: t10::run,
+        },
+        TestDef {
+            id: "T11",
+            name: "Rust boundary",
+            run: t11::run,
+        },
+        TestDef {
+            id: "T12",
+            name: "Web UI from another subnet",
+            run: t12::run,
+        },
+        TestDef {
+            id: "T13",
+            name: "wg0 -> 9091 blocked",
+            run: t13::run,
+        },
+        TestDef {
+            id: "T14",
+            name: "disallowed source -> 9091 blocked",
+            run: t14::run,
+        },
+        TestDef {
+            id: "T15",
+            name: "non-WG UDP to endpoint blocked",
+            run: t15::run,
+        },
+        TestDef {
+            id: "T16",
+            name: "IPv6, forward, and invalid-state blocked",
+            run: t16::run,
+        },
+        TestDef {
+            id: "T17",
+            name: "partial-startup error keeps drop_all",
+            run: t17::run,
+        },
+        TestDef {
+            id: "T18",
+            name: "Fake-PIA TLS bootstrap and port forwarding",
+            run: t18::run,
+        },
+        TestDef {
+            id: "T19",
+            name: "containerized missing WireGuard check",
+            run: t19::run,
+        },
+        TestDef {
+            id: "T20",
+            name: "container hardening verification",
+            run: t20::run,
+        },
     ]
 }

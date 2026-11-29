@@ -61,12 +61,20 @@ fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a s
 
 impl<'a> Rpc<'a> {
     pub fn new(compose: &'a Compose, host: &str) -> Rpc<'a> {
-        Rpc { compose, url: format!("http://{host}:9091/transmission/rpc"), via: LAN_CLIENT }
+        Rpc {
+            compose,
+            url: format!("http://{host}:9091/transmission/rpc"),
+            via: LAN_CLIENT,
+        }
     }
 
     /// RPC over loopback from `capture` (sidecar namespace): adds no frame on eth0. Used for the T2/T3 stall baseline inside the leak window.
     pub fn loopback(compose: &'a Compose) -> Rpc<'a> {
-        Rpc { compose, url: "http://127.0.0.1:9091/transmission/rpc".to_string(), via: "capture" }
+        Rpc {
+            compose,
+            url: "http://127.0.0.1:9091/transmission/rpc".to_string(),
+            via: "capture",
+        }
     }
 
     /// One POST with the given session id header, run inside `self.via`.
@@ -106,7 +114,8 @@ impl<'a> Rpc<'a> {
         if status != 200 {
             return Err(format!("rpc {method}: HTTP {status}"));
         }
-        let v: Value = serde_json::from_str(&text).map_err(|e| format!("rpc {method}: bad JSON: {e}"))?;
+        let v: Value =
+            serde_json::from_str(&text).map_err(|e| format!("rpc {method}: bad JSON: {e}"))?;
         let result = v.get("result").and_then(Value::as_str).unwrap_or("");
         if result != "success" {
             return Err(format!("rpc {method}: result {result:?}"));
@@ -143,7 +152,10 @@ impl<'a> Rpc<'a> {
     /// torrent-add with base64 metainfo; returns the torrent id (added or duplicate).
     pub fn add_torrent(&self, metainfo: &[u8]) -> Result<i64> {
         let b64 = base64::engine::general_purpose::STANDARD.encode(metainfo);
-        let v = self.call("torrent-add", serde_json::json!({ "metainfo": b64, "paused": false }))?;
+        let v = self.call(
+            "torrent-add",
+            serde_json::json!({ "metainfo": b64, "paused": false }),
+        )?;
         for key in ["torrent-added", "torrent-duplicate"] {
             if let Some(id) = v.get(key).and_then(|t| t.get("id")).and_then(Value::as_i64) {
                 return Ok(id);
@@ -154,7 +166,9 @@ impl<'a> Rpc<'a> {
     /// session-set speed-limit-down (KiB/s), or disable the limit when None.
     pub fn limit_down(&self, kib: Option<u32>) -> Result<()> {
         let args = match kib {
-            Some(k) => serde_json::json!({ "speed-limit-down": k, "speed-limit-down-enabled": true }),
+            Some(k) => {
+                serde_json::json!({ "speed-limit-down": k, "speed-limit-down-enabled": true })
+            }
             None => serde_json::json!({ "speed-limit-down-enabled": false }),
         };
         self.call("session-set", args).map(|_| ())
@@ -213,7 +227,10 @@ mod tests {
         let raw = "HTTP/1.1 409 Conflict\r\nServer: x\r\nx-transmission-session-id: abc123\r\nContent-Length: 0\r\n\r\n";
         let (status, headers, body) = split_http_response(raw).unwrap();
         assert_eq!(status, 409);
-        assert_eq!(header_value(&headers, "X-Transmission-Session-Id"), Some("abc123"));
+        assert_eq!(
+            header_value(&headers, "X-Transmission-Session-Id"),
+            Some("abc123")
+        );
         assert_eq!(body, "");
     }
 
@@ -222,7 +239,10 @@ mod tests {
         let raw = "HTTP/1.1 200 OK\nContent-Type: application/json\n\n{\"result\":\"success\"}";
         let (status, headers, body) = split_http_response(raw).unwrap();
         assert_eq!(status, 200);
-        assert_eq!(header_value(&headers, "content-type"), Some("application/json"));
+        assert_eq!(
+            header_value(&headers, "content-type"),
+            Some("application/json")
+        );
         assert_eq!(body, "{\"result\":\"success\"}");
     }
 

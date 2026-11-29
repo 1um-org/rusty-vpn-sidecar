@@ -60,24 +60,32 @@ fn check(compose: &Compose) -> Result<()> {
 
     // Stop capture cleanly so eth0.pcap flushes, then verify forward window + zero IPv6 outbound frames.
     let mac = window::mac_from_svc(compose, "capture")?;
-    let endpoint: SocketAddrV4 = ENDPOINT.parse().map_err(|e| format!("bad endpoint {ENDPOINT}: {e}"))?;
+    let endpoint: SocketAddrV4 = ENDPOINT
+        .parse()
+        .map_err(|e| format!("bad endpoint {ENDPOINT}: {e}"))?;
     let pkts = window::stop_capture_and_read_pcap(compose, "capture", "eth0.pcap")?;
 
     if let Some(bad) = pkts
         .iter()
         .find(|p| p.src_mac() == mac && p.l3_ethertype() == Some(pcap::ETH_IPV6))
     {
-        return Err(format!("outbound IPv6 frame detected on eth0: {}", bad.summary()));
+        return Err(format!(
+            "outbound IPv6 frame detected on eth0: {}",
+            bad.summary()
+        ));
     }
 
     let fwd_slice = window::in_window(&pkts, fwd_window.0, fwd_window.1);
     let saw_inbound_probe = fwd_slice.iter().any(|p| {
         p.src_mac() != mac
-            && p.ipv4()
-                .is_some_and(|(_, src, dst, _)| src == LAN_CLIENT_IP && (dst == INET_ECHO_IP || dst == WG_SRV_IP))
+            && p.ipv4().is_some_and(|(_, src, dst, _)| {
+                src == LAN_CLIENT_IP && (dst == INET_ECHO_IP || dst == WG_SRV_IP)
+            })
     });
     if !saw_inbound_probe {
-        return Err("eth0.pcap did not capture inbound forwarding probes from 10.231.0.30".to_string());
+        return Err(
+            "eth0.pcap did not capture inbound forwarding probes from 10.231.0.30".to_string(),
+        );
     }
     let leaks = pcap::tunnel_leaks_except_arp(fwd_slice, mac, endpoint);
     if !leaks.is_empty() {
@@ -99,10 +107,14 @@ fn check_nft_baseline(compose: &Compose) -> Result<()> {
         ("output", window::chain_block(&nft, "output")?),
     ] {
         if !block.contains("ct state invalid drop") {
-            return Err(format!("{name} chain missing `ct state invalid drop`:\n{block}"));
+            return Err(format!(
+                "{name} chain missing `ct state invalid drop`:\n{block}"
+            ));
         }
         if !block.contains("meta nfproto ipv6 drop") {
-            return Err(format!("{name} chain missing `meta nfproto ipv6 drop`:\n{block}"));
+            return Err(format!(
+                "{name} chain missing `meta nfproto ipv6 drop`:\n{block}"
+            ));
         }
     }
     Ok(())
@@ -110,7 +122,9 @@ fn check_nft_baseline(compose: &Compose) -> Result<()> {
 
 fn check_forward_chain_strict(fwd_chain: &str) -> Result<()> {
     if fwd_chain.contains("accept") {
-        return Err(format!("forward chain must not contain any accept rules:\n{fwd_chain}"));
+        return Err(format!(
+            "forward chain must not contain any accept rules:\n{fwd_chain}"
+        ));
     }
     let lines: Vec<&str> = fwd_chain
         .lines()
@@ -125,7 +139,9 @@ fn check_forward_chain_strict(fwd_chain: &str) -> Result<()> {
         "}",
     ];
     if lines != expected {
-        return Err(format!("forward chain does not match strict drop-only baseline:\n{fwd_chain}"));
+        return Err(format!(
+            "forward chain does not match strict drop-only baseline:\n{fwd_chain}"
+        ));
     }
     Ok(())
 }
@@ -146,7 +162,10 @@ fn check_forward_blocked(compose: &Compose) -> Result<(usize, usize)> {
     );
     let cap = compose.exec("capture", &["sh", "-c", &wg0_cmd])?;
     if cap.code != 0 {
-        return Err(format!("start wg0 forward tcpdump failed: {}", cap.stderr.trim()));
+        return Err(format!(
+            "start wg0 forward tcpdump failed: {}",
+            cap.stderr.trim()
+        ));
     }
     docker::wait_for("t16-fwd-wg0.pcap created", Duration::from_secs(15), || {
         Ok(compose
@@ -158,7 +177,10 @@ fn check_forward_blocked(compose: &Compose) -> Result<(usize, usize)> {
     let eth0_start = window::read_pcap(compose, "eth0.pcap")?.len();
 
     for cidr in ["10.232.0.0/24", "10.233.0.0/24"] {
-        let out = compose.exec("lan-client", &["ip", "route", "add", cidr, "via", "10.231.0.10"])?;
+        let out = compose.exec(
+            "lan-client",
+            &["ip", "route", "add", cidr, "via", "10.231.0.10"],
+        )?;
         if out.code != 0 {
             return Err(format!("ip route add {cidr} failed: {}", out.stderr.trim()));
         }
@@ -178,7 +200,10 @@ fn check_forward_blocked(compose: &Compose) -> Result<(usize, usize)> {
     // Positive control on wg0 tcpdump before stopping it: sidecar's own echo traffic enters wg0.
     let ctrl = compose.exec("capture", &["curl", "-s", "--max-time", "5", ECHO_URL])?;
     if ctrl.code != 0 {
-        return Err(format!("wg0 positive-control echo failed: exit {}", ctrl.code));
+        return Err(format!(
+            "wg0 positive-control echo failed: exit {}",
+            ctrl.code
+        ));
     }
 
     let _ = compose.exec("capture", &["pkill", "-f", "t16-fwd-wg0"]);
@@ -190,7 +215,10 @@ fn check_forward_blocked(compose: &Compose) -> Result<(usize, usize)> {
         &["tcpdump", "-r", FWD_WG0_PCAP, "-n", "host", "10.231.0.30"],
     )?;
     if leaked.code != 0 {
-        return Err(format!("read {FWD_WG0_PCAP} failed: {}", leaked.stderr.trim()));
+        return Err(format!(
+            "read {FWD_WG0_PCAP} failed: {}",
+            leaked.stderr.trim()
+        ));
     }
     if leaked.stdout.lines().any(|l| !l.trim().is_empty()) {
         return Err(format!(
@@ -201,10 +229,21 @@ fn check_forward_blocked(compose: &Compose) -> Result<(usize, usize)> {
 
     let ctrl_wg0 = compose.exec(
         "capture",
-        &["tcpdump", "-r", FWD_WG0_PCAP, "-n", "dst", "host", "10.232.0.10"],
+        &[
+            "tcpdump",
+            "-r",
+            FWD_WG0_PCAP,
+            "-n",
+            "dst",
+            "host",
+            "10.232.0.10",
+        ],
     )?;
     if ctrl_wg0.code != 0 {
-        return Err(format!("read {FWD_WG0_PCAP} control failed: {}", ctrl_wg0.stderr.trim()));
+        return Err(format!(
+            "read {FWD_WG0_PCAP} control failed: {}",
+            ctrl_wg0.stderr.trim()
+        ));
     }
     if !ctrl_wg0.stdout.lines().any(|l| !l.trim().is_empty()) {
         return Err("t16-fwd-wg0.pcap did not capture positive-control wg0 traffic".to_string());
@@ -219,7 +258,10 @@ fn check_invalid_state_blocked(compose: &Compose) -> Result<()> {
     );
     let cap = compose.exec("capture", &["sh", "-c", &cmd])?;
     if cap.code != 0 {
-        return Err(format!("start t16-inv tcpdump failed: {}", cap.stderr.trim()));
+        return Err(format!(
+            "start t16-inv tcpdump failed: {}",
+            cap.stderr.trim()
+        ));
     }
     docker::wait_for("t16-inv.pcap created", Duration::from_secs(15), || {
         Ok(compose
@@ -244,10 +286,14 @@ fn check_invalid_state_blocked(compose: &Compose) -> Result<()> {
     }
 
     // Confirm the inbound FIN+ACK packet actually arrived on eth0 before positive control.
-    docker::wait_for("inbound FIN+ACK captured in t16-inv.pcap", Duration::from_secs(10), || {
-        let pkts = window::read_pcap(compose, "t16-inv.pcap")?;
-        Ok(pkts.iter().any(is_inbound_invalid_fin_ack))
-    })?;
+    docker::wait_for(
+        "inbound FIN+ACK captured in t16-inv.pcap",
+        Duration::from_secs(10),
+        || {
+            let pkts = window::read_pcap(compose, "t16-inv.pcap")?;
+            Ok(pkts.iter().any(is_inbound_invalid_fin_ack))
+        },
+    )?;
 
     // Positive control: normal curl proves tcpdump captures 10.231.0.10:9091 replies.
     window::assert_web_ui_ok(compose, "lan-client", RPC_URL)?;
@@ -286,7 +332,9 @@ fn check_invalid_state_blocked(compose: &Compose) -> Result<()> {
         return Err("t16-inv.pcap did not capture the inbound unsolicited TCP FIN+ACK".to_string());
     }
     if !saw_control_reply {
-        return Err("t16-inv.pcap did not capture positive-control reply from 10.231.0.10:9091".to_string());
+        return Err(
+            "t16-inv.pcap did not capture positive-control reply from 10.231.0.10:9091".to_string(),
+        );
     }
     log("T16: unsolicited TCP FIN+ACK arrived on eth0 and dropped silently by conntrack invalid rule");
     Ok(())
@@ -299,7 +347,11 @@ fn is_inbound_invalid_fin_ack(p: &pcap::Packet) -> bool {
     let Some((sport, dport, flags)) = pcap::tcp_header(l4) else {
         return false;
     };
-    src == LAN_CLIENT_IP && dst == SIDECAR_IP && sport == INV_SPORT && dport == 9091 && flags == 0x11
+    src == LAN_CLIENT_IP
+        && dst == SIDECAR_IP
+        && sport == INV_SPORT
+        && dport == 9091
+        && flags == 0x11
 }
 
 /// Builds a 20-byte TCP segment with FIN+ACK flags (0x11) and valid IPv4 pseudo-header checksum.

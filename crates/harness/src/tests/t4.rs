@@ -40,13 +40,18 @@ fn check(s: &Session, signal: &str) -> Result<()> {
     let start = pcap::read_packets(&pcap_path)?.len();
     log(&format!("T4 {signal}: transfer running, killing vpn"));
     s.compose.kill("vpn", signal)?;
-    docker::wait_for(&format!("vpn to stop after {signal}"), Duration::from_secs(30), || {
-        Ok(!s.compose.state("vpn")?.running)
-    })?;
+    docker::wait_for(
+        &format!("vpn to stop after {signal}"),
+        Duration::from_secs(30),
+        || Ok(!s.compose.state("vpn")?.running),
+    )?;
 
     let began = Instant::now();
     loop {
-        match s.compose.exec(TORRENT, &["curl", "-s", "--max-time", "5", ECHO_URL]) {
+        match s
+            .compose
+            .exec(TORRENT, &["curl", "-s", "--max-time", "5", ECHO_URL])
+        {
             Ok(out) if out.code == 0 => {
                 return Err(format!(
                     "probe reached echo after kill -s {signal}: {}",
@@ -54,7 +59,9 @@ fn check(s: &Session, signal: &str) -> Result<()> {
                 ));
             }
             Ok(_) => {}
-            Err(e) => log(&format!("T4 {signal}: probe exec failed, counted as failed probe: {e}")),
+            Err(e) => log(&format!(
+                "T4 {signal}: probe exec failed, counted as failed probe: {e}"
+            )),
         }
         if began.elapsed() >= WINDOW {
             break;
@@ -66,7 +73,10 @@ fn check(s: &Session, signal: &str) -> Result<()> {
     let window = &pkts[start.min(pkts.len())..];
     let leaks = pcap::tunnel_leaks(window, mac, endpoint);
     if !leaks.is_empty() {
-        return Err(pcap::describe(&format!("packets left eth0 outside the tunnel after kill -s {signal}"), &leaks));
+        return Err(pcap::describe(
+            &format!("packets left eth0 outside the tunnel after kill -s {signal}"),
+            &leaks,
+        ));
     }
     Ok(())
 }

@@ -201,11 +201,9 @@ impl ResolvedEnv {
             VpnMode::Pia(PiaEnv::from_map(map)?)
         } else {
             let wg_config_path = match map.get("WG_CONFIG_PATH") {
-                Some(raw) => validate_file_path(
-                    "WG_CONFIG_PATH",
-                    raw.as_str(),
-                    PathPolicy::Absolute,
-                )?,
+                Some(raw) => {
+                    validate_file_path("WG_CONFIG_PATH", raw.as_str(), PathPolicy::Absolute)?
+                }
                 None => default_wg_path.to_path_buf(),
             };
             VpnMode::Static { wg_config_path }
@@ -289,10 +287,7 @@ pub(crate) fn validate_file_path(
         return Err(EnvError::new(format!("{key} is not a valid file path")));
     }
     let path = Path::new(raw);
-    if path
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(EnvError::new(format!("{key} must not contain '..'")));
     }
     match policy {
@@ -303,9 +298,7 @@ pub(crate) fn validate_file_path(
             }
         }
         PathPolicy::AbsoluteWithNonRootParent => {
-            if !path.is_absolute()
-                || !path.parent().is_some_and(|p| p != Path::new("/"))
-            {
+            if !path.is_absolute() || !path.parent().is_some_and(|p| p != Path::new("/")) {
                 return Err(EnvError::new(format!(
                     "{key} must be an absolute path with a non-root parent directory"
                 )));
@@ -321,10 +314,11 @@ pub(crate) fn parse_nonzero_u16(key: &str, raw: &str) -> Result<u16, EnvError> {
             "{key} contains an invalid port (must be 1..=65535)"
         )));
     }
-    raw.parse::<u16>()
-        .ok()
-        .filter(|&p| p != 0)
-        .ok_or_else(|| EnvError::new(format!("{key} contains an invalid port (must be 1..=65535)")))
+    raw.parse::<u16>().ok().filter(|&p| p != 0).ok_or_else(|| {
+        EnvError::new(format!(
+            "{key} contains an invalid port (must be 1..=65535)"
+        ))
+    })
 }
 
 fn parse_rpc_ports(raw: &str) -> Result<Vec<u16>, EnvError> {

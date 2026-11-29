@@ -20,9 +20,7 @@ pub const WG_FWMARK: u32 = 0xca6c;
 /// no `wireguard` link kind is registered (module absent or cannot be loaded).
 fn classify_link_add_errno(errno: i32) -> TunnelError {
     match errno {
-        libc::EOPNOTSUPP | libc::EAFNOSUPPORT | libc::ENOENT => {
-            TunnelError::KernelWireGuardMissing
-        }
+        libc::EOPNOTSUPP | libc::EAFNOSUPPORT | libc::ENOENT => TunnelError::KernelWireGuardMissing,
         other => TunnelError::Netlink(format!(
             "link add wireguard failed: errno {other} ({})",
             std::io::Error::from_raw_os_error(other)
@@ -56,7 +54,9 @@ pub struct KernelTunnel {
 
 impl KernelTunnel {
     pub fn new(ifname: impl Into<String>) -> Self {
-        Self { ifname: ifname.into() }
+        Self {
+            ifname: ifname.into(),
+        }
     }
 
     /// Applies the WireGuard device config (private key, single peer) over
@@ -74,7 +74,12 @@ impl KernelTunnel {
         let nl = Nl::connect().map_err(net_err)?;
         let h = nl.handle();
 
-        match h.link().add(LinkWireguard::new(&self.ifname).build()).execute().await {
+        match h
+            .link()
+            .add(LinkWireguard::new(&self.ifname).build())
+            .execute()
+            .await
+        {
             Ok(()) => {}
             Err(e) => match errno_of(&e) {
                 Some(libc::EEXIST) => {}
@@ -87,7 +92,9 @@ impl KernelTunnel {
             .link_index(&self.ifname)
             .await
             .map_err(net_err)?
-            .ok_or_else(|| TunnelError::Netlink(format!("link {} not found after add", self.ifname)))?;
+            .ok_or_else(|| {
+                TunnelError::Netlink(format!("link {} not found after add", self.ifname))
+            })?;
 
         if let Some(mtu) = cfg.interface.mtu {
             h.link()
@@ -122,7 +129,12 @@ impl KernelTunnel {
     /// Returns whether the WireGuard interface exists and its latest handshake timestamp.
     pub async fn handshake_status(&self) -> Result<HandshakeStatus, TunnelError> {
         let nl = Nl::connect().map_err(net_err)?;
-        if nl.link_index(&self.ifname).await.map_err(net_err)?.is_none() {
+        if nl
+            .link_index(&self.ifname)
+            .await
+            .map_err(net_err)?
+            .is_none()
+        {
             return Ok(HandshakeStatus::Missing);
         }
         let ifname = self.ifname.clone();
@@ -133,7 +145,12 @@ impl KernelTunnel {
             Ok(Some(d)) => Ok(HandshakeStatus::At(UNIX_EPOCH + d)),
             Ok(None) => Ok(HandshakeStatus::Never),
             Err(e) => {
-                if nl.link_index(&self.ifname).await.map_err(net_err)?.is_none() {
+                if nl
+                    .link_index(&self.ifname)
+                    .await
+                    .map_err(net_err)?
+                    .is_none()
+                {
                     Ok(HandshakeStatus::Missing)
                 } else {
                     Err(e)

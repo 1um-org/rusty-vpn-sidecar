@@ -107,9 +107,17 @@ pub fn generate(keys_dir: &Path) -> Result<()> {
     ));
 
     write_file_checked(&keys_dir.join("client.key"), &client_key, 0o600)?;
-    write_file_checked(&keys_dir.join("client.pub"), &format!("{client_pub}\n"), 0o644)?;
+    write_file_checked(
+        &keys_dir.join("client.pub"),
+        &format!("{client_pub}\n"),
+        0o644,
+    )?;
     write_file_checked(&keys_dir.join("server.key"), &server_key, 0o600)?;
-    write_file_checked(&keys_dir.join("server.pub"), &format!("{server_pub}\n"), 0o644)?;
+    write_file_checked(
+        &keys_dir.join("server.pub"),
+        &format!("{server_pub}\n"),
+        0o644,
+    )?;
     write_file_checked(&keys_dir.join("server.conf"), &server_conf, 0o600)?;
     write_file_checked(&keys_dir.join("wg0.conf"), &wg0_conf, 0o600)?;
     Ok(())
@@ -136,11 +144,19 @@ mod tests {
         assert_eq!(dir_mode, 0o700);
 
         for secret in ["client.key", "server.key", "server.conf", "wg0.conf"] {
-            let mode = fs::metadata(keys_dir.join(secret)).unwrap().permissions().mode() & 0o777;
+            let mode = fs::metadata(keys_dir.join(secret))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
             assert_eq!(mode, 0o600, "{secret} mode");
         }
         for public in ["client.pub", "server.pub"] {
-            let mode = fs::metadata(keys_dir.join(public)).unwrap().permissions().mode() & 0o777;
+            let mode = fs::metadata(keys_dir.join(public))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
             assert_eq!(mode, 0o644, "{public} mode");
         }
 

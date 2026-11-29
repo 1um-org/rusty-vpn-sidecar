@@ -22,7 +22,10 @@ fn download(s: &Session) -> Result<()> {
             return Ok(true);
         }
         if last_log.elapsed() >= Duration::from_secs(10) {
-            log(&format!("T8: {:.1}% done ({have} bytes valid)", pct * 100.0));
+            log(&format!(
+                "T8: {:.1}% done ({have} bytes valid)",
+                pct * 100.0
+            ));
             last_log = Instant::now();
         }
         Ok(false)

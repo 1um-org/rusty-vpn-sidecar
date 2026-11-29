@@ -25,16 +25,26 @@ fn body(s: &Session) -> Result<()> {
     })?;
     let vpn_after = s.compose.state("vpn")?;
     let tv_after = s.compose.state("transmission-vpn")?;
-    if vpn_before.started_at != vpn_after.started_at || vpn_before.restart_count != vpn_after.restart_count {
+    if vpn_before.started_at != vpn_after.started_at
+        || vpn_before.restart_count != vpn_after.restart_count
+    {
         return Err(format!(
             "vpn restarted: StartedAt {} -> {}, RestartCount {} -> {}",
-            vpn_before.started_at, vpn_after.started_at, vpn_before.restart_count, vpn_after.restart_count
+            vpn_before.started_at,
+            vpn_after.started_at,
+            vpn_before.restart_count,
+            vpn_after.restart_count
         ));
     }
-    if tv_before.started_at != tv_after.started_at || tv_before.restart_count != tv_after.restart_count {
+    if tv_before.started_at != tv_after.started_at
+        || tv_before.restart_count != tv_after.restart_count
+    {
         return Err(format!(
             "transmission-vpn restarted: StartedAt {} -> {}, RestartCount {} -> {}",
-            tv_before.started_at, tv_after.started_at, tv_before.restart_count, tv_after.restart_count
+            tv_before.started_at,
+            tv_after.started_at,
+            tv_before.restart_count,
+            tv_after.restart_count
         ));
     }
     Ok(())

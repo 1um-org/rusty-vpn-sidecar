@@ -210,7 +210,10 @@ fn docker(args: &[&str]) -> Command {
 
 /// Runs a docker command with stdout discarded; true on success.
 fn docker_quiet(mut cmd: Command) -> bool {
-    cmd.stdout(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
+    cmd.stdout(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 fn main() -> ExitCode {
@@ -237,10 +240,22 @@ fn run(targets: &[String]) -> Result<bool, String> {
         .map_err(|e| format!("cannot resolve repo root: {e}"))?;
     let repo_s = repo.display().to_string();
 
-    if !docker_quiet(docker(&["build", "-q", "-t", HARNESS_IMAGE, &format!("{repo_s}/tests/harness/vpn-server")])) {
+    if !docker_quiet(docker(&[
+        "build",
+        "-q",
+        "-t",
+        HARNESS_IMAGE,
+        &format!("{repo_s}/tests/harness/vpn-server"),
+    ])) {
         return Err("docker build of harness-vpn-server failed".into());
     }
-    if !docker_quiet(docker(&["build", "-q", "-t", RUNNER_IMAGE, &format!("{repo_s}/crates/priv-runner")])) {
+    if !docker_quiet(docker(&[
+        "build",
+        "-q",
+        "-t",
+        RUNNER_IMAGE,
+        &format!("{repo_s}/crates/priv-runner"),
+    ])) {
         return Err("docker build of vpn-sidecar-priv-runner failed".into());
     }
 
@@ -254,17 +269,32 @@ fn run(targets: &[String]) -> Result<bool, String> {
     guard.keys = Some(keys);
     populate_ephemeral_keys(guard.keys.as_ref().expect("keys initialized"))?;
 
-    if !docker_quiet(docker(&["network", "create", "--subnet", "10.241.0.0/24", NET])) {
+    if !docker_quiet(docker(&[
+        "network",
+        "create",
+        "--subnet",
+        "10.241.0.0/24",
+        NET,
+    ])) {
         return Err(format!("docker network create {NET} failed"));
     }
 
     let peer_conf = format!("{server_conf_s}:/etc/wireguard/wg0.conf:ro");
     if !docker_quiet(docker(&[
-        "run", "-d", "--name", PEER,
-        "--cap-add", "NET_ADMIN",
-        "--sysctl", "net.ipv4.ip_forward=1",
-        "--network", NET, "--ip", PEER_IP,
-        "-v", &peer_conf,
+        "run",
+        "-d",
+        "--name",
+        PEER,
+        "--cap-add",
+        "NET_ADMIN",
+        "--sysctl",
+        "net.ipv4.ip_forward=1",
+        "--network",
+        NET,
+        "--ip",
+        PEER_IP,
+        "-v",
+        &peer_conf,
         HARNESS_IMAGE,
     ])) {
         return Err(format!("failed to start peer {PEER}"));
@@ -282,7 +312,10 @@ fn run(targets: &[String]) -> Result<bool, String> {
     }
     if !up {
         eprintln!("peer {PEER} did not come up within 60s");
-        let _ = docker(&["logs", PEER]).stdout(Stdio::inherit()).stderr(Stdio::inherit()).status();
+        let _ = docker(&["logs", PEER])
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status();
         return Ok(false);
     }
 
@@ -318,15 +351,33 @@ fn run(targets: &[String]) -> Result<bool, String> {
         }
         args.extend(
             [
-                "-v", &src_mount, "-w", "/src",
-                "-v", &keys_mount,
-                "-v", "sb-cargo:/usr/local/cargo/registry",
-                "-v", "sb-target:/target", "-e", "CARGO_TARGET_DIR=/target",
-                "-e", &format!("SB_PEER_ENDPOINT={endpoint}"),
-                "-e", "SB_KEYS_DIR=/keys",
+                "-v",
+                &src_mount,
+                "-w",
+                "/src",
+                "-v",
+                &keys_mount,
+                "-v",
+                "sb-cargo:/usr/local/cargo/registry",
+                "-v",
+                "sb-target:/target",
+                "-e",
+                "CARGO_TARGET_DIR=/target",
+                "-e",
+                &format!("SB_PEER_ENDPOINT={endpoint}"),
+                "-e",
+                "SB_KEYS_DIR=/keys",
                 RUNNER_IMAGE,
-                "cargo", "test", "-p", "vpn-sidecar", "--locked",
-                "--test", name, "--", "--include-ignored", "--test-threads=1",
+                "cargo",
+                "test",
+                "-p",
+                "vpn-sidecar",
+                "--locked",
+                "--test",
+                name,
+                "--",
+                "--include-ignored",
+                "--test-threads=1",
             ]
             .map(String::from),
         );

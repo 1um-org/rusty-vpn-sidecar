@@ -213,7 +213,10 @@ fn serve() -> Result<(), String> {
         &work_dir.join("wg.key"),
     )?);
 
-    wait_all_listening(&[meta_listen, wg_listen, pf_listen], Duration::from_secs(30))?;
+    wait_all_listening(
+        &[meta_listen, wg_listen, pf_listen],
+        Duration::from_secs(30),
+    )?;
     state.ready.store(true, Ordering::Release);
     eprintln!(
         "fake-pia: ready (meta={meta_listen}, wg={wg_listen}, pf={pf_listen}, ca={})",
@@ -476,8 +479,7 @@ fn proc_net_tcp_listening(proc_net_tcp: &str, addr: SocketAddrV4) -> bool {
     let want = format!("{d:02X}{c:02X}{b:02X}{a:02X}:{:04X}", addr.port());
     proc_net_tcp.lines().skip(1).any(|line| {
         let cols: Vec<&str> = line.split_whitespace().collect();
-        cols.get(1).is_some_and(|local| *local == want)
-            && cols.get(3).is_some_and(|st| *st == "0A")
+        cols.get(1).is_some_and(|local| *local == want) && cols.get(3).is_some_and(|st| *st == "0A")
     })
 }
 
@@ -619,11 +621,17 @@ fn handle_wg(state: &AppState, req: &HttpReq) -> HttpResp {
                 "fake-pia: wg set failed: {}",
                 String::from_utf8_lossy(&o.stderr).trim()
             );
-            HttpResp::json("500 Internal Server Error", r#"{"status":"ERROR"}"#.to_string())
+            HttpResp::json(
+                "500 Internal Server Error",
+                r#"{"status":"ERROR"}"#.to_string(),
+            )
         }
         Err(e) => {
             eprintln!("fake-pia: exec wg failed: {e}");
-            HttpResp::json("500 Internal Server Error", r#"{"status":"ERROR"}"#.to_string())
+            HttpResp::json(
+                "500 Internal Server Error",
+                r#"{"status":"ERROR"}"#.to_string(),
+            )
         }
     }
 }
@@ -646,9 +654,10 @@ fn handle_pf(state: &AppState, req: &HttpReq) -> HttpResp {
                         r#"{{"status":"OK","payload":"{payload_b64}","signature":"{sig_b64}"}}"#
                     ),
                 ),
-                PfMode::FailAll => {
-                    HttpResp::json("503 Service Unavailable", r#"{"status":"ERROR"}"#.to_string())
-                }
+                PfMode::FailAll => HttpResp::json(
+                    "503 Service Unavailable",
+                    r#"{"status":"ERROR"}"#.to_string(),
+                ),
             }
         }
         "/bindPort" => {
@@ -667,9 +676,10 @@ fn handle_pf(state: &AppState, req: &HttpReq) -> HttpResp {
                 PfMode::Active { .. } => {
                     HttpResp::json("400 Bad Request", r#"{"status":"ERROR"}"#.to_string())
                 }
-                PfMode::FailAll => {
-                    HttpResp::json("503 Service Unavailable", r#"{"status":"ERROR"}"#.to_string())
-                }
+                PfMode::FailAll => HttpResp::json(
+                    "503 Service Unavailable",
+                    r#"{"status":"ERROR"}"#.to_string(),
+                ),
             }
         }
         _ => HttpResp::json("404 Not Found", r#"{"status":"ERROR"}"#.to_string()),
@@ -682,11 +692,19 @@ fn handle_ctl(state: &AppState, req: &HttpReq) -> HttpResp {
             if state.ready.load(Ordering::Acquire) {
                 HttpResp::json("200 OK", r#"{"status":"READY"}"#.to_string())
             } else {
-                HttpResp::json("503 Service Unavailable", r#"{"status":"STARTING"}"#.to_string())
+                HttpResp::json(
+                    "503 Service Unavailable",
+                    r#"{"status":"STARTING"}"#.to_string(),
+                )
             }
         }
         "/rotate" => {
-            let Some(port) = req.query.get("port").and_then(|s| s.parse::<u16>().ok()).filter(|&p| p > 0) else {
+            let Some(port) = req
+                .query
+                .get("port")
+                .and_then(|s| s.parse::<u16>().ok())
+                .filter(|&p| p > 0)
+            else {
                 return HttpResp::json("400 Bad Request", r#"{"status":"BAD_PORT"}"#.to_string());
             };
             *state.pf.lock().expect("pf mutex") = PfMode::active(port);
@@ -830,10 +848,7 @@ mod tests {
         }
         let q = parse_query("pt=tok%2Be2e%2F1%3D&pubkey=AAAA%2BBBB%2FCCCC%3D");
         assert_eq!(q.get("pt").map(String::as_str), Some("tok+e2e/1="));
-        assert_eq!(
-            q.get("pubkey").map(String::as_str),
-            Some("AAAA+BBB/CCCC=")
-        );
+        assert_eq!(q.get("pubkey").map(String::as_str), Some("AAAA+BBB/CCCC="));
     }
 
     #[test]
@@ -842,8 +857,17 @@ mod tests {
         assert!(is_valid_wg_pubkey(&valid_pub));
         assert!(!is_valid_wg_pubkey("bad;rm -rf /"));
         let proc = "  sl  local_address rem_address   st\n   0: 0200E70A:01BB 00000000:0000 0A\n   1: 0100E90A:4E1F 00000000:0000 0A\n";
-        assert!(proc_net_tcp_listening(proc, "10.231.0.2:443".parse().unwrap()));
-        assert!(proc_net_tcp_listening(proc, "10.233.0.1:19999".parse().unwrap()));
-        assert!(!proc_net_tcp_listening(proc, "10.231.0.2:1337".parse().unwrap()));
+        assert!(proc_net_tcp_listening(
+            proc,
+            "10.231.0.2:443".parse().unwrap()
+        ));
+        assert!(proc_net_tcp_listening(
+            proc,
+            "10.233.0.1:19999".parse().unwrap()
+        ));
+        assert!(!proc_net_tcp_listening(
+            proc,
+            "10.231.0.2:1337".parse().unwrap()
+        ));
     }
 }

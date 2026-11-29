@@ -34,13 +34,19 @@ fn check(compose: &Compose) -> Result<()> {
 
     let vpn_status = compose.exec("capture", &["cat", "/proc/1/status"])?;
     if vpn_status.code != 0 {
-        return Err(format!("read vpn /proc/1/status failed: {}", vpn_status.stderr.trim()));
+        return Err(format!(
+            "read vpn /proc/1/status failed: {}",
+            vpn_status.stderr.trim()
+        ));
     }
     check_proc_status(&vpn_status.stdout, "vpn", "vpn-sidecar", "0000000000001000")?;
 
     let vpn_mounts = compose.exec("capture", &["cat", "/proc/1/mounts"])?;
     if vpn_mounts.code != 0 {
-        return Err(format!("read vpn /proc/1/mounts failed: {}", vpn_mounts.stderr.trim()));
+        return Err(format!(
+            "read vpn /proc/1/mounts failed: {}",
+            vpn_mounts.stderr.trim()
+        ));
     }
     check_rootfs_ro(&vpn_mounts.stdout, "vpn")?;
 
@@ -51,13 +57,24 @@ fn check(compose: &Compose) -> Result<()> {
 
     let tv_status = compose.exec("transmission-vpn", &["cat", "/proc/1/status"])?;
     if tv_status.code != 0 {
-        return Err(format!("read transmission-vpn /proc/1/status failed: {}", tv_status.stderr.trim()));
+        return Err(format!(
+            "read transmission-vpn /proc/1/status failed: {}",
+            tv_status.stderr.trim()
+        ));
     }
-    check_proc_status(&tv_status.stdout, "transmission-vpn", "transmission", "0000000000000000")?;
+    check_proc_status(
+        &tv_status.stdout,
+        "transmission-vpn",
+        "transmission",
+        "0000000000000000",
+    )?;
 
     let tv_mounts = compose.exec("transmission-vpn", &["cat", "/proc/1/mounts"])?;
     if tv_mounts.code != 0 {
-        return Err(format!("read transmission-vpn /proc/1/mounts failed: {}", tv_mounts.stderr.trim()));
+        return Err(format!(
+            "read transmission-vpn /proc/1/mounts failed: {}",
+            tv_mounts.stderr.trim()
+        ));
     }
     check_rootfs_ro(&tv_mounts.stdout, "transmission-vpn")?;
 
@@ -83,7 +100,9 @@ fn check_host_config(meta: &Value, name: &str, expect_net_admin: bool) -> Result
 
     let cap_drop = str_array(hc.get("CapDrop"));
     if cap_drop != ["ALL"] {
-        return Err(format!("{name}: expected CapDrop=[\"ALL\"], got {cap_drop:?}"));
+        return Err(format!(
+            "{name}: expected CapDrop=[\"ALL\"], got {cap_drop:?}"
+        ));
     }
 
     let cap_add = str_array(hc.get("CapAdd"));
@@ -93,7 +112,9 @@ fn check_host_config(meta: &Value, name: &str, expect_net_admin: bool) -> Result
         cap_add.is_empty()
     };
     if !cap_ok {
-        return Err(format!("{name}: unexpected CapAdd={cap_add:?} (expect_net_admin={expect_net_admin})"));
+        return Err(format!(
+            "{name}: unexpected CapAdd={cap_add:?} (expect_net_admin={expect_net_admin})"
+        ));
     }
 
     if hc.get("ReadonlyRootfs").and_then(Value::as_bool) != Some(true) {
@@ -102,7 +123,9 @@ fn check_host_config(meta: &Value, name: &str, expect_net_admin: bool) -> Result
 
     let sec_opt = str_array(hc.get("SecurityOpt"));
     if !sec_opt.iter().any(|s| s == "no-new-privileges:true") {
-        return Err(format!("{name}: SecurityOpt missing no-new-privileges:true: {sec_opt:?}"));
+        return Err(format!(
+            "{name}: SecurityOpt missing no-new-privileges:true: {sec_opt:?}"
+        ));
     }
     Ok(())
 }
@@ -139,14 +162,18 @@ fn check_proc_status(
             .lines()
             .find(|l| l.starts_with("CapEff:"))
             .unwrap_or("<missing>");
-        return Err(format!("{name} /proc/1/status: expected {want_cap:?}, got {actual:?}"));
+        return Err(format!(
+            "{name} /proc/1/status: expected {want_cap:?}, got {actual:?}"
+        ));
     }
     if !status.lines().any(|l| l == "NoNewPrivs:\t1") {
         let actual = status
             .lines()
             .find(|l| l.starts_with("NoNewPrivs:"))
             .unwrap_or("<missing>");
-        return Err(format!("{name} /proc/1/status: expected NoNewPrivs:\\t1, got {actual:?}"));
+        return Err(format!(
+            "{name} /proc/1/status: expected NoNewPrivs:\\t1, got {actual:?}"
+        ));
     }
     Ok(())
 }
@@ -161,7 +188,9 @@ fn check_rootfs_ro(mounts: &str, name: &str) -> Result<()> {
         .next()
         .ok_or_else(|| format!("{name} /proc/1/mounts missing `/` entry"))?;
     if !root_opts.split(',').any(|o| o == "ro") {
-        return Err(format!("{name} /proc/1/mounts `/` is not mounted ro: {root_opts:?}"));
+        return Err(format!(
+            "{name} /proc/1/mounts `/` is not mounted ro: {root_opts:?}"
+        ));
     }
     Ok(())
 }

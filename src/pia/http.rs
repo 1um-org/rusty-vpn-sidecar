@@ -167,9 +167,7 @@ fn build_get_request(
         return Err(HttpError::InvalidRequest("invalid Host header"));
     }
     if !path_and_query.starts_with('/')
-        || path_and_query
-            .bytes()
-            .any(|b| !(0x21..=0x7e).contains(&b))
+        || path_and_query.bytes().any(|b| !(0x21..=0x7e).contains(&b))
     {
         return Err(HttpError::InvalidRequest("invalid request target"));
     }
@@ -256,7 +254,9 @@ pub(crate) fn parse_http_response(raw: &[u8]) -> Result<Zeroizing<Vec<u8>>, Http
     let sep = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .ok_or(HttpError::MalformedResponse("missing CRLF header terminator"))?;
+        .ok_or(HttpError::MalformedResponse(
+            "missing CRLF header terminator",
+        ))?;
     let head_bytes = &raw[..sep];
     let body_raw = &raw[sep + 4..];
 
@@ -277,7 +277,9 @@ pub(crate) fn parse_http_response(raw: &[u8]) -> Result<Zeroizing<Vec<u8>>, Http
             return Err(HttpError::MalformedResponse("bare CR/LF/NUL in header"));
         }
         if line.starts_with(' ') || line.starts_with('\t') {
-            return Err(HttpError::MalformedResponse("obsolete header folding rejected"));
+            return Err(HttpError::MalformedResponse(
+                "obsolete header folding rejected",
+            ));
         }
         let Some((name, val)) = line.split_once(':') else {
             return Err(HttpError::MalformedResponse("header missing ':'"));
@@ -346,7 +348,9 @@ pub(crate) fn parse_http_response(raw: &[u8]) -> Result<Zeroizing<Vec<u8>>, Http
 
 fn parse_status_line(line: &str) -> Result<u16, HttpError> {
     if line.contains('\n') || line.contains('\r') || line.contains('\0') {
-        return Err(HttpError::MalformedResponse("bare CR/LF/NUL in status line"));
+        return Err(HttpError::MalformedResponse(
+            "bare CR/LF/NUL in status line",
+        ));
     }
     let rest = line
         .strip_prefix("HTTP/1.1 ")
@@ -360,7 +364,9 @@ fn parse_status_line(line: &str) -> Result<u16, HttpError> {
         return Err(HttpError::MalformedResponse("non-numeric HTTP status code"));
     }
     if !tail.is_empty() && !tail.starts_with(' ') {
-        return Err(HttpError::MalformedResponse("malformed HTTP status delimiter"));
+        return Err(HttpError::MalformedResponse(
+            "malformed HTTP status delimiter",
+        ));
     }
     code_str
         .parse::<u16>()
@@ -397,7 +403,8 @@ fn decode_chunked(mut rest: &[u8]) -> Result<Zeroizing<Vec<u8>>, HttpError> {
                     break;
                 }
                 let trailer = &rest[..end];
-                if trailer.contains(&b'\n') || trailer.contains(&b'\r') || !trailer.contains(&b':') {
+                if trailer.contains(&b'\n') || trailer.contains(&b'\r') || !trailer.contains(&b':')
+                {
                     return Err(HttpError::MalformedResponse("malformed chunk trailer"));
                 }
                 rest = &rest[end + 2..];
@@ -489,9 +496,7 @@ mod tests {
 
         // Mismatch short & long
         assert!(parse_http_response(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nhello").is_err());
-        assert!(
-            parse_http_response(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nhello").is_err()
-        );
+        assert!(parse_http_response(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nhello").is_err());
         // Duplicate Content-Length
         assert!(parse_http_response(
             b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello"
@@ -537,7 +542,10 @@ mod tests {
     fn parse_rejects_oversized_64kib_response() {
         let mut big = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
         big.extend(std::iter::repeat_n(b'x', MAX_RESPONSE_BYTES + 1));
-        assert_eq!(parse_http_response(&big).unwrap_err(), HttpError::ResponseTooLarge);
+        assert_eq!(
+            parse_http_response(&big).unwrap_err(),
+            HttpError::ResponseTooLarge
+        );
     }
 
     #[tokio::test]

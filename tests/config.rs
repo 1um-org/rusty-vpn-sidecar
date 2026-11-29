@@ -90,7 +90,10 @@ fn parses_provider_style_config() {
 
     let p = &cfg.peer;
     assert!(p.preshared_key.is_some());
-    assert_eq!(p.endpoint, "198.51.100.7:51820".parse::<SocketAddr>().unwrap());
+    assert_eq!(
+        p.endpoint,
+        "198.51.100.7:51820".parse::<SocketAddr>().unwrap()
+    );
     assert_eq!(p.allowed_ips.len(), 2);
     assert_eq!(p.allowed_ips[1].prefix, 0);
     assert_eq!(p.persistent_keepalive, Some(25));
@@ -159,11 +162,20 @@ fn ipv6_endpoint_is_rejected() {
 fn debug_redacts_keys_and_never_leaks_key_material() {
     let cfg = parse(PROVIDER).unwrap();
     let dbg = format!("{cfg:?}");
-    assert!(dbg.contains("[REDACTED]"), "Debug output missing [REDACTED]: {dbg}");
+    assert!(
+        dbg.contains("[REDACTED]"),
+        "Debug output missing [REDACTED]: {dbg}"
+    );
     assert!(!dbg.contains(PRIV), "Debug output leaked the private key");
-    assert!(!dbg.contains(&PRIV[..20]), "Debug output leaked private key bytes");
+    assert!(
+        !dbg.contains(&PRIV[..20]),
+        "Debug output leaked private key bytes"
+    );
     assert!(!dbg.contains(PSK), "Debug output leaked the preshared key");
-    assert!(!dbg.contains(&PSK[..20]), "Debug output leaked preshared key bytes");
+    assert!(
+        !dbg.contains(&PSK[..20]),
+        "Debug output leaked preshared key bytes"
+    );
     assert!(!dbg.contains(PUB), "Debug output leaked the public key");
 }
 

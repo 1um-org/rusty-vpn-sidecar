@@ -119,7 +119,11 @@ fn start_wg0_capture(s: &Session) -> Result<()> {
     );
     let out = s.compose.exec("capture", &["sh", "-c", cmd.as_str()])?;
     if out.code != 0 {
-        return Err(format!("start wg0 capture: exit {}: {}", out.code, out.stderr.trim()));
+        return Err(format!(
+            "start wg0 capture: exit {}: {}",
+            out.code,
+            out.stderr.trim()
+        ));
     }
     Ok(())
 }
@@ -127,7 +131,11 @@ fn start_wg0_capture(s: &Session) -> Result<()> {
 /// Waits up to 20 s until every pcap in `pcaps` exists and is non-empty in `svc` (the container
 /// that writes them), then 1 s more. Logs if one never appears; the control checks then report it.
 fn wait_captures_started(s: &Session, svc: &str, pcaps: &[&str]) {
-    let test = pcaps.iter().map(|p| format!("[ -s {p} ]")).collect::<Vec<_>>().join(" && ");
+    let test = pcaps
+        .iter()
+        .map(|p| format!("[ -s {p} ]"))
+        .collect::<Vec<_>>()
+        .join(" && ");
     for _ in 0..20 {
         if let Ok(out) = s.compose.exec(svc, &["sh", "-c", test.as_str()]) {
             if out.code == 0 {
@@ -137,15 +145,24 @@ fn wait_captures_started(s: &Session, svc: &str, pcaps: &[&str]) {
         }
         sleep(Duration::from_secs(1));
     }
-    log(&format!("T12: captures not all started after 20 s: {}", pcaps.join(" ")));
+    log(&format!(
+        "T12: captures not all started after 20 s: {}",
+        pcaps.join(" ")
+    ));
 }
 
 /// Starts `tcpdump` in the background of `vpn-server` on its wg0 and on the interface that holds
 /// `VPN_SERVER_INET`. Returns the name of the inet interface.
 fn start_server_captures(s: &Session) -> Result<String> {
-    let out = s.compose.exec("vpn-server", &["ip", "-o", "-4", "addr", "show"])?;
+    let out = s
+        .compose
+        .exec("vpn-server", &["ip", "-o", "-4", "addr", "show"])?;
     if out.code != 0 {
-        return Err(format!("ip addr show: exit {}: {}", out.code, out.stderr.trim()));
+        return Err(format!(
+            "ip addr show: exit {}: {}",
+            out.code,
+            out.stderr.trim()
+        ));
     }
     let ifname = iface_with_addr(&out.stdout, VPN_SERVER_INET)
         .ok_or_else(|| format!("no interface with address {VPN_SERVER_INET}"))?;
@@ -156,7 +173,11 @@ fn start_server_captures(s: &Session) -> Result<String> {
     );
     let out = s.compose.exec("vpn-server", &["sh", "-c", cmd.as_str()])?;
     if out.code != 0 {
-        return Err(format!("start server captures: exit {}: {}", out.code, out.stderr.trim()));
+        return Err(format!(
+            "start server captures: exit {}: {}",
+            out.code,
+            out.stderr.trim()
+        ));
     }
     Ok(ifname)
 }
@@ -165,7 +186,17 @@ fn start_server_captures(s: &Session) -> Result<String> {
 fn web_ui_problem(case: &str, s: &Session) -> Option<String> {
     let (exit, stdout, stderr) = match s.compose.exec(
         "lan2-client",
-        &["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "-m", "10", WEB_UI_URL],
+        &[
+            "curl",
+            "-s",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{http_code}",
+            "-m",
+            "10",
+            WEB_UI_URL,
+        ],
     ) {
         Ok(out) => (out.code, out.stdout, out.stderr),
         Err(e) => (-1, String::new(), e),
@@ -182,7 +213,9 @@ fn http_problem(case: &str, exit: i32, stdout: &str, stderr: &str) -> Option<Str
         } else {
             format!("curl exit {exit}: {err}")
         };
-        return Some(format!("{case}: no HTTP status from 10.231.0.10 ({detail})"));
+        return Some(format!(
+            "{case}: no HTTP status from 10.231.0.10 ({detail})"
+        ));
     }
     if matches!(code, 200 | 401 | 409) {
         None
@@ -192,10 +225,21 @@ fn http_problem(case: &str, exit: i32, stdout: &str, stderr: &str) -> Option<Str
 }
 
 /// Number of non-empty lines in `tcpdump -r` output of `pcap` (read in `svc`), and the first of them.
-fn count_packets(s: &Session, svc: &str, pcap: &str, filter: &str) -> Result<(usize, Option<String>)> {
-    let out = s.compose.exec(svc, &["tcpdump", "-r", pcap, "-n", filter])?;
+fn count_packets(
+    s: &Session,
+    svc: &str,
+    pcap: &str,
+    filter: &str,
+) -> Result<(usize, Option<String>)> {
+    let out = s
+        .compose
+        .exec(svc, &["tcpdump", "-r", pcap, "-n", filter])?;
     if out.code != 0 {
-        return Err(format!("tcpdump -r exit {}: {}", out.code, out.stderr.trim()));
+        return Err(format!(
+            "tcpdump -r exit {}: {}",
+            out.code,
+            out.stderr.trim()
+        ));
     }
     Ok(summarize(&out.stdout))
 }
@@ -277,7 +321,10 @@ mod tests {
 
     #[test]
     fn http_other_status_is_reported() {
-        assert_eq!(http_problem("down+40s", 0, "503", "").unwrap(), "down+40s: HTTP 503");
+        assert_eq!(
+            http_problem("down+40s", 0, "503", "").unwrap(),
+            "down+40s: HTTP 503"
+        );
     }
 
     #[test]
@@ -302,8 +349,14 @@ mod tests {
 
     #[test]
     fn iface_with_addr_matches_exact_address() {
-        assert_eq!(iface_with_addr(IP_OUT, "10.232.0.2"), Some("eth0".to_string()));
-        assert_eq!(iface_with_addr(IP_OUT, "10.232.0.20"), Some("eth1".to_string()));
+        assert_eq!(
+            iface_with_addr(IP_OUT, "10.232.0.2"),
+            Some("eth0".to_string())
+        );
+        assert_eq!(
+            iface_with_addr(IP_OUT, "10.232.0.20"),
+            Some("eth1".to_string())
+        );
     }
 
     #[test]

@@ -46,7 +46,9 @@ fn run_cmd(program: &str, args: &[String], envs: &[(String, String)]) -> Result<
     for (k, v) in envs {
         cmd.env(k, v);
     }
-    let out = cmd.output().map_err(|e| format!("cannot run {program}: {e}"))?;
+    let out = cmd
+        .output()
+        .map_err(|e| format!("cannot run {program}: {e}"))?;
     Ok(Output {
         code: out.status.code().unwrap_or(-1),
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -57,7 +59,11 @@ fn run_cmd(program: &str, args: &[String], envs: &[(String, String)]) -> Result<
 /// Turns a non-zero exit into an Err that carries stderr.
 fn check(out: Output, what: &str) -> Result<Output> {
     if out.code != 0 {
-        return Err(format!("{what} failed (exit {}): {}", out.code, out.stderr.trim()));
+        return Err(format!(
+            "{what} failed (exit {}): {}",
+            out.code,
+            out.stderr.trim()
+        ));
     }
     Ok(out)
 }
@@ -229,7 +235,10 @@ impl Compose {
                 || combined.contains("toomanyrequests")
                 || combined.contains("429 too many requests");
             if out.code != 0 && registry_limited && attempt < MAX_ATTEMPTS {
-                log(&format!("compose up: registry error, retry {attempt}/{}", MAX_ATTEMPTS - 1));
+                log(&format!(
+                    "compose up: registry error, retry {attempt}/{}",
+                    MAX_ATTEMPTS - 1
+                ));
                 std::thread::sleep(Duration::from_secs(10 * u64::from(attempt)));
                 attempt += 1;
                 continue;
@@ -243,22 +252,34 @@ impl Compose {
         let _ = self.run_compose(ALL_PROFILES, &["down", "-v", "--remove-orphans", "-t", "2"]);
     }
     pub fn stop(&self, svc: &str) -> Result<()> {
-        check(self.run_compose(ALL_PROFILES, &["stop", svc])?, "compose stop")?;
+        check(
+            self.run_compose(ALL_PROFILES, &["stop", svc])?,
+            "compose stop",
+        )?;
         Ok(())
     }
     pub fn start(&self, svc: &str) -> Result<()> {
-        check(self.run_compose(ALL_PROFILES, &["start", svc])?, "compose start")?;
+        check(
+            self.run_compose(ALL_PROFILES, &["start", svc])?,
+            "compose start",
+        )?;
         Ok(())
     }
     /// `rm -sf <svc>`
     pub fn rm(&self, svc: &str) -> Result<()> {
-        check(self.run_compose(ALL_PROFILES, &["rm", "-sf", svc])?, "compose rm")?;
+        check(
+            self.run_compose(ALL_PROFILES, &["rm", "-sf", svc])?,
+            "compose rm",
+        )?;
         Ok(())
     }
     /// `docker kill -s <signal> <container id of svc>`
     pub fn kill(&self, svc: &str, signal: &str) -> Result<()> {
         let id = self.container_id(svc)?;
-        check(run_cmd("docker", &to_args(&["kill", "-s", signal, &id]), &[])?, "docker kill")?;
+        check(
+            run_cmd("docker", &to_args(&["kill", "-s", signal, &id]), &[])?,
+            "docker kill",
+        )?;
         Ok(())
     }
     /// `exec -T <svc> <args..>`
@@ -274,7 +295,10 @@ impl Compose {
     }
     /// `ps -aq <svc>` first id.
     pub fn container_id(&self, svc: &str) -> Result<String> {
-        let out = check(self.run_compose(ALL_PROFILES, &["ps", "-aq", svc])?, "compose ps")?;
+        let out = check(
+            self.run_compose(ALL_PROFILES, &["ps", "-aq", svc])?,
+            "compose ps",
+        )?;
         out.stdout
             .lines()
             .map(str::trim)
@@ -285,16 +309,24 @@ impl Compose {
     pub fn state(&self, svc: &str) -> Result<ContainerState> {
         let id = self.container_id(svc)?;
         let fmt = "{{.State.Running}} {{.State.ExitCode}} {{.State.StartedAt}} {{.RestartCount}}";
-        let out = check(run_cmd("docker", &to_args(&["inspect", "-f", fmt, &id]), &[])?, "docker inspect")?;
+        let out = check(
+            run_cmd("docker", &to_args(&["inspect", "-f", fmt, &id]), &[])?,
+            "docker inspect",
+        )?;
         let parts: Vec<&str> = out.stdout.split_whitespace().collect();
         if parts.len() != 4 {
-            return Err(format!("unexpected inspect output: {:?}", out.stdout.trim()));
+            return Err(format!(
+                "unexpected inspect output: {:?}",
+                out.stdout.trim()
+            ));
         }
         Ok(ContainerState {
             running: parts[0] == "true",
             exit_code: parts[1].parse().map_err(|e| format!("exit code: {e}"))?,
             started_at: parts[2].to_string(),
-            restart_count: parts[3].parse().map_err(|e| format!("restart count: {e}"))?,
+            restart_count: parts[3]
+                .parse()
+                .map_err(|e| format!("restart count: {e}"))?,
         })
     }
     /// Polls `docker inspect` health status until `healthy`; Err with last status and a logs tail on timeout.
@@ -350,7 +382,9 @@ pub fn wait_for<F: FnMut() -> Result<bool>>(what: &str, timeout: Duration, mut f
         };
         if Instant::now() >= deadline {
             let detail = last_err.map(|e| format!(": {e}")).unwrap_or_default();
-            return Err(format!("timed out waiting for {what} after {timeout:?}{detail}"));
+            return Err(format!(
+                "timed out waiting for {what} after {timeout:?}{detail}"
+            ));
         }
         std::thread::sleep(Duration::from_secs(1));
     }
@@ -390,7 +424,8 @@ mod tests {
     fn compose_supports_override_file_and_extra_env() {
         let mut c = Compose::for_test("t9c", PathBuf::from("/tmp/rmbx-9c-nonexistent"));
         c.override_file = Some(PathBuf::from("/tmp/override.yaml"));
-        c.extra_env.push(("PIA_USER".to_string(), "p123".to_string()));
+        c.extra_env
+            .push(("PIA_USER".to_string(), "p123".to_string()));
 
         let argv = c.compose_argv(&["vpn"], &["up", "-d"]).unwrap();
         let f_count = argv.iter().filter(|a| *a == "-f").count();

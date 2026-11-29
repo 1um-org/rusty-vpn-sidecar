@@ -100,8 +100,7 @@ impl Watchdog {
                 }
             }
             HandshakeStatus::At(hs_sys) => {
-                let sys_fresh =
-                    crate::health::is_fresh(Some(hs_sys), now_sys, MAX_HANDSHAKE_AGE);
+                let sys_fresh = crate::health::is_fresh(Some(hs_sys), now_sys, MAX_HANDSHAKE_AGE);
                 if sys_fresh && self.last_seen_sys != Some(hs_sys) {
                     self.seen_handshake = true;
                     self.last_seen_sys = Some(hs_sys);
@@ -109,9 +108,9 @@ impl Watchdog {
                     self.last_progress_at =
                         Some(now_mono.checked_sub(initial_age).unwrap_or(now_mono));
                 }
-                let mono_fresh = self.last_progress_at.is_some_and(|p| {
-                    now_mono.saturating_duration_since(p) <= MAX_HANDSHAKE_AGE
-                });
+                let mono_fresh = self
+                    .last_progress_at
+                    .is_some_and(|p| now_mono.saturating_duration_since(p) <= MAX_HANDSHAKE_AGE);
                 if sys_fresh && mono_fresh {
                     TunnelAction::Nothing
                 } else if now_mono.saturating_duration_since(self.last_reset)
@@ -492,7 +491,8 @@ mod tests {
 
         // Wall clock stays within 2s of `hs` (e.g. NTP slewing/stepping backward repeatedly),
         // so `is_fresh` alone would return true forever. Monotonic elapsed reaches 181s -> stale!
-        let mono_at_limit = m0 + Duration::from_secs(5) + MAX_HANDSHAKE_AGE + Duration::from_secs(1);
+        let mono_at_limit =
+            m0 + Duration::from_secs(5) + MAX_HANDSHAKE_AGE + Duration::from_secs(1);
         let plan = wd.plan(
             HandshakeStatus::At(hs),
             hs + Duration::from_secs(2),

@@ -150,7 +150,9 @@ fn runtime_ruleset_enforces_hardening_invariants_and_max_limits() {
     assert_eq!(out, expected_runtime_ruleset(&cfg));
 
     // Security invariants visible in kernel ruleset:
-    assert!(out.contains("chain forward {\n\t\ttype filter hook forward priority filter; policy drop;"));
+    assert!(
+        out.contains("chain forward {\n\t\ttype filter hook forward priority filter; policy drop;")
+    );
     assert!(out.contains("ct state invalid drop"));
     assert!(out.contains("meta nfproto ipv6 drop"));
     assert!(out.contains("ip saddr 127.0.0.11 drop"));
@@ -159,12 +161,18 @@ fn runtime_ruleset_enforces_hardening_invariants_and_max_limits() {
     assert!(out.contains("iifname \"enp1s0\""));
     assert!(out.contains("ip saddr 10.0.0.0/8"));
     assert!(out.contains("ip saddr 192.168.1.5 tcp dport 9091 accept"));
-    assert!(!out.contains("eth0"), "hardcoded eth0 must not appear: {out}");
+    assert!(
+        !out.contains("eth0"),
+        "hardcoded eth0 must not appear: {out}"
+    );
 
     // wg0 must NEVER have an unconditional accept or permit 9091
     for line in out.lines() {
         let t = line.trim();
-        assert_ne!(t, "iifname \"wg0\" accept", "unconditional wg0 accept: {out}");
+        assert_ne!(
+            t, "iifname \"wg0\" accept",
+            "unconditional wg0 accept: {out}"
+        );
         if t.contains("iifname \"wg0\"") {
             assert!(!t.contains("9091"), "wg0 must never permit 9091: {t}");
         }
@@ -203,7 +211,10 @@ fn live_kernel_packet_enforcement() {
     // 1. Unmarked UDP to VPN endpoint fails with EPERM.
     let unmarked = UdpSocket::bind("0.0.0.0:0").expect("bind unmarked udp");
     let err = unmarked
-        .send_to(b"unmarked-leak", SocketAddr::from((cfg.endpoint_ip, cfg.endpoint_port)))
+        .send_to(
+            b"unmarked-leak",
+            SocketAddr::from((cfg.endpoint_ip, cfg.endpoint_port)),
+        )
         .expect_err("unmarked UDP to endpoint must fail");
     assert_eq!(err.raw_os_error(), Some(libc::EPERM), "got {err:?}");
 
@@ -211,17 +222,26 @@ fn live_kernel_packet_enforcement() {
     let marked = UdpSocket::bind("0.0.0.0:0").expect("bind marked udp");
     set_so_mark(&marked, cfg.wg_fwmark);
     let sent = marked
-        .send_to(b"wg-marked", SocketAddr::from((cfg.endpoint_ip, cfg.endpoint_port)))
+        .send_to(
+            b"wg-marked",
+            SocketAddr::from((cfg.endpoint_ip, cfg.endpoint_port)),
+        )
         .expect("marked UDP to endpoint must pass output rule");
     assert_eq!(sent, 9);
 
     // 3. SO_MARK UDP to wrong port or wrong IP is still dropped (EPERM).
     let wrong_port_err = marked
-        .send_to(b"wrong-port", SocketAddr::from((cfg.endpoint_ip, cfg.endpoint_port + 1)))
+        .send_to(
+            b"wrong-port",
+            SocketAddr::from((cfg.endpoint_ip, cfg.endpoint_port + 1)),
+        )
         .expect_err("marked UDP to wrong port must fail");
     assert_eq!(wrong_port_err.raw_os_error(), Some(libc::EPERM));
     let wrong_ip_err = marked
-        .send_to(b"wrong-ip", SocketAddr::from((Ipv4Addr::new(10, 9, 9, 8), cfg.endpoint_port)))
+        .send_to(
+            b"wrong-ip",
+            SocketAddr::from((Ipv4Addr::new(10, 9, 9, 8), cfg.endpoint_port)),
+        )
         .expect_err("marked UDP to wrong IP must fail");
     assert_eq!(wrong_ip_err.raw_os_error(), Some(libc::EPERM));
 
@@ -229,14 +249,19 @@ fn live_kernel_packet_enforcement() {
     let dns_udp_err = unmarked
         .send_to(b"dns", SocketAddr::from((Ipv4Addr::new(127, 0, 0, 11), 53)))
         .expect_err("UDP to 127.0.0.11 must fail");
-    assert_eq!(dns_udp_err.raw_os_error(), Some(libc::EPERM), "got {dns_udp_err:?}");
+    assert_eq!(
+        dns_udp_err.raw_os_error(),
+        Some(libc::EPERM),
+        "got {dns_udp_err:?}"
+    );
 
     let dns_tcp_srv = TcpListener::bind("127.0.0.11:0").expect("bind 127.0.0.11 listener");
     let dns_tcp_addr = dns_tcp_srv.local_addr().unwrap();
     let dns_tcp_err = TcpStream::connect_timeout(&dns_tcp_addr, Duration::from_millis(250))
         .expect_err("TCP to 127.0.0.11 must be blocked");
     assert!(
-        dns_tcp_err.raw_os_error() == Some(libc::EPERM) || dns_tcp_err.kind() == ErrorKind::TimedOut,
+        dns_tcp_err.raw_os_error() == Some(libc::EPERM)
+            || dns_tcp_err.kind() == ErrorKind::TimedOut,
         "unexpected TCP 127.0.0.11 error: {dns_tcp_err:?}"
     );
 
@@ -244,13 +269,18 @@ fn live_kernel_packet_enforcement() {
     let lo_srv = UdpSocket::bind("127.0.0.1:0").expect("bind lo udp listener");
     let lo_addr = lo_srv.local_addr().unwrap();
     let lo_cli = UdpSocket::bind("127.0.0.1:0").expect("bind lo udp client");
-    lo_cli.send_to(b"ok", lo_addr).expect("loopback 127.0.0.1 UDP must work");
+    lo_cli
+        .send_to(b"ok", lo_addr)
+        .expect("loopback 127.0.0.1 UDP must work");
     let mut buf = [0u8; 8];
     let (n, _) = lo_srv.recv_from(&mut buf).expect("recv lo");
     assert_eq!(&buf[..n], b"ok");
     let lo_tcp_srv = TcpListener::bind("127.0.0.1:0").expect("bind lo tcp listener");
-    let _lo_tcp_cli = TcpStream::connect_timeout(&lo_tcp_srv.local_addr().unwrap(), Duration::from_millis(250))
-        .expect("loopback 127.0.0.1 TCP must work");
+    let _lo_tcp_cli = TcpStream::connect_timeout(
+        &lo_tcp_srv.local_addr().unwrap(),
+        Duration::from_millis(250),
+    )
+    .expect("loopback 127.0.0.1 TCP must work");
 
     // 6. IPv6 [::1] fails (EPERM if IPv6 enabled on lo, or unreachable/EADDRNOTAVAIL if disabled).
     if let Ok(v6) = UdpSocket::bind("[::]:0") {
@@ -265,7 +295,8 @@ fn live_kernel_packet_enforcement() {
             "unexpected IPv6 UDP error: {v6_err:?}"
         );
     }
-    let v6_tcp = TcpStream::connect_timeout(&"[::1]:53".parse().unwrap(), Duration::from_millis(250));
+    let v6_tcp =
+        TcpStream::connect_timeout(&"[::1]:53".parse().unwrap(), Duration::from_millis(250));
     assert!(v6_tcp.is_err(), "IPv6 TCP to [::1] must fail");
 
     // 7. Non-tunnel ping is dropped.
@@ -278,7 +309,10 @@ fn live_kernel_packet_enforcement() {
     // 8. Bootstrap mode also blocks UDP with SO_MARK and 127.0.0.11.
     apply_bootstrap(&outer_iface, &[(Ipv4Addr::new(10, 9, 9, 9), 443)]).expect("bootstrap");
     let boot_udp_err = marked
-        .send_to(b"no-udp", SocketAddr::from((cfg.endpoint_ip, cfg.endpoint_port)))
+        .send_to(
+            b"no-udp",
+            SocketAddr::from((cfg.endpoint_ip, cfg.endpoint_port)),
+        )
         .expect_err("bootstrap must block UDP even with mark");
     assert_eq!(boot_udp_err.raw_os_error(), Some(libc::EPERM));
     let boot_dns_err = unmarked
@@ -343,7 +377,9 @@ fn expected_bootstrap_ruleset_dedups_targets() {
         ],
     );
     assert_eq!(s.matches("tcp dport 443 accept").count(), 1);
-    assert!(s.contains("iifname \"ens3\" ip saddr 198.51.100.10 tcp sport 443 ct state established,related accept"));
+    assert!(s.contains(
+        "iifname \"ens3\" ip saddr 198.51.100.10 tcp sport 443 ct state established,related accept"
+    ));
     assert!(s.contains("oifname \"ens3\" ip daddr 198.51.100.10 tcp dport 443 accept"));
 }
 
@@ -351,8 +387,12 @@ fn expected_bootstrap_ruleset_dedups_targets() {
 fn expected_runtime_ruleset_with_and_without_forwarded_port() {
     let no_pf = sample_runtime_cfg("ens3", None);
     let s_no_pf = expected_runtime_ruleset(&no_pf);
-    assert!(s_no_pf.contains("iifname \"wg0\" meta nfproto ipv4 ct state established,related accept"));
-    assert!(s_no_pf.contains("oifname \"ens3\" meta mark 0x0000ca6c ip daddr 10.9.9.9 udp dport 51820 accept"));
+    assert!(
+        s_no_pf.contains("iifname \"wg0\" meta nfproto ipv4 ct state established,related accept")
+    );
+    assert!(s_no_pf.contains(
+        "oifname \"ens3\" meta mark 0x0000ca6c ip daddr 10.9.9.9 udp dport 51820 accept"
+    ));
     assert!(s_no_pf.contains("iifname \"ens3\" ip saddr 10.0.0.0/8 tcp dport 9091 accept"));
     assert!(s_no_pf.contains("iifname \"ens3\" ip saddr 192.168.1.5 tcp dport 9091 accept"));
     assert!(!s_no_pf.contains("51413"));

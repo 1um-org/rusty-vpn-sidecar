@@ -57,11 +57,14 @@ fn walk_save_tar(save: &[u8]) -> Result<()> {
     let manifest_bytes = read_outer_entries(save, |p| p == "manifest.json")?
         .remove("manifest.json")
         .ok_or("docker save output has no manifest.json")?;
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&manifest_bytes).map_err(|e| format!("parsing manifest.json: {e}"))?;
+    let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes)
+        .map_err(|e| format!("parsing manifest.json: {e}"))?;
     let entries = manifest.as_array().ok_or("manifest.json is not an array")?;
     if entries.len() != 1 {
-        return Err(format!("manifest.json has {} entries, expected 1", entries.len()));
+        return Err(format!(
+            "manifest.json has {} entries, expected 1",
+            entries.len()
+        ));
     }
     let layers: Vec<String> = entries[0]["Layers"]
         .as_array()
@@ -79,9 +82,9 @@ fn walk_save_tar(save: &[u8]) -> Result<()> {
     let blobs = read_outer_entries(save, |p| layers.iter().any(|l| l == p))?;
     let mut bad = Vec::new();
     for layer in &layers {
-        let bytes = blobs
-            .get(layer)
-            .ok_or_else(|| format!("layer {layer} listed in manifest.json is missing from docker save output"))?;
+        let bytes = blobs.get(layer).ok_or_else(|| {
+            format!("layer {layer} listed in manifest.json is missing from docker save output")
+        })?;
         let tar_bytes = decompress_layer(layer, bytes)?;
         walk_layer(&tar_bytes, &mut bad)?;
     }
@@ -98,7 +101,9 @@ type Blobs = std::collections::HashMap<String, Vec<u8>>;
 fn read_outer_entries(save: &[u8], want: impl Fn(&str) -> bool) -> Result<Blobs> {
     let mut archive = tar::Archive::new(save);
     let mut found = std::collections::HashMap::new();
-    let entries = archive.entries().map_err(|e| format!("reading docker save tar: {e}"))?;
+    let entries = archive
+        .entries()
+        .map_err(|e| format!("reading docker save tar: {e}"))?;
     for entry in entries {
         let mut entry = entry.map_err(|e| format!("reading docker save tar: {e}"))?;
         let path = entry
@@ -143,14 +148,18 @@ fn decompress_layer(layer: &str, bytes: &[u8]) -> Result<Vec<u8>> {
 /// Walks one (uncompressed) layer tar, pushing the check_elf error of every bad exec file.
 fn walk_layer(layer: &[u8], bad: &mut Vec<String>) -> Result<()> {
     let mut archive = tar::Archive::new(layer);
-    let entries = archive.entries().map_err(|e| format!("reading layer tar: {e}"))?;
+    let entries = archive
+        .entries()
+        .map_err(|e| format!("reading layer tar: {e}"))?;
     for entry in entries {
         let mut entry = entry.map_err(|e| format!("reading layer tar: {e}"))?;
         let header = entry.header();
         if !header.entry_type().is_file() {
             continue;
         }
-        let mode = header.mode().map_err(|e| format!("reading layer tar: {e}"))?;
+        let mode = header
+            .mode()
+            .map_err(|e| format!("reading layer tar: {e}"))?;
         if mode & 0o111 == 0 {
             continue;
         }
@@ -192,12 +201,15 @@ fn symbol_match(
 /// symbols in ELF symbol tables or raw bytes; DT_NEEDED only `libc.so*` / `ld-*`.
 /// Err message names the file and the reason.
 pub fn check_elf(name: &str, bytes: &[u8]) -> Result<()> {
-    let elf = goblin::elf::Elf::parse(bytes).map_err(|_| format!("{name}: not an ELF executable (non-Rust)"))?;
+    let elf = goblin::elf::Elf::parse(bytes)
+        .map_err(|_| format!("{name}: not an ELF executable (non-Rust)"))?;
     if !contains(bytes, b"/rustc/") && !contains(bytes, b"rust_begin_unwind") {
-        return Err(format!("{name}: no Rust marker (/rustc/ or rust_begin_unwind)"));
+        return Err(format!(
+            "{name}: no Rust marker (/rustc/ or rust_begin_unwind)"
+        ));
     }
-    if let Some(banned) = symbol_match(&elf.syms, &elf.strtab)
-        .or_else(|| symbol_match(&elf.dynsyms, &elf.dynstrtab))
+    if let Some(banned) =
+        symbol_match(&elf.syms, &elf.strtab).or_else(|| symbol_match(&elf.dynsyms, &elf.dynstrtab))
     {
         return Err(format!("{name}: contains forbidden ELF symbol {banned}"));
     }
@@ -213,7 +225,10 @@ pub fn check_elf(name: &str, bytes: &[u8]) -> Result<()> {
         .filter(|l| !(l.starts_with("libc.so") || l.starts_with("ld-")))
         .collect();
     if !bad_libs.is_empty() {
-        return Err(format!("{name}: DT_NEEDED outside libc/ld: {}", bad_libs.join(", ")));
+        return Err(format!(
+            "{name}: DT_NEEDED outside libc/ld: {}",
+            bad_libs.join(", ")
+        ));
     }
     Ok(())
 }
@@ -249,7 +264,8 @@ pub fn check_cargo_tree_output(output: &str) -> Result<()> {
     let mut saw_root = false;
     let mut bad = Vec::new();
     for line in output.lines() {
-        let trimmed = line.trim_start_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '[');
+        let trimmed =
+            line.trim_start_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '[');
         if trimmed.is_empty() || trimmed.starts_with('[') {
             continue;
         }
@@ -269,7 +285,10 @@ pub fn check_cargo_tree_output(output: &str) -> Result<()> {
     if bad.is_empty() {
         Ok(())
     } else {
-        Err(format!("cargo tree contains forbidden crate(s): {}", bad.join(", ")))
+        Err(format!(
+            "cargo tree contains forbidden crate(s): {}",
+            bad.join(", ")
+        ))
     }
 }
 
@@ -327,7 +346,10 @@ mod tests {
 
     fn script_save(layer: &[u8]) -> Vec<u8> {
         let mut b = tar::Builder::new(Vec::new());
-        for (path, data) in [("manifest.json", &br#"[{"Layers":["blobs/l0"]}]"#[..]), ("blobs/l0", layer)] {
+        for (path, data) in [
+            ("manifest.json", &br#"[{"Layers":["blobs/l0"]}]"#[..]),
+            ("blobs/l0", layer),
+        ] {
             let mut h = tar::Header::new_gnu();
             h.set_size(data.len() as u64);
             h.set_mode(0o644);
@@ -340,7 +362,10 @@ mod tests {
     #[test]
     fn layer_walk_flags_gzip_exec_script() {
         let mut b = tar::Builder::new(Vec::new());
-        for (path, mode, data) in [("bin/x", 0o755u32, &b"#!/bin/sh"[..]), ("etc/y", 0o644, &b"plain"[..])] {
+        for (path, mode, data) in [
+            ("bin/x", 0o755u32, &b"#!/bin/sh"[..]),
+            ("etc/y", 0o644, &b"plain"[..]),
+        ] {
             let mut h = tar::Header::new_gnu();
             h.set_size(data.len() as u64);
             h.set_mode(mode);
@@ -426,17 +451,18 @@ mod tests {
         let shoff = buf.len() as u64;
         buf[40..48].copy_from_slice(&shoff.to_le_bytes());
 
-        let mut push_shdr = |name: u32, ty: u32, off: u64, size: u64, link: u32, info: u32, entsize: u64| {
-            let mut sh = [0u8; 64];
-            sh[0..4].copy_from_slice(&name.to_le_bytes());
-            sh[4..8].copy_from_slice(&ty.to_le_bytes());
-            sh[24..32].copy_from_slice(&off.to_le_bytes());
-            sh[32..40].copy_from_slice(&size.to_le_bytes());
-            sh[40..44].copy_from_slice(&link.to_le_bytes());
-            sh[44..48].copy_from_slice(&info.to_le_bytes());
-            sh[56..64].copy_from_slice(&entsize.to_le_bytes());
-            buf.extend_from_slice(&sh);
-        };
+        let mut push_shdr =
+            |name: u32, ty: u32, off: u64, size: u64, link: u32, info: u32, entsize: u64| {
+                let mut sh = [0u8; 64];
+                sh[0..4].copy_from_slice(&name.to_le_bytes());
+                sh[4..8].copy_from_slice(&ty.to_le_bytes());
+                sh[24..32].copy_from_slice(&off.to_le_bytes());
+                sh[32..40].copy_from_slice(&size.to_le_bytes());
+                sh[40..44].copy_from_slice(&link.to_le_bytes());
+                sh[44..48].copy_from_slice(&info.to_le_bytes());
+                sh[56..64].copy_from_slice(&entsize.to_le_bytes());
+                buf.extend_from_slice(&sh);
+            };
 
         push_shdr(0, 0, 0, 0, 0, 0, 0);
         push_shdr(1, 3, shstrtab_off, shstrtab.len() as u64, 0, 0, 0);

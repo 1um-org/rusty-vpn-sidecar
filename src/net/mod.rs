@@ -56,7 +56,9 @@ impl fmt::Display for NetError {
             NetError::Netlink { op, msg } => write!(f, "{op}: {msg}"),
             NetError::NoInterface(name) => write!(f, "interface {name} not found"),
             NetError::NoIpv4Dns => write!(f, "no IPv4 DNS server given"),
-            NetError::InvalidPrefix(p) => write!(f, "invalid IPv4 prefix length {p}: must be 1..=32"),
+            NetError::InvalidPrefix(p) => {
+                write!(f, "invalid IPv4 prefix length {p}: must be 1..=32")
+            }
             NetError::InvalidFwmark => write!(f, "fwmark must not be 0"),
             NetError::NoOuterAddresses => write!(f, "no IPv4 address on outer interface"),
         }
@@ -263,7 +265,13 @@ pub async fn default_gateway_v4_on(
             if oif.is_none() || oif == Some(found_oif) {
                 let metric = route_metric(&r);
                 if best.is_none_or(|(m, _)| metric < m) {
-                    best = Some((metric, Gateway { addr, oif: found_oif }));
+                    best = Some((
+                        metric,
+                        Gateway {
+                            addr,
+                            oif: found_oif,
+                        },
+                    ));
                 }
             }
         }
@@ -532,7 +540,11 @@ pub async fn clear_tunnel_routing(h: &Handle) -> Result<(), NetError> {
 
     let routes: Vec<RouteMessage> = h
         .route()
-        .get(RouteMessageBuilder::<Ipv4Addr>::new().table_id(WG_TABLE).build())
+        .get(
+            RouteMessageBuilder::<Ipv4Addr>::new()
+                .table_id(WG_TABLE)
+                .build(),
+        )
         .execute()
         .try_collect()
         .await
@@ -653,8 +665,9 @@ async fn sync_reply_rules(
     let mut kept: HashSet<Ipv4Addr> = HashSet::with_capacity(srcs.len());
     for r in existing {
         if rule_priority(&r) == Some(priority) || rule_table(&r) == table {
-            let matching_src = rule_source_v4(&r)
-                .filter(|src| srcs.contains(src) && is_desired_reply_rule(&r, *src, table, priority));
+            let matching_src = rule_source_v4(&r).filter(|src| {
+                srcs.contains(src) && is_desired_reply_rule(&r, *src, table, priority)
+            });
             if let Some(src) = matching_src {
                 if kept.insert(src) {
                     continue;
@@ -1003,15 +1016,24 @@ mod tests {
         assert!(validate_prefix_v4(1).is_ok());
         assert!(validate_prefix_v4(24).is_ok());
         assert!(validate_prefix_v4(32).is_ok());
-        assert!(matches!(validate_prefix_v4(0), Err(NetError::InvalidPrefix(0))));
-        assert!(matches!(validate_prefix_v4(33), Err(NetError::InvalidPrefix(33))));
+        assert!(matches!(
+            validate_prefix_v4(0),
+            Err(NetError::InvalidPrefix(0))
+        ));
+        assert!(matches!(
+            validate_prefix_v4(33),
+            Err(NetError::InvalidPrefix(33))
+        ));
     }
 
     #[test]
     fn link_name_from_attributes_extracts_ifname() {
         assert_eq!(link_name_from_attributes(&[]), None);
         assert_eq!(
-            link_name_from_attributes(&[LinkAttribute::Mtu(1500), LinkAttribute::IfName("ens5".into())]),
+            link_name_from_attributes(&[
+                LinkAttribute::Mtu(1500),
+                LinkAttribute::IfName("ens5".into())
+            ]),
             Some("ens5".to_string())
         );
     }
@@ -1037,14 +1059,18 @@ mod tests {
 
         // Kernel omits FRA_FWMASK when mask is 0xffff_ffff.
         let mut omitted_mask = base_wg_rule(mark);
-        omitted_mask.attributes.retain(|a| !matches!(a, RuleAttribute::FwMask(_)));
+        omitted_mask
+            .attributes
+            .retain(|a| !matches!(a, RuleAttribute::FwMask(_)));
         assert!(is_desired_wg_rule(&omitted_mask, mark));
 
         // Wrong mark / partial mask / missing Invert / L4 port selector are all rejected.
         assert!(!is_desired_wg_rule(&base_wg_rule(mark + 1), mark));
 
         let mut partial_mask = base_wg_rule(mark);
-        partial_mask.attributes.retain(|a| !matches!(a, RuleAttribute::FwMask(_)));
+        partial_mask
+            .attributes
+            .retain(|a| !matches!(a, RuleAttribute::FwMask(_)));
         partial_mask.attributes.push(RuleAttribute::FwMask(0xff));
         assert!(!is_desired_wg_rule(&partial_mask, mark));
 
@@ -1054,7 +1080,11 @@ mod tests {
 
         let mut with_src = base_wg_rule(mark);
         with_src.header.src_len = 32;
-        with_src.attributes.push(RuleAttribute::Source(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))));
+        with_src
+            .attributes
+            .push(RuleAttribute::Source(IpAddr::V4(Ipv4Addr::new(
+                10, 0, 0, 2,
+            ))));
         assert!(!is_desired_wg_rule(&with_src, mark));
     }
 
@@ -1070,12 +1100,22 @@ mod tests {
             RuleAttribute::Table(REPLY_TABLE),
             RuleAttribute::Source(IpAddr::V4(src)),
         ];
-        assert!(is_desired_reply_rule(&r, src, REPLY_TABLE, REPLY_RULE_PRIORITY));
+        assert!(is_desired_reply_rule(
+            &r,
+            src,
+            REPLY_TABLE,
+            REPLY_RULE_PRIORITY
+        ));
 
         let mut with_dport = r.clone();
-        with_dport.attributes.push(RuleAttribute::DestinationPortRange(
-            rtnetlink::packet_route::rule::RulePortRange { start: 9091, end: 9091 },
-        ));
+        with_dport
+            .attributes
+            .push(RuleAttribute::DestinationPortRange(
+                rtnetlink::packet_route::rule::RulePortRange {
+                    start: 9091,
+                    end: 9091,
+                },
+            ));
         assert!(!is_desired_reply_rule(
             &with_dport,
             src,
@@ -1097,10 +1137,8 @@ mod tests {
         assert!(is_wg_rule(&by_prio_only));
 
         let mut by_table_only = RuleMessage::default();
-        by_table_only.attributes = vec![
-            RuleAttribute::Priority(500),
-            RuleAttribute::Table(WG_TABLE),
-        ];
+        by_table_only.attributes =
+            vec![RuleAttribute::Priority(500), RuleAttribute::Table(WG_TABLE)];
         assert!(is_wg_rule(&by_table_only));
 
         let mut unrelated = RuleMessage::default();

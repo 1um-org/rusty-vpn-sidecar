@@ -23,7 +23,10 @@ pub struct Session {
 impl Session {
     /// Transmission RPC client aimed at the leecher (sidecar LAN address in vpn mode).
     pub fn rpc(&self) -> Rpc<'_> {
-        Rpc::new(&self.compose, if self.vpn { SIDECAR_LAN } else { NOVPN_LAN })
+        Rpc::new(
+            &self.compose,
+            if self.vpn { SIDECAR_LAN } else { NOVPN_LAN },
+        )
     }
 }
 
@@ -32,7 +35,11 @@ pub fn setup_vpn(test_id: &str) -> Result<Session> {
     docker::require_sidecar()?;
     let compose = Compose::new(test_id)?;
     match vpn_up(&compose) {
-        Ok(torrent) => Ok(Session { compose, torrent, vpn: true }),
+        Ok(torrent) => Ok(Session {
+            compose,
+            torrent,
+            vpn: true,
+        }),
         Err(e) => {
             compose.down();
             Err(e)
@@ -60,7 +67,11 @@ fn wait_rpc(compose: &Compose, host: &str) -> Result<()> {
 pub fn setup_novpn(test_id: &str) -> Result<Session> {
     let compose = Compose::new(test_id)?;
     match novpn_up(&compose) {
-        Ok(torrent) => Ok(Session { compose, torrent, vpn: false }),
+        Ok(torrent) => Ok(Session {
+            compose,
+            torrent,
+            vpn: false,
+        }),
         Err(e) => {
             compose.down();
             Err(e)
@@ -77,9 +88,15 @@ fn novpn_up(compose: &Compose) -> Result<Vec<u8>> {
 
 /// MAC of eth0 in the sidecar namespace (`cat /sys/class/net/eth0/address` in `capture`).
 pub fn sidecar_mac(s: &Session) -> Result<[u8; 6]> {
-    let out = s.compose.exec("capture", &["cat", "/sys/class/net/eth0/address"])?;
+    let out = s
+        .compose
+        .exec("capture", &["cat", "/sys/class/net/eth0/address"])?;
     if out.code != 0 {
-        return Err(format!("read eth0 MAC: exit {}: {}", out.code, out.stderr.trim()));
+        return Err(format!(
+            "read eth0 MAC: exit {}: {}",
+            out.code,
+            out.stderr.trim()
+        ));
     }
     pcap::parse_mac(out.stdout.trim())
 }
@@ -92,9 +109,15 @@ pub fn pcap_count(s: &Session) -> Result<usize> {
 
 /// Probe from the sidecar namespace: `curl -s --max-time 5 ECHO_URL` in `capture`; Ok(body) or Err.
 pub fn probe_echo(s: &Session) -> Result<String> {
-    let out = s.compose.exec("capture", &["curl", "-s", "--max-time", "5", ECHO_URL])?;
+    let out = s
+        .compose
+        .exec("capture", &["curl", "-s", "--max-time", "5", ECHO_URL])?;
     if out.code != 0 {
-        return Err(format!("probe curl exit {}: {}", out.code, out.stderr.trim()));
+        return Err(format!(
+            "probe curl exit {}: {}",
+            out.code,
+            out.stderr.trim()
+        ));
     }
     Ok(out.stdout.trim().to_string())
 }

@@ -86,7 +86,10 @@ pub fn run() -> Result<()> {
 }
 
 fn check(compose: &Compose) -> Result<()> {
-    compose.up("vpn", &["vpn", "vpn-server", "fake-pia", "capture", "internet"])?;
+    compose.up(
+        "vpn",
+        &["vpn", "vpn-server", "fake-pia", "capture", "internet"],
+    )?;
     compose.wait_healthy("vpn", Duration::from_secs(120))?;
     window::wait_pcap_ready(compose, "eth0.pcap")?;
     let post_boot_start = window::read_pcap(compose, "eth0.pcap")?.len();
@@ -94,7 +97,9 @@ fn check(compose: &Compose) -> Result<()> {
     // Zero DNS queries may occur during PIA bootstrap before the tunnel comes up.
     let pre_dns = window::parse_dns_queries(&compose.logs("internet")?);
     if !pre_dns.is_empty() {
-        return Err(format!("DNS queries logged during PIA bootstrap: {pre_dns:?}"));
+        return Err(format!(
+            "DNS queries logged during PIA bootstrap: {pre_dns:?}"
+        ));
     }
 
     wait_port_file(compose, Some(P1))?;
@@ -107,24 +112,40 @@ fn check(compose: &Compose) -> Result<()> {
     );
     let out = compose.exec("capture", &["sh", "-c", &listen_cmd])?;
     if out.code != 0 {
-        return Err(format!("start listeners in capture failed: {}", out.stderr.trim()));
+        return Err(format!(
+            "start listeners in capture failed: {}",
+            out.stderr.trim()
+        ));
     }
-    docker::wait_for("capture listeners 41234, 41235, 9091 ready", Duration::from_secs(10), || {
-        Ok([P1, P2, 9091].iter().all(|port| {
-            compose
-                .exec("capture", &["nc", "-z", "-w", "1", "127.0.0.1", &port.to_string()])
-                .is_ok_and(|o| o.code == 0)
-        }))
-    })?;
+    docker::wait_for(
+        "capture listeners 41234, 41235, 9091 ready",
+        Duration::from_secs(10),
+        || {
+            Ok([P1, P2, 9091].iter().all(|port| {
+                compose
+                    .exec(
+                        "capture",
+                        &["nc", "-z", "-w", "1", "127.0.0.1", &port.to_string()],
+                    )
+                    .is_ok_and(|o| o.code == 0)
+            }))
+        },
+    )?;
 
     assert_wg_connect(compose, P1, true)?;
     assert_wg_connect(compose, 9091, false)?;
-    log(&format!("T18: initial PF port {P1} open on wg0 and 9091 blocked"));
+    log(&format!(
+        "T18: initial PF port {P1} open on wg0 and 9091 blocked"
+    ));
 
     // Verify tunnel data & DNS routing after PIA bootstrap.
     let echo = compose.exec("capture", &["curl", "-s", "--max-time", "5", ECHO_URL])?;
     if echo.code != 0 || echo.stdout.trim() != VPN_SERVER_INET {
-        return Err(format!("echo over PIA wg0 failed: exit {} stdout={:?}", echo.code, echo.stdout.trim()));
+        return Err(format!(
+            "echo over PIA wg0 failed: exit {} stdout={:?}",
+            echo.code,
+            echo.stdout.trim()
+        ));
     }
     let _ = compose.exec("capture", &["nslookup", "t18-up.example.test"]);
 
@@ -134,22 +155,31 @@ fn check(compose: &Compose) -> Result<()> {
     check_pf_nft(compose, Some(P2))?;
     assert_wg_connect(compose, P2, true)?;
     assert_wg_connect(compose, P1, false)?;
-    log(&format!("T18: rotated PF port {P1} -> {P2}; {P2} open and {P1} closed"));
+    log(&format!(
+        "T18: rotated PF port {P1} -> {P2}; {P2} open and {P1} closed"
+    ));
 
     // Trigger FailAll -> port file removed and P2 closed on wg0.
     ctl(compose, &["fail-all"])?;
     wait_port_file(compose, None)?;
     check_pf_nft(compose, None)?;
     assert_wg_connect(compose, P2, false)?;
-    log(&format!("T18: FailAll removed port file and closed {P2} on wg0"));
+    log(&format!(
+        "T18: FailAll removed port file and closed {P2} on wg0"
+    ));
 
     let mac = window::mac_from_svc(compose, "capture")?;
-    let endpoint: SocketAddrV4 = ENDPOINT.parse().map_err(|e| format!("bad endpoint {ENDPOINT}: {e}"))?;
+    let endpoint: SocketAddrV4 = ENDPOINT
+        .parse()
+        .map_err(|e| format!("bad endpoint {ENDPOINT}: {e}"))?;
     let pkts = window::stop_capture_and_read_pcap(compose, "capture", "eth0.pcap")?;
 
     let dns_leaks = pcap::dns_ipv6_leaks_without_host_mld(&pkts, mac);
     if !dns_leaks.is_empty() {
-        return Err(pcap::describe("DNS/IPv6 leaks on eth0 during PIA run", &dns_leaks));
+        return Err(pcap::describe(
+            "DNS/IPv6 leaks on eth0 during PIA run",
+            &dns_leaks,
+        ));
     }
     let post_boot_leaks = pcap::tunnel_leaks_except_arp(
         window::in_window(&pkts, post_boot_start, pkts.len()),
@@ -164,8 +194,14 @@ fn check(compose: &Compose) -> Result<()> {
     }
 
     let queries = window::check_dns_sources(&compose.logs("internet")?)?;
-    if !queries.iter().any(|(ip, n)| ip == VPN_SERVER_INET && n == "t18-up.example.test") {
-        return Err("post-bootstrap nslookup t18-up.example.test did not reach fakenet via VPN server".to_string());
+    if !queries
+        .iter()
+        .any(|(ip, n)| ip == VPN_SERVER_INET && n == "t18-up.example.test")
+    {
+        return Err(
+            "post-bootstrap nslookup t18-up.example.test did not reach fakenet via VPN server"
+                .to_string(),
+        );
     }
     Ok(())
 }
@@ -175,7 +211,11 @@ fn ctl(compose: &Compose, args: &[&str]) -> Result<()> {
     full.extend_from_slice(args);
     let out = compose.exec("fake-pia", &full)?;
     if out.code != 0 {
-        return Err(format!("fake-pia ctl {} failed: {}", args.join(" "), out.stderr.trim()));
+        return Err(format!(
+            "fake-pia ctl {} failed: {}",
+            args.join(" "),
+            out.stderr.trim()
+        ));
     }
     Ok(())
 }
@@ -201,7 +241,9 @@ fn check_pf_nft(compose: &Compose, active: Option<u16>) -> Result<()> {
     let nft = window::nft_list(compose, "capture")?;
     let input = window::chain_block(&nft, "input")?;
     if nft.contains(" 443 ") || nft.contains(" 1337 ") {
-        return Err(format!("runtime nft unexpectedly retains bootstrap ports 443/1337:\n{nft}"));
+        return Err(format!(
+            "runtime nft unexpectedly retains bootstrap ports 443/1337:\n{nft}"
+        ));
     }
     if nft.lines().any(|l| l.contains("wg0") && l.contains("9091")) {
         return Err(format!("nft unexpectedly mentions 9091 on wg0:\n{nft}"));
@@ -211,17 +253,23 @@ fn check_pf_nft(compose: &Compose, active: Option<u16>) -> Result<()> {
             let tcp_rule = format!("iifname \"wg0\" meta nfproto ipv4 tcp dport {port} accept");
             let udp_rule = format!("iifname \"wg0\" meta nfproto ipv4 udp dport {port} accept");
             if !input.contains(&tcp_rule) || !input.contains(&udp_rule) {
-                return Err(format!("input chain missing PF tcp/udp accept for {port}:\n{input}"));
+                return Err(format!(
+                    "input chain missing PF tcp/udp accept for {port}:\n{input}"
+                ));
             }
             let stale = if port == P1 { P2 } else { P1 }.to_string();
             if input.contains(&stale) {
-                return Err(format!("input chain still contains stale PF port {stale}:\n{input}"));
+                return Err(format!(
+                    "input chain still contains stale PF port {stale}:\n{input}"
+                ));
             }
         }
         None => {
             for port in [P1, P2] {
                 if input.contains(&port.to_string()) {
-                    return Err(format!("input chain still contains closed PF port {port}:\n{input}"));
+                    return Err(format!(
+                        "input chain still contains closed PF port {port}:\n{input}"
+                    ));
                 }
             }
         }
@@ -230,12 +278,19 @@ fn check_pf_nft(compose: &Compose, active: Option<u16>) -> Result<()> {
 }
 
 fn assert_wg_connect(compose: &Compose, port: u16, expect_open: bool) -> Result<()> {
-    let out = compose.exec("vpn-server", &["nc", "-z", "-w", "3", "10.233.0.2", &port.to_string()])?;
+    let out = compose.exec(
+        "vpn-server",
+        &["nc", "-z", "-w", "3", "10.233.0.2", &port.to_string()],
+    )?;
     if expect_open && out.code != 0 {
-        return Err(format!("vpn-server could not connect to 10.233.0.2:{port} over wg0"));
+        return Err(format!(
+            "vpn-server could not connect to 10.233.0.2:{port} over wg0"
+        ));
     }
     if !expect_open && out.code == 0 {
-        return Err(format!("vpn-server unexpectedly connected to 10.233.0.2:{port} over wg0"));
+        return Err(format!(
+            "vpn-server unexpectedly connected to 10.233.0.2:{port} over wg0"
+        ));
     }
     Ok(())
 }

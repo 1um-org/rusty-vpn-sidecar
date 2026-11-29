@@ -19,7 +19,9 @@ fn check(s: &Session) -> Result<()> {
     log("T1: echo probe OK, adding torrent");
     s.rpc().add_torrent(&s.torrent)?;
     let want = format!("announce from {VPN_SERVER_INET}");
-    docker::wait_for(&format!("tracker log `{want}`"), Duration::from_secs(90), || {
-        Ok(s.compose.logs("internet")?.contains(&want))
-    })
+    docker::wait_for(
+        &format!("tracker log `{want}`"),
+        Duration::from_secs(90),
+        || Ok(s.compose.logs("internet")?.contains(&want)),
+    )
 }

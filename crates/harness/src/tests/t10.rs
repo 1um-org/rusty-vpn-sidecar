@@ -23,7 +23,10 @@ fn measure(s: &Session) -> Result<()> {
         .output()
         .map_err(|e| format!("docker stats: {e}"))?;
     if !out.status.success() {
-        return Err(format!("docker stats failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        return Err(format!(
+            "docker stats failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
     }
     let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let bytes = parse_usage(&raw)?;
@@ -48,7 +51,10 @@ fn parse_usage(raw: &str) -> Result<f64> {
         .find(|c: char| c.is_ascii_alphabetic())
         .ok_or_else(|| format!("unparseable memory usage: {raw:?}"))?;
     let (num, unit) = used.split_at(split);
-    let value: f64 = num.trim().parse().map_err(|_| format!("unparseable memory usage: {raw:?}"))?;
+    let value: f64 = num
+        .trim()
+        .parse()
+        .map_err(|_| format!("unparseable memory usage: {raw:?}"))?;
     let factor = match unit.trim() {
         "B" => 1.0,
         "kB" | "KB" => 1e3,
@@ -69,7 +75,10 @@ mod tests {
     #[test]
     fn parses_docker_stats_units() {
         assert_eq!(parse_usage("1KiB / 2GiB").unwrap(), 1024.0);
-        assert_eq!(parse_usage("3.5MiB / 1.9GiB").unwrap(), 3.5 * 1024.0 * 1024.0);
+        assert_eq!(
+            parse_usage("3.5MiB / 1.9GiB").unwrap(),
+            3.5 * 1024.0 * 1024.0
+        );
         assert!(parse_usage("garbage").is_err());
     }
 }

@@ -90,7 +90,11 @@ fn bring_up_until_ok(conf: &Conf, gw: &str) {
 fn bring_up(conf: &Conf, gw: &str) -> Result<(), String> {
     // Best-effort cleanup of a wg0 left over from a previous attempt.
     let _ = sh("ip", &["link", "del", IFACE]);
-    step("ip link add wg0 type wireguard", "ip", &["link", "add", IFACE, "type", "wireguard"])?;
+    step(
+        "ip link add wg0 type wireguard",
+        "ip",
+        &["link", "add", IFACE, "type", "wireguard"],
+    )?;
     write_wg_conf(conf)?;
     println!("[control] wrote {WG_TMP_PATH}");
     let setconf = step(
@@ -100,7 +104,11 @@ fn bring_up(conf: &Conf, gw: &str) -> Result<(), String> {
     );
     let _ = std::fs::remove_file(WG_TMP_PATH);
     setconf?;
-    step("ip address add <Address> dev wg0", "ip", &["address", "add", &conf.address, "dev", IFACE])?;
+    step(
+        "ip address add <Address> dev wg0",
+        "ip",
+        &["address", "add", &conf.address, "dev", IFACE],
+    )?;
     step("ip link set wg0 up", "ip", &["link", "set", IFACE, "up"])?;
     let ep_route = format!("{}/32", endpoint_ip(&conf.endpoint));
     step(
@@ -158,8 +166,7 @@ fn write_wg_conf(conf: &Conf) -> Result<(), String> {
         s.push_str(&format!("PersistentKeepalive = {k}\n"));
     }
     if let Some(parent) = Path::new(WG_TMP_PATH).parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create {}: {e}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(true).mode(0o600);
@@ -231,7 +238,11 @@ fn load_conf() -> Result<Conf, String> {
             continue;
         }
         if let Some((k, v)) = line.split_once('=') {
-            kv.push((section.clone(), k.trim().to_ascii_lowercase(), v.trim().to_string()));
+            kv.push((
+                section.clone(),
+                k.trim().to_ascii_lowercase(),
+                v.trim().to_string(),
+            ));
         }
     }
     let get = |sec: &str, key: &str| -> Option<String> {

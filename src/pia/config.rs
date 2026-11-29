@@ -125,7 +125,9 @@ impl PiaEnv {
         Self::from_map(&mut map)
     }
 
-    pub(crate) fn from_map(map: &mut BTreeMap<String, Zeroizing<String>>) -> Result<Self, EnvError> {
+    pub(crate) fn from_map(
+        map: &mut BTreeMap<String, Zeroizing<String>>,
+    ) -> Result<Self, EnvError> {
         for key in map.keys() {
             if key.starts_with("PIA_") && !KNOWN_PIA_KEYS.contains(&key.as_str()) {
                 return Err(env_err(format!("unknown PIA environment variable {key}")));

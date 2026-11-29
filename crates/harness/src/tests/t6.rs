@@ -36,8 +36,13 @@ fn body(s: &Session) -> Result<()> {
     let log = s.compose.logs("internet")?;
     let queries = window::check_dns_sources(&log)?;
     let up_name = "t6-up.example.test";
-    if !queries.iter().any(|(ip, n)| ip == VPN_SERVER_INET && n == up_name) {
-        return Err(format!("G1: up-case name {up_name} never reached fakenet from {VPN_SERVER_INET}"));
+    if !queries
+        .iter()
+        .any(|(ip, n)| ip == VPN_SERVER_INET && n == up_name)
+    {
+        return Err(format!(
+            "G1: up-case name {up_name} never reached fakenet from {VPN_SERVER_INET}"
+        ));
     }
     Ok(())
 }

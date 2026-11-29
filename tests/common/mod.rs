@@ -154,10 +154,7 @@ pub fn expected_runtime_ruleset(cfg: &vpn_sidecar::firewall::RuntimeFirewallConf
         output_extra,
         "\t\toifname \"{outer}\" meta mark {mark_hex} ip daddr {ep_ip} udp dport {ep_port} accept"
     );
-    let _ = writeln!(
-        output_extra,
-        "\t\toifname \"wg0\" meta nfproto ipv4 accept"
-    );
+    let _ = writeln!(output_extra, "\t\toifname \"wg0\" meta nfproto ipv4 accept");
     for cidr in &cidrs {
         for &port in &cfg.rpc_ports {
             let _ = writeln!(

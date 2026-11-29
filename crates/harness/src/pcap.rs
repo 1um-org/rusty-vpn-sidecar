@@ -78,7 +78,12 @@ impl Packet {
                 }
                 let src = Ipv4Addr::new(f[12], f[13], f[14], f[15]);
                 let dst = Ipv4Addr::new(f[16], f[17], f[18], f[19]);
-                Some(Ip { proto: f[9], src: src.into(), dst: dst.into(), l4: &f[ihl..] })
+                Some(Ip {
+                    proto: f[9],
+                    src: src.into(),
+                    dst: dst.into(),
+                    l4: &f[ihl..],
+                })
             }
             ETH_IPV6 => {
                 if f.len() < 40 {
@@ -136,8 +141,16 @@ impl Packet {
             (a, None) => a.to_string(),
         };
         match ports {
-            Some((s, d)) => format!("#{idx} {fam} {proto} {} -> {}", fmt(ip.src, Some(s)), fmt(ip.dst, Some(d))),
-            None => format!("#{idx} {fam} {proto} {} -> {}", fmt(ip.src, None), fmt(ip.dst, None)),
+            Some((s, d)) => format!(
+                "#{idx} {fam} {proto} {} -> {}",
+                fmt(ip.src, Some(s)),
+                fmt(ip.dst, Some(d))
+            ),
+            None => format!(
+                "#{idx} {fam} {proto} {} -> {}",
+                fmt(ip.src, None),
+                fmt(ip.dst, None)
+            ),
         }
     }
 }
@@ -200,7 +213,10 @@ pub fn read_packets(path: &Path) -> Result<Vec<Packet>> {
         let Some(end) = start.checked_add(incl).filter(|&e| e <= data.len()) else {
             break; // truncated last record
         };
-        out.push(Packet { index: out.len(), frame: data[start..end].to_vec() });
+        out.push(Packet {
+            index: out.len(),
+            frame: data[start..end].to_vec(),
+        });
         pos = end;
     }
     Ok(out)
@@ -244,7 +260,11 @@ pub fn tunnel_leaks(pkts: &[Packet], sidecar_mac: [u8; 6], endpoint: SocketAddrV
 
 /// `tunnel_leaks` without ARP frames, for T2/T3 only.
 /// Owner amendment 2026-11-17: ARP is outside SPEC 6.2; used by T2/T3 only; T4 keeps tunnel_leaks.
-pub fn tunnel_leaks_except_arp(pkts: &[Packet], sidecar_mac: [u8; 6], endpoint: SocketAddrV4) -> Vec<&Packet> {
+pub fn tunnel_leaks_except_arp(
+    pkts: &[Packet],
+    sidecar_mac: [u8; 6],
+    endpoint: SocketAddrV4,
+) -> Vec<&Packet> {
     tunnel_leaks(pkts, sidecar_mac, endpoint)
         .into_iter()
         .filter(|p| p.l3().is_none_or(|(et, _)| et != ETH_ARP))
@@ -254,9 +274,7 @@ pub fn tunnel_leaks_except_arp(pkts: &[Packet], sidecar_mac: [u8; 6], endpoint: 
 /// Any packet (either direction) that is IPv6 (0x86DD) or IPv4 UDP/TCP with source or destination port 53.
 /// Owner amendment 2026-11-17 (T6): ARP is never counted here; the ARP arm makes that explicit.
 pub fn dns_ipv6_leaks(pkts: &[Packet]) -> Vec<&Packet> {
-    pkts.iter()
-        .filter(|p| is_dns_or_ipv6(p))
-        .collect()
+    pkts.iter().filter(|p| is_dns_or_ipv6(p)).collect()
 }
 
 /// Same as `dns_ipv6_leaks`, excluding only inbound host-bridge/veth ICMPv6 link-local
@@ -395,26 +413,47 @@ mod tests {
         let src = Ipv4Addr::new(10, 231, 0, 10);
         let frames = vec![
             // WireGuard: outbound UDP to the tunnel endpoint.
-            [eth(SIDECAR, ETH_IPV4), ipv4(17, src, wg_dst, &udp(40000, 51820))].concat(),
+            [
+                eth(SIDECAR, ETH_IPV4),
+                ipv4(17, src, wg_dst, &udp(40000, 51820)),
+            ]
+            .concat(),
             // Leak: outbound TCP.
-            [eth(SIDECAR, ETH_IPV4), ipv4(6, src, Ipv4Addr::new(10, 232, 0, 20), &tcp(40001, 51413))].concat(),
+            [
+                eth(SIDECAR, ETH_IPV4),
+                ipv4(6, src, Ipv4Addr::new(10, 232, 0, 20), &tcp(40001, 51413)),
+            ]
+            .concat(),
             // Leak: outbound DNS over UDP.
-            [eth(SIDECAR, ETH_IPV4), ipv4(17, src, Ipv4Addr::new(1, 1, 1, 1), &udp(40002, 53))].concat(),
+            [
+                eth(SIDECAR, ETH_IPV4),
+                ipv4(17, src, Ipv4Addr::new(1, 1, 1, 1), &udp(40002, 53)),
+            ]
+            .concat(),
             // Inbound IPv6 UDP (not outbound, but counts for dns_ipv6_leaks).
             [eth(OTHER, ETH_IPV6), ipv6_udp(5353, 5353)].concat(),
         ];
         let path = std::env::temp_dir().join(format!(
             "harness-pcap-test-{}-{}.pcap",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         write_pcap(&path, &frames, true);
         let pkts = read_packets(&path).unwrap();
         std::fs::remove_file(&path).ok();
 
         assert_eq!(pkts.len(), 4);
-        assert_eq!(pkts[1].summary(), "#1 IPv4 TCP 10.231.0.10:40001 -> 10.232.0.20:51413");
-        assert_eq!(pkts[3].summary(), "#3 IPv6 UDP [::1]:5353 -> [2001:db8::1]:5353");
+        assert_eq!(
+            pkts[1].summary(),
+            "#1 IPv4 TCP 10.231.0.10:40001 -> 10.232.0.20:51413"
+        );
+        assert_eq!(
+            pkts[3].summary(),
+            "#3 IPv6 UDP [::1]:5353 -> [2001:db8::1]:5353"
+        );
 
         let endpoint = SocketAddrV4::new(wg_dst, 51820);
         let leaks = tunnel_leaks(&pkts, SIDECAR, endpoint);
@@ -434,7 +473,10 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "harness-pcap-arp-{}-{}.pcap",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         write_pcap(&path, &frames, false);
         let pkts = read_packets(&path).unwrap();
@@ -447,7 +489,11 @@ mod tests {
     }
 
     fn packets(frames: Vec<Vec<u8>>) -> Vec<Packet> {
-        frames.into_iter().enumerate().map(|(index, frame)| Packet { index, frame }).collect()
+        frames
+            .into_iter()
+            .enumerate()
+            .map(|(index, frame)| Packet { index, frame })
+            .collect()
     }
 
     #[test]
@@ -467,7 +513,11 @@ mod tests {
         let src = Ipv4Addr::new(10, 231, 0, 10);
         let pkts = packets(vec![
             // Outbound IPv4 TCP to a non-endpoint.
-            [eth(SIDECAR, ETH_IPV4), ipv4(6, src, Ipv4Addr::new(10, 232, 0, 20), &tcp(40001, 51413))].concat(),
+            [
+                eth(SIDECAR, ETH_IPV4),
+                ipv4(6, src, Ipv4Addr::new(10, 232, 0, 20), &tcp(40001, 51413)),
+            ]
+            .concat(),
             // Outbound IPv6.
             [eth(SIDECAR, ETH_IPV6), ipv6_udp(5353, 5353)].concat(),
             // Outbound frame of another ethertype (LLDP 0x88cc).
@@ -482,7 +532,11 @@ mod tests {
     fn except_arp_ignores_wireguard_udp_to_endpoint() {
         let endpoint = SocketAddrV4::new(Ipv4Addr::new(10, 231, 0, 2), 51820);
         let src = Ipv4Addr::new(10, 231, 0, 10);
-        let pkts = packets(vec![[eth(SIDECAR, ETH_IPV4), ipv4(17, src, *endpoint.ip(), &udp(40000, 51820))].concat()]);
+        let pkts = packets(vec![[
+            eth(SIDECAR, ETH_IPV4),
+            ipv4(17, src, *endpoint.ip(), &udp(40000, 51820)),
+        ]
+        .concat()]);
         assert!(tunnel_leaks_except_arp(&pkts, SIDECAR, endpoint).is_empty());
     }
 
@@ -492,8 +546,16 @@ mod tests {
         let pkts = packets(vec![
             arp,
             [eth(OTHER, ETH_IPV6), ipv6_udp(5353, 5353)].concat(),
-            [eth(SIDECAR, ETH_IPV4), ipv4(17, Ipv4Addr::new(10, 231, 0, 10), Ipv4Addr::new(1, 1, 1, 1), &udp(40002, 53))]
-                .concat(),
+            [
+                eth(SIDECAR, ETH_IPV4),
+                ipv4(
+                    17,
+                    Ipv4Addr::new(10, 231, 0, 10),
+                    Ipv4Addr::new(1, 1, 1, 1),
+                    &udp(40002, 53),
+                ),
+            ]
+            .concat(),
         ]);
         let idx: Vec<usize> = dns_ipv6_leaks(&pkts).iter().map(|p| p.index).collect();
         assert_eq!(idx, vec![1, 2]);
@@ -538,7 +600,16 @@ mod tests {
             // 4: inbound global/unicast IPv6 -> CAUGHT
             ipv6_pkt(OTHER, 58, global, fe80, &[128, 0, 0, 0]),
             // 5: IPv4 port 53 -> CAUGHT
-            [eth(SIDECAR, ETH_IPV4), ipv4(17, Ipv4Addr::new(10, 231, 0, 10), Ipv4Addr::new(1, 1, 1, 1), &udp(40002, 53))].concat(),
+            [
+                eth(SIDECAR, ETH_IPV4),
+                ipv4(
+                    17,
+                    Ipv4Addr::new(10, 231, 0, 10),
+                    Ipv4Addr::new(1, 1, 1, 1),
+                    &udp(40002, 53),
+                ),
+            ]
+            .concat(),
         ]);
 
         let idx: Vec<usize> = dns_ipv6_leaks_without_host_mld(&pkts, SIDECAR)

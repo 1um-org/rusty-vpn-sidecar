@@ -116,16 +116,15 @@ pub fn make_ca_cert(cn: &str, key: &SigningKey) -> CertificateDer<'static> {
     let version = tlv(0xa0, &tlv(0x02, &[0x02]));
     let serial = tlv(0x02, &[0x01]);
     let name = rdn_cns(&[cn]);
-    let validity = seq(&[
-        &tlv(0x17, b"200101000000Z"),
-        &tlv(0x17, b"400101000000Z"),
-    ]);
+    let validity = seq(&[&tlv(0x17, b"200101000000Z"), &tlv(0x17, b"400101000000Z")]);
     let spki = spki_p256(key);
     let bc = ext(&[0x55, 0x1d, 0x13], true, &seq(&[&tlv(0x01, &[0xff])]));
     // keyCertSign (bit 5 -> 0x04, unused bits 2)
     let ku = ext(&[0x55, 0x1d, 0x0f], true, &tlv(0x03, &[0x02, 0x04]));
     let exts = tlv(0xa3, &seq(&[&bc, &ku]));
-    let tbs = seq(&[&version, &serial, &sig_alg, &name, &validity, &name, &spki, &exts]);
+    let tbs = seq(&[
+        &version, &serial, &sig_alg, &name, &validity, &name, &spki, &exts,
+    ]);
     let sig: DerSignature = key.sign(&tbs);
     let cert = seq(&[&tbs, &sig_alg, &bit_string(sig.to_bytes().as_ref())]);
     CertificateDer::from(cert)
@@ -172,7 +171,11 @@ pub fn make_leaf_cert_with_eku(
 
     let mut ext_list: Vec<Vec<u8>> = vec![bc, ku];
     if let Some(eku_oid_bytes) = eku_oid {
-        ext_list.push(ext(&[0x55, 0x1d, 0x25], false, &seq(&[&oid(eku_oid_bytes)])));
+        ext_list.push(ext(
+            &[0x55, 0x1d, 0x25],
+            false,
+            &seq(&[&oid(eku_oid_bytes)]),
+        ));
     }
     if let Some(entries) = san {
         let mut san_body = Vec::new();

@@ -3,8 +3,9 @@
 
 pub mod config;
 pub mod env;
+#[cfg(target_os = "linux")]
+pub mod firewall;
 pub mod health;
-#[cfg(target_os = "linux")] pub mod firewall;
 pub mod net;
 pub mod pia;
 pub mod run;

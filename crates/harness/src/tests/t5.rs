@@ -18,21 +18,36 @@ fn check(s: &Session) -> Result<()> {
     log("T5: transfer running, removing vpn container");
     s.compose.rm("vpn")?;
 
-    match s.compose.exec(TORRENT, &["curl", "-s", "--max-time", "5", ECHO_URL]) {
+    match s
+        .compose
+        .exec(TORRENT, &["curl", "-s", "--max-time", "5", ECHO_URL])
+    {
         Ok(out) if out.code == 0 => {
-            return Err(format!("probe reached echo after compose rm: {}", out.stdout.trim()));
+            return Err(format!(
+                "probe reached echo after compose rm: {}",
+                out.stdout.trim()
+            ));
         }
         Ok(_) => {}
-        Err(e) => log(&format!("T5: probe exec failed, counted as failed probe: {e}")),
+        Err(e) => log(&format!(
+            "T5: probe exec failed, counted as failed probe: {e}"
+        )),
     }
 
     let ifs = s.compose.exec(TORRENT, &["ls", "/sys/class/net"])?;
     if ifs.code != 0 {
-        return Err(format!("list interfaces: exit {}: {}", ifs.code, ifs.stderr.trim()));
+        return Err(format!(
+            "list interfaces: exit {}: {}",
+            ifs.code,
+            ifs.stderr.trim()
+        ));
     }
     let names: Vec<&str> = ifs.stdout.split_whitespace().collect();
     if names != ["lo"] {
-        return Err(format!("expected only lo in transmission-vpn namespace, found: {}", names.join(" ")));
+        return Err(format!(
+            "expected only lo in transmission-vpn namespace, found: {}",
+            names.join(" ")
+        ));
     }
     Ok(())
 }

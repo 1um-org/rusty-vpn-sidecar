@@ -53,7 +53,11 @@ pub fn seed(compose: &Compose) -> Result<Vec<u8>> {
         if out.code == 0 {
             break;
         }
-        if compose.exec(SEEDER, &["test", "-f", "/torrents/payload.torrent"])?.code == 0 {
+        if compose
+            .exec(SEEDER, &["test", "-f", "/torrents/payload.torrent"])?
+            .code
+            == 0
+        {
             break;
         }
         if Instant::now() >= deadline {
@@ -91,7 +95,10 @@ pub fn seed(compose: &Compose) -> Result<Vec<u8>> {
             break;
         }
         if Instant::now() >= deadline {
-            return Err(format!("add torrent over RPC failed: {}", add.stderr.trim()));
+            return Err(format!(
+                "add torrent over RPC failed: {}",
+                add.stderr.trim()
+            ));
         }
         std::thread::sleep(Duration::from_secs(2));
     }
@@ -100,9 +107,10 @@ pub fn seed(compose: &Compose) -> Result<Vec<u8>> {
     loop {
         let out = compose.exec(SEEDER, &["transmission-remote", "localhost:9091", "-l"])?;
         let seeding = out.code == 0
-            && out.stdout.lines().any(|l| {
-                l.contains("100%") && (l.contains("Seeding") || l.contains("Idle"))
-            });
+            && out
+                .stdout
+                .lines()
+                .any(|l| l.contains("100%") && (l.contains("Seeding") || l.contains("Idle")));
         if seeding {
             break;
         }

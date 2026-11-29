@@ -30,14 +30,8 @@ fn run_case(test_id: &str, bad_env: bool) -> Result<()> {
          \x20     net-holder:\n\
          \x20       condition: service_started\n"
     };
-    let override_yaml = window::holder_override_yaml(
-        &compose,
-        "net-holder",
-        HOLDER_CMD,
-        "",
-        true,
-        vpn_extra,
-    );
+    let override_yaml =
+        window::holder_override_yaml(&compose, "net-holder", HOLDER_CMD, "", true, vpn_extra);
     window::set_override(&mut compose, &override_yaml)?;
     if !bad_env {
         keys::write_file_checked(
@@ -56,11 +50,18 @@ fn check(compose: &Compose, bad_env: bool) -> Result<()> {
     // same-subnet reachability BEFORE vpn applies `drop_all`.
     compose.up("vpn", &["net-holder", "lan-client", "internet"])?;
     window::wait_pcap_ready(compose, "eth0.pcap")?;
-    docker::wait_for("pre-drop_all reachability to 10.231.0.30:8099", Duration::from_secs(15), || {
-        Ok(compose
-            .exec("net-holder", &["nc", "-z", "-w", "2", "10.231.0.30", "8099"])
-            .is_ok_and(|o| o.code == 0))
-    })?;
+    docker::wait_for(
+        "pre-drop_all reachability to 10.231.0.30:8099",
+        Duration::from_secs(15),
+        || {
+            Ok(compose
+                .exec(
+                    "net-holder",
+                    &["nc", "-z", "-w", "2", "10.231.0.30", "8099"],
+                )
+                .is_ok_and(|o| o.code == 0))
+        },
+    )?;
     let pcap_start = window::read_pcap(compose, "eth0.pcap")?.len();
 
     compose.up("vpn", &["vpn"])?;
@@ -83,7 +84,10 @@ fn check(compose: &Compose, bad_env: bool) -> Result<()> {
     let nft = window::nft_list(compose, "net-holder")?;
     window::assert_drop_all_ruleset(&nft)?;
 
-    let blocked_lan = compose.exec("net-holder", &["nc", "-z", "-w", "2", "10.231.0.30", "8099"])?;
+    let blocked_lan = compose.exec(
+        "net-holder",
+        &["nc", "-z", "-w", "2", "10.231.0.30", "8099"],
+    )?;
     if blocked_lan.code == 0 {
         return Err("net-holder still reached 10.231.0.30:8099 under drop_all".to_string());
     }

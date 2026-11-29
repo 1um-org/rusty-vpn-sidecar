@@ -20,7 +20,14 @@ pub fn run() -> Result<()> {
 fn check(compose: &Compose) -> Result<()> {
     compose.up(
         "vpn",
-        &["vpn", "transmission-vpn", "vpn-server", "lan-client", "capture", "internet"],
+        &[
+            "vpn",
+            "transmission-vpn",
+            "vpn-server",
+            "lan-client",
+            "capture",
+            "internet",
+        ],
     )?;
     compose.wait_healthy("vpn", Duration::from_secs(120))?;
     window::wait_web_ui_ok(compose, "lan-client", RPC_URL, Duration::from_secs(60))?;
@@ -38,7 +45,9 @@ fn check(compose: &Compose) -> Result<()> {
 
     let probe = compose.exec("vpn-server", &["nc", "-z", "-w", "3", "10.233.0.2", "9091"])?;
     if probe.code == 0 {
-        return Err("vpn-server reached 10.233.0.2:9091 over wg0 (expected firewall block)".to_string());
+        return Err(
+            "vpn-server reached 10.233.0.2:9091 over wg0 (expected firewall block)".to_string(),
+        );
     }
 
     let nft = window::nft_list(compose, "capture")?;

@@ -38,17 +38,23 @@ fn check(compose: &Compose) -> Result<()> {
     compose.wait_healthy("vpn", Duration::from_secs(120))?;
 
     window::wait_web_ui_ok(compose, "lan2-client", RPC_URL, Duration::from_secs(60))?;
-    log("T14: lan2-client (10.234.0.30) allowed on 9091; checking lan-client (10.231.0.30) blocked");
+    log(
+        "T14: lan2-client (10.234.0.30) allowed on 9091; checking lan-client (10.231.0.30) blocked",
+    );
 
     window::assert_curl_fails(compose, "lan-client", RPC_URL, 3)?;
 
     let nft = window::nft_list(compose, "capture")?;
     let input_chain = window::chain_block(&nft, "input")?;
     if !input_chain.contains("ip saddr 10.234.0.0/24 tcp dport 9091 accept") {
-        return Err(format!("input chain missing 10.234.0.0/24 allow rule:\n{input_chain}"));
+        return Err(format!(
+            "input chain missing 10.234.0.0/24 allow rule:\n{input_chain}"
+        ));
     }
     if nft.contains("10.0.0.0/8") || nft.contains("10.231.0.0/24") {
-        return Err(format!("nft ruleset unexpectedly allows default/LAN subnet:\n{nft}"));
+        return Err(format!(
+            "nft ruleset unexpectedly allows default/LAN subnet:\n{nft}"
+        ));
     }
     Ok(())
 }

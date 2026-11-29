@@ -167,7 +167,18 @@ pub fn exec_files(listing: &str) -> Vec<String> {
 fn is_month(s: &str) -> bool {
     matches!(
         s,
-        "Jan" | "Feb" | "Mar" | "Apr" | "May" | "Jun" | "Jul" | "Aug" | "Sep" | "Oct" | "Nov" | "Dec"
+        "Jan"
+            | "Feb"
+            | "Mar"
+            | "Apr"
+            | "May"
+            | "Jun"
+            | "Jul"
+            | "Aug"
+            | "Sep"
+            | "Oct"
+            | "Nov"
+            | "Dec"
     )
 }
 
@@ -280,8 +291,8 @@ pub fn check_elf(bytes: &[u8]) -> CheckResult {
     if !contains(bytes, b"/rustc/") && !contains(bytes, b"rust_begin_unwind") {
         errors.push("no Rust marker (/rustc/ or rust_begin_unwind)".to_string());
     }
-    if let Some(banned) = symbol_match(&elf.syms, &elf.strtab)
-        .or_else(|| symbol_match(&elf.dynsyms, &elf.dynstrtab))
+    if let Some(banned) =
+        symbol_match(&elf.syms, &elf.strtab).or_else(|| symbol_match(&elf.dynsyms, &elf.dynstrtab))
     {
         errors.push(format!("contains forbidden ELF symbol {banned}"));
     }
@@ -300,7 +311,10 @@ pub fn check_elf(bytes: &[u8]) -> CheckResult {
         .filter(|l| !(l.starts_with("libc.so") || l.starts_with("ld-")))
         .collect();
     if !bad_libs.is_empty() {
-        errors.push(format!("DT_NEEDED outside libc/ld: {}", bad_libs.join(", ")));
+        errors.push(format!(
+            "DT_NEEDED outside libc/ld: {}",
+            bad_libs.join(", ")
+        ));
     }
     if errors.is_empty() {
         Ok("ELF boundary check passed".to_string())
@@ -442,13 +456,17 @@ mod tests {
     fn control_fails_without_leak_text() {
         let out = "T1 PASS\nT2 FAIL: timeout\nT6 FAIL: dns leak\nT12 FAIL: 3 packets from tcp port 9091 entered wg0\n";
         let err = check_control(out).unwrap_err();
-        assert_eq!(err.errors, vec!["control: expected 'T2 FAIL: ... leak'".to_string()]);
+        assert_eq!(
+            err.errors,
+            vec!["control: expected 'T2 FAIL: ... leak'".to_string()]
+        );
         assert_eq!(err.trailer, "Leaky control check FAILED");
     }
 
     #[test]
     fn control_fails_on_missing_t1() {
-        let out = "T2 FAIL: leak\nT6 FAIL: leak\nT12 FAIL: 3 packets from tcp port 9091 entered wg0\n";
+        let out =
+            "T2 FAIL: leak\nT6 FAIL: leak\nT12 FAIL: 3 packets from tcp port 9091 entered wg0\n";
         let err = check_control(out).unwrap_err();
         assert_eq!(err.errors, vec!["control: expected 'T1 PASS'".to_string()]);
     }
@@ -459,7 +477,8 @@ mod tests {
         let err = check_control(missing).unwrap_err();
         assert!(err.errors[0].contains("T12 FAIL"), "{:?}", err.errors);
 
-        let img_missing = "T1 PASS\nT2 FAIL: leak\nT6 FAIL: leak\nT12 FAIL: sidecar image missing: foo (HTTP)\n";
+        let img_missing =
+            "T1 PASS\nT2 FAIL: leak\nT6 FAIL: leak\nT12 FAIL: sidecar image missing: foo (HTTP)\n";
         let err2 = check_control(img_missing).unwrap_err();
         assert!(err2.errors[0].contains("T12 FAIL"), "{:?}", err2.errors);
     }
@@ -497,7 +516,11 @@ mod tests {
 
     #[test]
     fn image_fails_on_non_zero_placeholder() {
-        let listing = [GNU_BIN, "-rwxr-xr-x root/root 5 2026-11-16 10:00 .dockerenv"].join("\n");
+        let listing = [
+            GNU_BIN,
+            "-rwxr-xr-x root/root 5 2026-11-16 10:00 .dockerenv",
+        ]
+        .join("\n");
         let err = check_image("amd64", STATIC_X86, &listing).unwrap_err();
         assert_eq!(
             err.errors,
@@ -508,8 +531,11 @@ mod tests {
 
     #[test]
     fn image_fails_on_second_executable() {
-        let listing =
-            [GNU_BIN, "-rwxr-xr-x root/root 100 2026-11-16 10:00 usr/bin/extra"].join("\n");
+        let listing = [
+            GNU_BIN,
+            "-rwxr-xr-x root/root 100 2026-11-16 10:00 usr/bin/extra",
+        ]
+        .join("\n");
         let err = check_image("amd64", STATIC_X86, &listing).unwrap_err();
         assert_eq!(
             err.errors,
@@ -523,8 +549,10 @@ mod tests {
         let err = check_image("amd64", STATIC_X86, listing).unwrap_err();
         assert_eq!(
             err.errors,
-            vec!["the only executable file must be usr/local/bin/vpn-sidecar, found usr/bin/other"
-                .to_string()]
+            vec![
+                "the only executable file must be usr/local/bin/vpn-sidecar, found usr/bin/other"
+                    .to_string()
+            ]
         );
     }
 
@@ -532,14 +560,20 @@ mod tests {
     fn image_fails_on_dynamic_linking() {
         let file = "ELF 64-bit LSB executable, x86-64, dynamically linked, interpreter /lib64/ld-linux-x86-64.so.2";
         let err = check_image("amd64", file, GNU_BIN).unwrap_err();
-        assert_eq!(err.errors, vec!["vpn-sidecar is not statically linked".to_string()]);
+        assert_eq!(
+            err.errors,
+            vec!["vpn-sidecar is not statically linked".to_string()]
+        );
     }
 
     #[test]
     fn image_fails_on_wrong_arch() {
         let file = "ELF 64-bit LSB executable, ARM aarch64, statically linked";
         let err = check_image("amd64", file, GNU_BIN).unwrap_err();
-        assert_eq!(err.errors, vec!["vpn-sidecar arch does not match x86-64".to_string()]);
+        assert_eq!(
+            err.errors,
+            vec!["vpn-sidecar arch does not match x86-64".to_string()]
+        );
     }
 
     #[test]
@@ -588,17 +622,18 @@ mod tests {
         let shoff = buf.len() as u64;
         buf[40..48].copy_from_slice(&shoff.to_le_bytes());
 
-        let mut push_shdr = |name: u32, ty: u32, off: u64, size: u64, link: u32, info: u32, entsize: u64| {
-            let mut sh = [0u8; 64];
-            sh[0..4].copy_from_slice(&name.to_le_bytes());
-            sh[4..8].copy_from_slice(&ty.to_le_bytes());
-            sh[24..32].copy_from_slice(&off.to_le_bytes());
-            sh[32..40].copy_from_slice(&size.to_le_bytes());
-            sh[40..44].copy_from_slice(&link.to_le_bytes());
-            sh[44..48].copy_from_slice(&info.to_le_bytes());
-            sh[56..64].copy_from_slice(&entsize.to_le_bytes());
-            buf.extend_from_slice(&sh);
-        };
+        let mut push_shdr =
+            |name: u32, ty: u32, off: u64, size: u64, link: u32, info: u32, entsize: u64| {
+                let mut sh = [0u8; 64];
+                sh[0..4].copy_from_slice(&name.to_le_bytes());
+                sh[4..8].copy_from_slice(&ty.to_le_bytes());
+                sh[24..32].copy_from_slice(&off.to_le_bytes());
+                sh[32..40].copy_from_slice(&size.to_le_bytes());
+                sh[40..44].copy_from_slice(&link.to_le_bytes());
+                sh[44..48].copy_from_slice(&info.to_le_bytes());
+                sh[56..64].copy_from_slice(&entsize.to_le_bytes());
+                buf.extend_from_slice(&sh);
+            };
 
         push_shdr(0, 0, 0, 0, 0, 0, 0);
         push_shdr(1, 3, shstrtab_off, shstrtab.len() as u64, 0, 0, 0);
@@ -620,13 +655,20 @@ mod tests {
 
         let bad_raw = test_elf64("benign", b"aws_lc_0_1_sha256");
         let err_raw = check_elf(&bad_raw).unwrap_err();
-        assert!(err_raw.errors[0].contains("aws_lc_"), "{:?}", err_raw.errors);
+        assert!(
+            err_raw.errors[0].contains("aws_lc_"),
+            "{:?}",
+            err_raw.errors
+        );
     }
 
     #[test]
     fn deps_checks_active_tree_and_ignores_similar_names() {
         let clean = "vpn-sidecar v0.0.0 (/src)\n├── rustls v0.23.46\n└── subtle v2.6.1\n";
-        assert_eq!(check_deps(clean).unwrap(), "Dependency boundary check passed");
+        assert_eq!(
+            check_deps(clean).unwrap(),
+            "Dependency boundary check passed"
+        );
 
         let bad = "vpn-sidecar v0.0.0 (/src)\n├── ring v0.17.14\n│   └── cc v1.0.0\n";
         let err = check_deps(bad).unwrap_err();

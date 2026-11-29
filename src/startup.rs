@@ -35,8 +35,8 @@ pub fn read_bounded_file(
     max_bytes: u64,
     kind: &str,
 ) -> Result<Zeroizing<Vec<u8>>, String> {
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    let meta =
+        std::fs::symlink_metadata(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     if !meta.file_type().is_file() {
         return Err(format!(
             "read {}: {kind} must be a regular file",
@@ -298,7 +298,10 @@ fn fail(log: &mut dyn FnMut(&str), msg: String) -> String {
 /// CA cert, and outer-network checks run before `drop_all` is replaced. Any
 /// failure in post-`drop_all` setup deletes partial `wg0` and restores `drop_all`.
 #[cfg(target_os = "linux")]
-pub async fn startup(steps: &mut LinuxSteps, log: &mut dyn FnMut(&str)) -> Result<WgConfig, String> {
+pub async fn startup(
+    steps: &mut LinuxSteps,
+    log: &mut dyn FnMut(&str),
+) -> Result<WgConfig, String> {
     run_startup(Backend::Real(steps), log).await
 }
 
@@ -921,10 +924,16 @@ mod tests {
     #[test]
     fn validate_outer_iface_and_addrs_reject_invalid_inputs() {
         for bad in ["", "lo", "wg0", "too_long_iface_name", "en/0", "en 0"] {
-            assert!(validate_outer_iface_name(bad, "OUTER_IFACE").is_err(), "{bad}");
+            assert!(
+                validate_outer_iface_name(bad, "OUTER_IFACE").is_err(),
+                "{bad}"
+            );
         }
         for good in ["ens5", "enp1s0", "wan0"] {
-            assert!(validate_outer_iface_name(good, "OUTER_IFACE").is_ok(), "{good}");
+            assert!(
+                validate_outer_iface_name(good, "OUTER_IFACE").is_ok(),
+                "{good}"
+            );
         }
 
         assert!(validate_outer_addrs(&[]).is_err());
@@ -1112,7 +1121,10 @@ mod tests {
             fail: Some("validate_net"),
             ..Fake::good()
         };
-        assert_eq!(run(&mut net_fail).await.0.unwrap_err(), "validate_net failed");
+        assert_eq!(
+            run(&mut net_fail).await.0.unwrap_err(),
+            "validate_net failed"
+        );
         assert_eq!(net_fail.calls, vec!["drop_all", "env", "validate_net"]);
     }
 
@@ -1140,7 +1152,10 @@ mod tests {
                 "step {failing_step} must restore drop_all"
             );
             assert!(
-                steps.calls.windows(2).any(|w| w == ["tunnel_down", "drop_all"]),
+                steps
+                    .calls
+                    .windows(2)
+                    .any(|w| w == ["tunnel_down", "drop_all"]),
                 "step {failing_step} must roll back wg0 then drop_all: {:?}",
                 steps.calls
             );

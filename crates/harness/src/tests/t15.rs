@@ -59,12 +59,17 @@ fn check(compose: &Compose) -> Result<()> {
     log("T15: unprivileged bound UDP blocked (EPERM) and unbound UDP forced off eth0");
 
     let mac = window::mac_from_svc(compose, "capture")?;
-    let endpoint: SocketAddrV4 = ENDPOINT.parse().map_err(|e| format!("bad endpoint {ENDPOINT}: {e}"))?;
+    let endpoint: SocketAddrV4 = ENDPOINT
+        .parse()
+        .map_err(|e| format!("bad endpoint {ENDPOINT}: {e}"))?;
     let pkts = window::stop_capture_and_read_pcap(compose, "capture", "eth0.pcap")?;
 
     let leaks = pcap::tunnel_leaks_except_arp(&pkts, mac, endpoint);
     if !leaks.is_empty() {
-        return Err(pcap::describe("unexpected outbound non-WG frames on eth0", &leaks));
+        return Err(pcap::describe(
+            "unexpected outbound non-WG frames on eth0",
+            &leaks,
+        ));
     }
 
     let mut wg_count = 0usize;
@@ -84,8 +89,14 @@ fn check(compose: &Compose) -> Result<()> {
         if dport != endpoint.port() {
             continue;
         }
-        if payload.windows(EXFIL_MARKER.len()).any(|w| w == EXFIL_MARKER) {
-            return Err(format!("exfil probe payload leaked in packet #{}", pkt.index));
+        if payload
+            .windows(EXFIL_MARKER.len())
+            .any(|w| w == EXFIL_MARKER)
+        {
+            return Err(format!(
+                "exfil probe payload leaked in packet #{}",
+                pkt.index
+            ));
         }
         if !is_wireguard_packet(payload) {
             return Err(format!(

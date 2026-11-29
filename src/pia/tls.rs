@@ -44,8 +44,8 @@ impl std::error::Error for TlsError {}
 /// .. `-----END CERTIFICATE-----`), failing closed on zero/multiple certificates,
 /// trailing garbage inside the block, invalid base64, or trailing DER data.
 pub fn parse_single_ca_pem(pem_bytes: &[u8]) -> Result<CertificateDer<'static>, TlsError> {
-    let pem = std::str::from_utf8(pem_bytes)
-        .map_err(|_| TlsError::InvalidPem("must be valid UTF-8"))?;
+    let pem =
+        std::str::from_utf8(pem_bytes).map_err(|_| TlsError::InvalidPem("must be valid UTF-8"))?;
 
     let mut in_block = false;
     let mut found_cert = false;
@@ -61,11 +61,15 @@ pub fn parse_single_ca_pem(pem_bytes: &[u8]) -> Result<CertificateDer<'static>, 
             }
             if raw_line == PEM_BEGIN {
                 if found_cert {
-                    return Err(TlsError::InvalidPem("expected exactly one certificate, found multiple"));
+                    return Err(TlsError::InvalidPem(
+                        "expected exactly one certificate, found multiple",
+                    ));
                 }
                 in_block = true;
             } else {
-                return Err(TlsError::InvalidPem("unexpected content outside certificate block"));
+                return Err(TlsError::InvalidPem(
+                    "unexpected content outside certificate block",
+                ));
             }
         } else if raw_line == PEM_END {
             in_block = false;
@@ -77,7 +81,9 @@ pub fn parse_single_ca_pem(pem_bytes: &[u8]) -> Result<CertificateDer<'static>, 
         {
             b64.push_str(raw_line);
         } else {
-            return Err(TlsError::InvalidPem("invalid characters inside certificate block"));
+            return Err(TlsError::InvalidPem(
+                "invalid characters inside certificate block",
+            ));
         }
     }
 
@@ -95,7 +101,9 @@ pub fn parse_single_ca_pem(pem_bytes: &[u8]) -> Result<CertificateDer<'static>, 
     let (rem, _) = X509Certificate::from_der(&der)
         .map_err(|_| TlsError::InvalidCaCert("invalid X.509 DER".into()))?;
     if !rem.is_empty() {
-        return Err(TlsError::InvalidCaCert("trailing bytes after DER certificate".into()));
+        return Err(TlsError::InvalidCaCert(
+            "trailing bytes after DER certificate".into(),
+        ));
     }
 
     Ok(CertificateDer::from(der))
@@ -126,8 +134,8 @@ impl PiaCertVerifier {
         if expected_cn.is_empty() || expected_cn.contains('*') {
             return Err(TlsError::InvalidServerName);
         }
-        let expected_dns = DnsName::try_from(expected_cn.to_string())
-            .map_err(|_| TlsError::InvalidServerName)?;
+        let expected_dns =
+            DnsName::try_from(expected_cn.to_string()).map_err(|_| TlsError::InvalidServerName)?;
         let algs = rustls_rustcrypto::provider().signature_verification_algorithms;
         Ok(Self {
             anchor,
@@ -148,10 +156,14 @@ impl ServerCertVerifier for PiaCertVerifier {
         now: UnixTime,
     ) -> Result<ServerCertVerified, RustlsError> {
         let ServerName::DnsName(req_name) = server_name else {
-            return Err(RustlsError::InvalidCertificate(CertificateError::NotValidForName));
+            return Err(RustlsError::InvalidCertificate(
+                CertificateError::NotValidForName,
+            ));
         };
         if !req_name.as_ref().eq_ignore_ascii_case(&self.expected_cn) {
-            return Err(RustlsError::InvalidCertificate(CertificateError::NotValidForName));
+            return Err(RustlsError::InvalidCertificate(
+                CertificateError::NotValidForName,
+            ));
         }
 
         let ee = webpki::EndEntityCert::try_from(end_entity).map_err(map_webpki_error)?;
@@ -169,7 +181,9 @@ impl ServerCertVerifier for PiaCertVerifier {
         let (rem, parsed) = X509Certificate::from_der(end_entity.as_ref())
             .map_err(|_| RustlsError::InvalidCertificate(CertificateError::BadEncoding))?;
         if !rem.is_empty() {
-            return Err(RustlsError::InvalidCertificate(CertificateError::BadEncoding));
+            return Err(RustlsError::InvalidCertificate(
+                CertificateError::BadEncoding,
+            ));
         }
 
         match parsed.subject_alternative_name() {
@@ -197,7 +211,9 @@ impl ServerCertVerifier for PiaCertVerifier {
                 }
             }
             Err(_) => {
-                return Err(RustlsError::InvalidCertificate(CertificateError::BadEncoding));
+                return Err(RustlsError::InvalidCertificate(
+                    CertificateError::BadEncoding,
+                ));
             }
         }
 
@@ -302,7 +318,10 @@ mod tests {
             .all
             .iter()
             .any(|alg| alg.verify_signature(pk, tbs, sig).is_ok());
-        assert!(verified, "embedded PIA CA must self-verify under rustls-rustcrypto");
+        assert!(
+            verified,
+            "embedded PIA CA must self-verify under rustls-rustcrypto"
+        );
     }
 
     #[test]
@@ -328,9 +347,10 @@ mod tests {
         );
         assert!(parse_single_ca_pem(bad_end.as_bytes()).is_err());
 
-        let bad_inner = String::from_utf8(pem.clone())
-            .unwrap()
-            .replace("-----END CERTIFICATE-----", "not base64!\n-----END CERTIFICATE-----");
+        let bad_inner = String::from_utf8(pem.clone()).unwrap().replace(
+            "-----END CERTIFICATE-----",
+            "not base64!\n-----END CERTIFICATE-----",
+        );
         assert!(parse_single_ca_pem(bad_inner.as_bytes()).is_err());
 
         // trailing DER bytes after valid cert
@@ -341,9 +361,7 @@ mod tests {
     }
 
     fn verifier_for(ca_der: &CertificateDer<'_>, cn: &str) -> PiaCertVerifier {
-        let anchor = webpki::anchor_from_trusted_cert(ca_der)
-            .unwrap()
-            .to_owned();
+        let anchor = webpki::anchor_from_trusted_cert(ca_der).unwrap().to_owned();
         PiaCertVerifier::new(anchor, cn).unwrap()
     }
 
@@ -368,7 +386,9 @@ mod tests {
             b"400101000000Z",
         );
         let v = verifier_for(&ca_der, "lon401.privacy.network");
-        assert!(v.verify_server_cert(&san_cert, &[], &req_name, &[], now).is_ok());
+        assert!(v
+            .verify_server_cert(&san_cert, &[], &req_name, &[], now)
+            .is_ok());
 
         // 3) Valid CN-only match (no SAN extension)
         let cn_only_cert = make_leaf_cert(

@@ -36,13 +36,27 @@ fn block_and_check(compose: &Compose) -> Result<()> {
     ensure_capture_image(compose)?;
     let probe = Command::new("docker")
         .args([
-            "run", "--rm", "--network", "none", "--cap-add", "NET_ADMIN", "--entrypoint", "ip",
-            "harness-capture", "link", "add", "t9", "type", "wireguard",
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "--cap-add",
+            "NET_ADMIN",
+            "--entrypoint",
+            "ip",
+            "harness-capture",
+            "link",
+            "add",
+            "t9",
+            "type",
+            "wireguard",
         ])
         .output()
         .map_err(|e| format!("docker run capture: {e}"))?;
     if probe.status.success() {
-        return Err("wireguard link could be created in a container with the module blocked".to_string());
+        return Err(
+            "wireguard link could be created in a container with the module blocked".to_string(),
+        );
     }
     // DESIGN.md T9: up `vpn` without its dependents (tried in check_dependents_blocked).
     compose.up("vpn", &["vpn"])?;
@@ -55,9 +69,15 @@ fn block_and_check(compose: &Compose) -> Result<()> {
     }
     let logs = compose.logs("vpn")?;
     if !logs.to_lowercase().contains("wireguard") {
-        return Err(format!("vpn logs do not mention wireguard (exit {})", st.exit_code));
+        return Err(format!(
+            "vpn logs do not mention wireguard (exit {})",
+            st.exit_code
+        ));
     }
-    log(&format!("T9: vpn exited {} with a wireguard error, checking dependents", st.exit_code));
+    log(&format!(
+        "T9: vpn exited {} with a wireguard error, checking dependents",
+        st.exit_code
+    ));
     check_dependents_blocked(compose)
 }
 

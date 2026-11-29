@@ -59,7 +59,9 @@ fn serve_echo() {
 
 fn tracker_body() -> Vec<u8> {
     let mut body = Vec::new();
-    body.extend_from_slice(b"d8:completei1e10:incompletei1e8:intervali30e12:min intervali10e5:peers6:");
+    body.extend_from_slice(
+        b"d8:completei1e10:incompletei1e8:intervali30e12:min intervali10e5:peers6:",
+    );
     body.extend_from_slice(&PEER_IP);
     body.extend_from_slice(&PEER_PORT.to_be_bytes());
     body.push(b'e');

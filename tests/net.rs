@@ -148,12 +148,18 @@ fn has_l4_selector(r: &RuleMessage) -> bool {
 async fn routes_in_table(h: &rtnetlink::Handle, table: u32) -> Vec<RouteMessage> {
     let all: Vec<RouteMessage> = h
         .route()
-        .get(RouteMessageBuilder::<Ipv4Addr>::new().table_id(table).build())
+        .get(
+            RouteMessageBuilder::<Ipv4Addr>::new()
+                .table_id(table)
+                .build(),
+        )
         .execute()
         .try_collect()
         .await
         .unwrap();
-    all.into_iter().filter(|r| route_table(r) == table).collect()
+    all.into_iter()
+        .filter(|r| route_table(r) == table)
+        .collect()
 }
 
 async fn cleanup_rules_at(h: &rtnetlink::Handle, priority: u32, table: u32) {
@@ -242,8 +248,14 @@ async fn b_apply_tunnel_routing_and_reply_rules_are_idempotent() {
     stale_reply.execute().await.unwrap();
 
     let addrs = vec![
-        IpCidr { addr: "10.233.0.2".parse().unwrap(), prefix: 32 },
-        IpCidr { addr: "fd00::2".parse().unwrap(), prefix: 128 },
+        IpCidr {
+            addr: "10.233.0.2".parse().unwrap(),
+            prefix: 32,
+        },
+        IpCidr {
+            addr: "fd00::2".parse().unwrap(),
+            prefix: 128,
+        },
     ];
     let endpoint: Ipv4Addr = "10.241.0.2".parse().unwrap();
     let dns = [IpAddr::V4("10.232.0.10".parse().unwrap())];
@@ -254,7 +266,10 @@ async fn b_apply_tunnel_routing_and_reply_rules_are_idempotent() {
         let skipped = net::add_addresses(h, WG, &addrs).await.unwrap();
         assert_eq!(skipped.len(), 1, "fd00::2 must be skipped");
         let next_hop = net::add_endpoint_route(h, endpoint, &gw).await.unwrap();
-        assert_eq!(next_hop, endpoint, "endpoint is on outer prefix, so it is on-link");
+        assert_eq!(
+            next_hop, endpoint,
+            "endpoint is on outer prefix, so it is on-link"
+        );
         net::add_reply_rules(h, &outer_addrs, &gw, REPLY_TABLE, REPLY_RULE_PRIORITY)
             .await
             .unwrap();
@@ -275,7 +290,11 @@ async fn b_apply_tunnel_routing_and_reply_rules_are_idempotent() {
         .filter(|r| r.header.destination_prefix_length == 0)
         .collect();
     assert_eq!(defaults.len(), 1, "main default route stays untouched");
-    assert_eq!(oif(defaults[0]), Some(gw.oif), "main default oif stays outer iface");
+    assert_eq!(
+        oif(defaults[0]),
+        Some(gw.oif),
+        "main default oif stays outer iface"
+    );
     assert_eq!(gateway(defaults[0]), Some(gw.addr));
 
     // Endpoint host route: on-link via outer iface.
@@ -300,7 +319,9 @@ async fn b_apply_tunnel_routing_and_reply_rules_are_idempotent() {
 
     let wg_blackhole: Vec<_> = wg_routes
         .iter()
-        .filter(|r| r.header.destination_prefix_length == 0 && r.header.kind == RouteType::BlackHole)
+        .filter(|r| {
+            r.header.destination_prefix_length == 0 && r.header.kind == RouteType::BlackHole
+        })
         .collect();
     assert_eq!(wg_blackhole.len(), 1, "one blackhole default in WG_TABLE");
     assert_eq!(route_metric(wg_blackhole[0]), WG_BLACKHOLE_METRIC);
@@ -311,12 +332,19 @@ async fn b_apply_tunnel_routing_and_reply_rules_are_idempotent() {
     // Reply table & rules: stale removed, no duplicates, no L4 selectors.
     check_reply_table(h, gw.oif, outer_ip, outer_prefix, &gw).await;
     let r_rules = reply_rules_all(h).await;
-    assert_eq!(r_rules.len(), outer_addrs.len(), "one reply rule per outer ip");
+    assert_eq!(
+        r_rules.len(),
+        outer_addrs.len(),
+        "one reply rule per outer ip"
+    );
     for r in &r_rules {
         assert!(matches!(r.header.action, RuleAction::ToTable));
         assert_eq!(rule_table(r), REPLY_TABLE);
         assert_eq!(rule_priority(r), Some(REPLY_RULE_PRIORITY));
-        assert!(!has_l4_selector(r), "reply rule must have no L4 port selector");
+        assert!(
+            !has_l4_selector(r),
+            "reply rule must have no L4 port selector"
+        );
     }
 
     // Deleting wgnet0 removes `default dev wgnet0`, while `blackhole default`,
@@ -329,9 +357,15 @@ async fn b_apply_tunnel_routing_and_reply_rules_are_idempotent() {
     );
     let bh_after: Vec<_> = wg_after
         .iter()
-        .filter(|r| r.header.destination_prefix_length == 0 && r.header.kind == RouteType::BlackHole)
+        .filter(|r| {
+            r.header.destination_prefix_length == 0 && r.header.kind == RouteType::BlackHole
+        })
         .collect();
-    assert_eq!(bh_after.len(), 1, "blackhole default must survive wg0 deletion");
+    assert_eq!(
+        bh_after.len(),
+        1,
+        "blackhole default must survive wg0 deletion"
+    );
     assert_eq!(route_metric(bh_after[0]), WG_BLACKHOLE_METRIC);
     assert_wg_rule_exact(&wg_rules(h).await, WG_FWMARK);
     check_reply_table(h, gw.oif, outer_ip, outer_prefix, &gw).await;
@@ -374,11 +408,14 @@ async fn check_reply_table(
     let subnet: Vec<_> = t
         .iter()
         .filter(|r| {
-            r.header.destination_prefix_length == outer_prefix
-                && destination(r) == Some(net_addr)
+            r.header.destination_prefix_length == outer_prefix && destination(r) == Some(net_addr)
         })
         .collect();
-    assert_eq!(subnet.len(), 1, "exactly one link route for {net_addr}/{outer_prefix}");
+    assert_eq!(
+        subnet.len(),
+        1,
+        "exactly one link route for {net_addr}/{outer_prefix}"
+    );
     assert_eq!(oif(subnet[0]), Some(outer_oif));
     assert_eq!(subnet[0].header.scope, RouteScope::Link);
     assert_eq!(gateway(subnet[0]), None);
@@ -484,7 +521,13 @@ async fn c_non_eth0_outer_iface_multi_ip_reply_and_live_enforcement() {
         .await
         .unwrap()
         .expect("wan0 default gateway");
-    assert_eq!(wan0_gw, Gateway { addr: wan0_gw_ip, oif: wan0_idx });
+    assert_eq!(
+        wan0_gw,
+        Gateway {
+            addr: wan0_gw_ip,
+            oif: wan0_idx
+        }
+    );
 
     let endpoint_ip = Ipv4Addr::new(198, 51, 100, 20);
     let endpoint_port = 51820;
@@ -548,7 +591,11 @@ async fn c_non_eth0_outer_iface_multi_ip_reply_and_live_enforcement() {
     );
 
     let r_rules = reply_rules_all(h).await;
-    assert_eq!(r_rules.len(), 4, "all 4 IPv4 addresses must get priority 100 rules");
+    assert_eq!(
+        r_rules.len(),
+        4,
+        "all 4 IPv4 addresses must get priority 100 rules"
+    );
     for ip in wan0_addrs.iter().map(|&(a, _)| a) {
         let matching: Vec<_> = r_rules
             .iter()
@@ -576,7 +623,11 @@ async fn c_non_eth0_outer_iface_multi_ip_reply_and_live_enforcement() {
     };
     apply_runtime(&fw_cfg).expect("apply_runtime on wan0");
 
-    h.link().add(LinkWireguard::new("wg0").build()).execute().await.unwrap();
+    h.link()
+        .add(LinkWireguard::new("wg0").build())
+        .execute()
+        .await
+        .unwrap();
     let wg0_idx = nl.require_link_index("wg0").await.unwrap();
     h.link()
         .set(LinkUnspec::new_with_index(wg0_idx).up().build())
@@ -593,7 +644,9 @@ async fn c_non_eth0_outer_iface_multi_ip_reply_and_live_enforcement() {
     )
     .await
     .unwrap();
-    net::apply_tunnel_routing(h, "wg0", WG_FWMARK).await.unwrap();
+    net::apply_tunnel_routing(h, "wg0", WG_FWMARK)
+        .await
+        .unwrap();
 
     // 1. Marked UDP to endpoint bypasses WG_TABLE and passes wan0 firewall rule.
     let marked = UdpSocket::bind("0.0.0.0:0").expect("bind marked");
@@ -606,7 +659,10 @@ async fn c_non_eth0_outer_iface_multi_ip_reply_and_live_enforcement() {
     // 2. Unmarked UDP bound to wan0 IP routes via REPLY_TABLE -> wan0 and is blocked by firewall (EPERM).
     let wan_bound = UdpSocket::bind("198.51.100.2:0").expect("bind wan0 ip");
     let wan_err = wan_bound
-        .send_to(b"unmarked-wan", SocketAddr::from((endpoint_ip, endpoint_port)))
+        .send_to(
+            b"unmarked-wan",
+            SocketAddr::from((endpoint_ip, endpoint_port)),
+        )
         .expect_err("unmarked UDP on wan0 must be dropped");
     assert_eq!(wan_err.raw_os_error(), Some(libc::EPERM), "got {wan_err:?}");
 
@@ -685,17 +741,27 @@ async fn a_gateway_neighbour_is_pinned_permanent_with_same_mac() {
     sock.send_to(b"arp", (gw.addr, 9)).unwrap();
     std::thread::sleep(Duration::from_secs(1));
 
-    let before = neighbour(h, gw.oif, gw.addr).await.expect("gateway neighbour");
+    let before = neighbour(h, gw.oif, gw.addr)
+        .await
+        .expect("gateway neighbour");
     let mac = lladdr(&before).expect("gateway link-layer address");
 
-    assert!(net::refresh_neighbour(h, &outer_iface, gw.addr).await.unwrap());
-    let after = neighbour(h, gw.oif, gw.addr).await.expect("gateway neighbour after refresh");
+    assert!(net::refresh_neighbour(h, &outer_iface, gw.addr)
+        .await
+        .unwrap());
+    let after = neighbour(h, gw.oif, gw.addr)
+        .await
+        .expect("gateway neighbour after refresh");
     assert_eq!(after.header.state, NeighbourState::Reachable);
     assert_eq!(lladdr(&after), Some(mac.clone()));
 
     // Already reachable: still Ok(true), entry unchanged.
-    assert!(net::refresh_neighbour(h, &outer_iface, gw.addr).await.unwrap());
-    let again = neighbour(h, gw.oif, gw.addr).await.expect("gateway neighbour");
+    assert!(net::refresh_neighbour(h, &outer_iface, gw.addr)
+        .await
+        .unwrap());
+    let again = neighbour(h, gw.oif, gw.addr)
+        .await
+        .expect("gateway neighbour");
     assert_eq!(again.header.state, NeighbourState::Reachable);
     assert_eq!(lladdr(&again), Some(mac));
 }
@@ -711,12 +777,18 @@ async fn z_validation_rejects_invalid_inputs() {
     };
 
     let err_mark = net::apply_tunnel_routing(h, "lo", 0).await.unwrap_err();
-    assert!(matches!(err_mark, net::NetError::InvalidFwmark), "{err_mark}");
+    assert!(
+        matches!(err_mark, net::NetError::InvalidFwmark),
+        "{err_mark}"
+    );
 
     let err_empty = net::add_reply_rules(h, &[], &gw, REPLY_TABLE, REPLY_RULE_PRIORITY)
         .await
         .unwrap_err();
-    assert!(matches!(err_empty, net::NetError::NoOuterAddresses), "{err_empty}");
+    assert!(
+        matches!(err_empty, net::NetError::NoOuterAddresses),
+        "{err_empty}"
+    );
 
     let err0 = net::add_reply_rules(
         h,

@@ -1081,7 +1081,9 @@ mod tests {
 
         let exprs = parse_attrs(rule_attrs[2].payload);
         assert_eq!(exprs.len(), 3); // meta, cmp, immediate
-        assert!(exprs.iter().all(|e| e.nla_type == NFTA_LIST_ELEM && e.nested));
+        assert!(exprs
+            .iter()
+            .all(|e| e.nla_type == NFTA_LIST_ELEM && e.nested));
 
         // Cmp expression (index 1)
         let cmp_fields = parse_attrs(exprs[1].payload);

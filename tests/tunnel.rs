@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use base64::Engine;
 use rtnetlink::RouteMessageBuilder;
-use vpn_sidecar::config::{IpCidr, Interface, Key, Peer, WgConfig};
+use vpn_sidecar::config::{Interface, IpCidr, Key, Peer, WgConfig};
 use vpn_sidecar::net::{self, Nl};
 use vpn_sidecar::tunnel::kernel::WG_FWMARK;
 use vpn_sidecar::tunnel::{HandshakeStatus, KernelTunnel};
@@ -19,7 +19,9 @@ fn key_file(dir: &str, name: &str) -> Key {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(text.trim())
         .unwrap_or_else(|e| panic!("{path}: bad base64: {e}"));
-    Key(bytes.try_into().unwrap_or_else(|_| panic!("{path}: not 32 bytes")))
+    Key(bytes
+        .try_into()
+        .unwrap_or_else(|_| panic!("{path}: not 32 bytes")))
 }
 
 fn build_cfg() -> WgConfig {
@@ -31,7 +33,10 @@ fn build_cfg() -> WgConfig {
     WgConfig {
         interface: Interface {
             private_key: key_file(&dir, "client.key"),
-            addresses: vec![IpCidr { addr: Ipv4Addr::new(10, 233, 0, 2).into(), prefix: 32 }],
+            addresses: vec![IpCidr {
+                addr: Ipv4Addr::new(10, 233, 0, 2).into(),
+                prefix: 32,
+            }],
             dns: vec![],
             mtu: None,
         },
@@ -39,7 +44,10 @@ fn build_cfg() -> WgConfig {
             public_key: key_file(&dir, "server.pub"),
             preshared_key: None,
             endpoint,
-            allowed_ips: vec![IpCidr { addr: Ipv4Addr::UNSPECIFIED.into(), prefix: 0 }],
+            allowed_ips: vec![IpCidr {
+                addr: Ipv4Addr::UNSPECIFIED.into(),
+                prefix: 0,
+            }],
             persistent_keepalive: Some(1),
         },
     }
@@ -111,7 +119,10 @@ async fn kernel_tunnel_handshakes_and_tears_down() {
     }
     let handshake = handshake.expect("no handshake within 20s");
     assert_eq!(
-        tunnel.handshake_status().await.expect("handshake_status after handshake"),
+        tunnel
+            .handshake_status()
+            .await
+            .expect("handshake_status after handshake"),
         HandshakeStatus::At(handshake)
     );
     let age = SystemTime::now()
@@ -120,11 +131,23 @@ async fn kernel_tunnel_handshakes_and_tears_down() {
     assert!(age < Duration::from_secs(30), "handshake is {age:?} old");
 
     tunnel.down().await.expect("first down");
-    assert!(!link_exists().await, "link {IFACE} should be gone after down");
+    assert!(
+        !link_exists().await,
+        "link {IFACE} should be gone after down"
+    );
     tunnel.down().await.expect("second down must be Ok");
-    assert_eq!(tunnel.last_handshake().await.expect("last_handshake after down"), None);
     assert_eq!(
-        tunnel.handshake_status().await.expect("handshake_status after down"),
+        tunnel
+            .last_handshake()
+            .await
+            .expect("last_handshake after down"),
+        None
+    );
+    assert_eq!(
+        tunnel
+            .handshake_status()
+            .await
+            .expect("handshake_status after down"),
         HandshakeStatus::Missing
     );
 }

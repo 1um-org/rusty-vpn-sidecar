@@ -227,9 +227,7 @@ fn build_runtime_rules(cfg: &RuntimeFirewallConfig) -> Result<Vec<RuleSpec>, Fir
 
     if let Some(pf) = cfg.forwarded_port {
         if pf == 0 {
-            return Err(FirewallError::Build(
-                "forwarded_port must not be 0".into(),
-            ));
+            return Err(FirewallError::Build("forwarded_port must not be 0".into()));
         }
         if seen_ports.contains(&pf) {
             return Err(FirewallError::Build(
@@ -327,7 +325,10 @@ pub fn apply_drop_all() -> Result<(), FirewallError> {
 /// Replaces `vpn_sidecar` atomically with bootstrap rules allowing only
 /// HTTPS (TCP) to the pinned `(ip, port)` targets on `outer_iface`, alongside
 /// the fail-closed baseline (no DNS, no UDP, no RPC, no `wg0`).
-pub fn apply_bootstrap(outer_iface: &str, targets: &[(Ipv4Addr, u16)]) -> Result<(), FirewallError> {
+pub fn apply_bootstrap(
+    outer_iface: &str,
+    targets: &[(Ipv4Addr, u16)],
+) -> Result<(), FirewallError> {
     let rules = build_bootstrap_rules(outer_iface, targets)?;
     nft::apply_table(TABLE, &rules)
 }
@@ -509,10 +510,17 @@ mod tests {
                     .iter()
                     .any(|e| matches!(e, Expr::Cmp { data, .. } if data == b"wg0\0"))
         }) {
-            let has_ct_or_dport = r
-                .exprs
-                .iter()
-                .any(|e| matches!(e, Expr::CtState | Expr::Payload { offset: 2, len: 2, .. }));
+            let has_ct_or_dport = r.exprs.iter().any(|e| {
+                matches!(
+                    e,
+                    Expr::CtState
+                        | Expr::Payload {
+                            offset: 2,
+                            len: 2,
+                            ..
+                        }
+                )
+            });
             assert!(has_ct_or_dport, "unrestricted wg0 input rule: {r:?}");
         }
     }

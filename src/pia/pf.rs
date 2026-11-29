@@ -279,7 +279,9 @@ pub fn parse_rfc3339_utc(raw: &str) -> Result<SystemTime, PfError> {
     let days = days_from_civil(i64::from(year), month, day);
     let utc_secs = days
         .checked_mul(86_400)
-        .and_then(|s| s.checked_add(i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second)))
+        .and_then(|s| {
+            s.checked_add(i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second))
+        })
         .and_then(|s| s.checked_sub(offset_secs))
         .ok_or(PfError::Timestamp("timestamp arithmetic overflow"))?;
     if utc_secs < 0 {
@@ -317,18 +319,16 @@ pub fn decode_pf_payload(
         return Err(PfError::Response("PF payload port must not be 0"));
     }
     if rpc_ports.contains(&parsed.port) {
-        return Err(PfError::Response("PF port collides with configured RPC port"));
+        return Err(PfError::Response(
+            "PF port collides with configured RPC port",
+        ));
     }
     let expires_at = parse_rfc3339_utc(&parsed.expires_at)?;
     Ok((parsed.port, expires_at))
 }
 
 fn validate_wire_field(value: &str, err_msg: &'static str) -> Result<(), PfError> {
-    if value.is_empty()
-        || value
-            .bytes()
-            .any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
-    {
+    if value.is_empty() || value.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
         return Err(PfError::Response(err_msg));
     }
     Ok(())
@@ -362,10 +362,7 @@ fn build_bind_port_path(payload_b64: &str, signature_b64: &str) -> Zeroizing<Str
     path
 }
 
-fn parse_get_signature_response(
-    body: &[u8],
-    rpc_ports: &[u16],
-) -> Result<PfSignature, PfError> {
+fn parse_get_signature_response(body: &[u8], rpc_ports: &[u16]) -> Result<PfSignature, PfError> {
     let mut parsed: GetSignatureResponse = serde_json::from_slice(body)
         .map_err(|_| PfError::Response("invalid JSON in getSignature response"))?;
     if parsed.status != "OK" {
@@ -411,7 +408,12 @@ where
     };
     let parent = match dest.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
-        _ => return Err(format!("port file {} must have a parent directory", dest.display())),
+        _ => {
+            return Err(format!(
+                "port file {} must have a parent directory",
+                dest.display()
+            ))
+        }
     };
 
     match std::fs::symlink_metadata(dest) {
@@ -764,7 +766,10 @@ mod tests {
 
     #[test]
     fn parse_rfc3339_utc_validates_offsets_leap_years_and_bounds() {
-        assert_eq!(parse_rfc3339_utc("1970-01-01T00:00:00Z").unwrap(), UNIX_EPOCH);
+        assert_eq!(
+            parse_rfc3339_utc("1970-01-01T00:00:00Z").unwrap(),
+            UNIX_EPOCH
+        );
         assert_eq!(
             parse_rfc3339_utc("1970-01-01T00:00:01.250z").unwrap(),
             UNIX_EPOCH + Duration::new(1, 250_000_000)
@@ -855,7 +860,10 @@ mod tests {
             assert_eq!(p.capacity(), p.len());
             assert!(p.starts_with("/getSignature?token="));
         }
-        for (pay, sig) in [("abc+1/2=", "sig+3/4="), ("x".repeat(200).as_str(), "y".repeat(200).as_str())] {
+        for (pay, sig) in [
+            ("abc+1/2=", "sig+3/4="),
+            ("x".repeat(200).as_str(), "y".repeat(200).as_str()),
+        ] {
             let p = build_bind_port_path(pay, sig);
             assert_eq!(p.capacity(), p.len());
             assert!(p.starts_with("/bindPort?payload="));
@@ -877,7 +885,10 @@ mod tests {
 
     fn test_temp_dir(name: &str) -> PathBuf {
         let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!("vpn-sidecar-pf-test-{}-{seq}-{name}", std::process::id()))
+        std::env::temp_dir().join(format!(
+            "vpn-sidecar-pf-test-{}-{seq}-{name}",
+            std::process::id()
+        ))
     }
 
     #[test]
@@ -888,7 +899,11 @@ mod tests {
         // Creates parent dir and writes `<port>\n` with 0644 permissions
         write_port_file(&dest, 41234).unwrap();
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), "41234\n");
-        let mode = std::fs::symlink_metadata(&dest).unwrap().permissions().mode() & 0o777;
+        let mode = std::fs::symlink_metadata(&dest)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o644);
 
         // Atomic replace leaves no leftover temp files
@@ -926,7 +941,10 @@ mod tests {
         assert!(write_port_file(&link, 50000).is_err());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched\n");
         assert!(remove_port_file(&link).is_err());
-        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched\n");
 
         let dangling = dir.join("dangling_port");
@@ -1033,8 +1051,9 @@ mod tests {
             // 5. Total PF failure on bindPort + retry getSignature
             st.bind_port_replies
                 .push_back(MockReply::Status(500, "err".into()));
-            st.get_sig_replies
-                .push_back(MockReply::Json(r#"{"status":"ERR","payload":"","signature":""}"#.into()));
+            st.get_sig_replies.push_back(MockReply::Json(
+                r#"{"status":"ERR","payload":"","signature":""}"#.into(),
+            ));
             // 6. Recovery on next cycle -> P4=41004
             st.get_sig_replies.push_back(MockReply::Json(make_sig_json(
                 41004,
@@ -1078,7 +1097,10 @@ mod tests {
                         guard.requests.push(req_line.clone());
                         if req_line.starts_with("GET /getSignature?") {
                             guard.get_sig_calls += 1;
-                            guard.get_sig_replies.pop_front().expect("getSignature reply")
+                            guard
+                                .get_sig_replies
+                                .pop_front()
+                                .expect("getSignature reply")
                         } else if req_line.starts_with("GET /bindPort?") {
                             guard.bind_port_calls += 1;
                             guard.bind_port_replies.pop_front().expect("bindPort reply")
@@ -1129,7 +1151,10 @@ mod tests {
         let t0 = parse_rfc3339_utc("2030-01-01T00:00:00Z").unwrap();
 
         // 1. Initial acquire -> P1=41001
-        assert_eq!(mgr.step_with(t0, record_fw(&fw_log)).await.unwrap(), Some(41001));
+        assert_eq!(
+            mgr.step_with(t0, record_fw(&fw_log)).await.unwrap(),
+            Some(41001)
+        );
         assert_eq!(mgr.next_interval(), Duration::from_secs(900));
         assert_eq!(std::fs::read_to_string(&port_file).unwrap(), "41001\n");
         assert_eq!(*fw_log.lock().unwrap(), vec![Some(41001)]);
@@ -1142,7 +1167,10 @@ mod tests {
 
         // 2. Keepalive 1h later -> bindPort only (no redundant getSignature, no redundant fw write)
         let t1 = parse_rfc3339_utc("2030-01-01T01:00:00Z").unwrap();
-        assert_eq!(mgr.step_with(t1, record_fw(&fw_log)).await.unwrap(), Some(41001));
+        assert_eq!(
+            mgr.step_with(t1, record_fw(&fw_log)).await.unwrap(),
+            Some(41001)
+        );
         assert_eq!(*fw_log.lock().unwrap(), vec![Some(41001)]);
         {
             let st = state.lock().unwrap();
@@ -1152,7 +1180,10 @@ mod tests {
 
         // 3. Within 24h of expiry (2030-01-02T00:00:00Z + 24h == 2030-01-03T00:00:00Z) -> refresh & rotate P1->P2
         let t2 = parse_rfc3339_utc("2030-01-02T00:00:00Z").unwrap();
-        assert_eq!(mgr.step_with(t2, record_fw(&fw_log)).await.unwrap(), Some(41002));
+        assert_eq!(
+            mgr.step_with(t2, record_fw(&fw_log)).await.unwrap(),
+            Some(41002)
+        );
         assert_eq!(std::fs::read_to_string(&port_file).unwrap(), "41002\n");
         assert_eq!(*fw_log.lock().unwrap(), vec![Some(41001), Some(41002)]);
         {
@@ -1163,7 +1194,10 @@ mod tests {
 
         // 4. bindPort rejects sig2 -> re-fetches getSignature + retries bindPort -> P3=41003
         let t3 = parse_rfc3339_utc("2030-01-02T00:15:00Z").unwrap();
-        assert_eq!(mgr.step_with(t3, record_fw(&fw_log)).await.unwrap(), Some(41003));
+        assert_eq!(
+            mgr.step_with(t3, record_fw(&fw_log)).await.unwrap(),
+            Some(41003)
+        );
         assert_eq!(std::fs::read_to_string(&port_file).unwrap(), "41003\n");
         assert_eq!(
             *fw_log.lock().unwrap(),
@@ -1190,7 +1224,10 @@ mod tests {
 
         // 6. Recovery on next cycle -> P4=41004
         let t5 = parse_rfc3339_utc("2030-01-02T00:30:15Z").unwrap();
-        assert_eq!(mgr.step_with(t5, record_fw(&fw_log)).await.unwrap(), Some(41004));
+        assert_eq!(
+            mgr.step_with(t5, record_fw(&fw_log)).await.unwrap(),
+            Some(41004)
+        );
         assert_eq!(mgr.active_port(), Some(41004));
         assert_eq!(mgr.next_interval(), Duration::from_secs(900));
         assert_eq!(std::fs::read_to_string(&port_file).unwrap(), "41004\n");
@@ -1239,8 +1276,9 @@ mod tests {
             // Then fail bindPort + retry getSignature so fail_closed runs with active_port=Some(41006)
             st.bind_port_replies
                 .push_back(MockReply::Status(500, "err".into()));
-            st.get_sig_replies
-                .push_back(MockReply::Json(r#"{"status":"ERR","payload":"","signature":""}"#.into()));
+            st.get_sig_replies.push_back(MockReply::Json(
+                r#"{"status":"ERR","payload":"","signature":""}"#.into(),
+            ));
         }
         assert_eq!(
             mgr.step_with(t5, record_fw(&fw_log)).await.unwrap(),

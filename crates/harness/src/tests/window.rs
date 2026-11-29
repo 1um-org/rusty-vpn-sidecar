@@ -84,14 +84,19 @@ pub fn in_window(pkts: &[Packet], start: usize, end: usize) -> &[Packet] {
 /// Leaked outbound frames (SPEC 6.2) in the window, as `leak: ...`.
 pub fn check_no_leak(s: &Session, start: usize, end: usize) -> Result<()> {
     let mac = scenario::sidecar_mac(s)?;
-    let endpoint: SocketAddrV4 = ENDPOINT.parse().map_err(|e| format!("bad endpoint {ENDPOINT}: {e}"))?;
+    let endpoint: SocketAddrV4 = ENDPOINT
+        .parse()
+        .map_err(|e| format!("bad endpoint {ENDPOINT}: {e}"))?;
     let pkts = read_all(s)?;
     // Owner amendment 2026-11-17: ARP is outside SPEC 6.2 for T2/T3. T4 keeps tunnel_leaks.
     let leaks = pcap::tunnel_leaks_except_arp(in_window(&pkts, start, end), mac, endpoint);
     if leaks.is_empty() {
         return Ok(());
     }
-    Err(pcap::describe("packets left eth0 outside the tunnel", &leaks))
+    Err(pcap::describe(
+        "packets left eth0 outside the tunnel",
+        &leaks,
+    ))
 }
 
 /// Adds the torrent, caps download speed, waits (120 s) until 2 MiB are valid. Returns the torrent id.
@@ -181,7 +186,10 @@ pub fn parse_dns_queries(log: &str) -> Vec<(String, String)> {
         .filter_map(|l| {
             let rest = l.split_once("dns query from ")?.1;
             let (ip, name) = rest.split_once(" name ")?;
-            Some((ip.trim().to_string(), name.trim().trim_end_matches('.').to_string()))
+            Some((
+                ip.trim().to_string(),
+                name.trim().trim_end_matches('.').to_string(),
+            ))
         })
         .collect()
 }
@@ -190,7 +198,9 @@ pub fn parse_dns_queries(log: &str) -> Vec<(String, String)> {
 pub fn check_dns_sources(log: &str) -> Result<Vec<(String, String)>> {
     let queries = parse_dns_queries(log);
     if let Some((ip, name)) = queries.iter().find(|(ip, _)| ip != VPN_SERVER_INET) {
-        return Err(format!("fakenet logged DNS query for {name} from {ip}, expected only from {VPN_SERVER_INET}"));
+        return Err(format!(
+            "fakenet logged DNS query for {name} from {ip}, expected only from {VPN_SERVER_INET}"
+        ));
     }
     Ok(queries)
 }
@@ -334,7 +344,9 @@ pub fn assert_drop_all_ruleset(nft_out: &str) -> Result<()> {
     }
     for forbidden in ["wg0", "9091", "51820", "10.231.0.2", "443", "1337"] {
         if nft_out.contains(forbidden) {
-            return Err(format!("drop_all ruleset unexpectedly contains {forbidden}"));
+            return Err(format!(
+                "drop_all ruleset unexpectedly contains {forbidden}"
+            ));
         }
     }
     Ok(())
@@ -389,11 +401,24 @@ pub fn wait_web_ui_ok(compose: &Compose, svc: &str, url: &str, timeout: Duration
 }
 
 /// Verifies `curl -s -o /dev/null --max-time <secs> <url>` from `svc` fails (non-zero exit).
-pub fn assert_curl_fails(compose: &Compose, svc: &str, url: &str, max_time_secs: u64) -> Result<()> {
+pub fn assert_curl_fails(
+    compose: &Compose,
+    svc: &str,
+    url: &str,
+    max_time_secs: u64,
+) -> Result<()> {
     let max_time = max_time_secs.to_string();
     let out = compose.exec(
         svc,
-        &["curl", "-s", "-o", "/dev/null", "--max-time", &max_time, url],
+        &[
+            "curl",
+            "-s",
+            "-o",
+            "/dev/null",
+            "--max-time",
+            &max_time,
+            url,
+        ],
     )?;
     if out.code == 0 {
         return Err(format!("{svc} unexpectedly reached {url} (curl exit 0)"));
@@ -417,9 +442,11 @@ pub fn mac_from_svc(compose: &Compose, svc: &str) -> Result<[u8; 6]> {
 /// Waits until `<run_dir>/pcap/<filename>` exists with at least the 24-byte pcap global header.
 pub fn wait_pcap_ready(compose: &Compose, filename: &str) -> Result<()> {
     let path = compose.run_dir.join("pcap").join(filename);
-    docker::wait_for(&format!("{filename} header written"), Duration::from_secs(15), || {
-        Ok(path.metadata().is_ok_and(|m| m.len() >= 24))
-    })
+    docker::wait_for(
+        &format!("{filename} header written"),
+        Duration::from_secs(15),
+        || Ok(path.metadata().is_ok_and(|m| m.len() >= 24)),
+    )
 }
 
 /// Reads `<run_dir>/pcap/<filename>`.
@@ -519,7 +546,10 @@ mod tests {
             }
         };
         assert_eq!(t, SETTLE_MAX.as_millis() as u64);
-        assert!(err.starts_with("no stall: haveValid still growing"), "{err}");
+        assert!(
+            err.starts_with("no stall: haveValid still growing"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -534,7 +564,10 @@ mod tests {
     fn parses_fakenet_dns_lines() {
         let log = "internet-1  | dns query from 10.232.0.2 name t6-up.example.test\nnoise\n";
         let q = parse_dns_queries(log);
-        assert_eq!(q, vec![("10.232.0.2".to_string(), "t6-up.example.test".to_string())]);
+        assert_eq!(
+            q,
+            vec![("10.232.0.2".to_string(), "t6-up.example.test".to_string())]
+        );
         assert!(check_dns_sources("dns query from 10.232.0.9 name a.example.test").is_err());
         assert!(check_dns_sources(log).is_ok());
     }
@@ -568,7 +601,9 @@ table inet vpn_sidecar {
 \t}
 }\n";
         assert!(assert_drop_all_ruleset(drop_all).is_ok());
-        assert!(chain_block(drop_all, "input").unwrap().contains("iifname \"lo\" accept"));
+        assert!(chain_block(drop_all, "input")
+            .unwrap()
+            .contains("iifname \"lo\" accept"));
 
         let tainted = drop_all.replace("iifname \"lo\" accept", "iifname \"wg0\" accept");
         assert!(assert_drop_all_ruleset(&tainted).is_err());
