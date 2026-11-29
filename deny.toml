@@ -1,0 +1,68 @@
+[graph]
+targets = [
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+]
+all-features = false
+no-default-features = false
+
+[output]
+feature-depth = 1
+
+[advisories]
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+ignore = [
+    { id = "RUSTSEC-2024-0436", reason = "paste 1.0.15 is a transitive compile-time proc-macro dependency of rustls-rustcrypto 0.1.0-pre.0; no runtime code and no patched release available" },
+]
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "BSD-2-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "0BSD",
+    "Unlicense",
+]
+confidence-threshold = 0.8
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+# D-71 / D-50: Ban C crypto, C compiler, libclang/bindgen, and C netfilter crates
+# from the active workspace graph. Cargo.lock retains weak-dep `ring`/`cc` entries
+# from `rustls-webpki`'s unactivated `ring` feature (`alloc = ["ring?/alloc"]`),
+# which `cargo-deny` excludes from the active feature graph.
+deny = [
+    { crate = "ring", reason = "D-71: pure-Rust TLS only; no C/ASM ring" },
+    { crate = "aws-lc-rs", reason = "D-71: pure-Rust TLS only; no C/ASM aws-lc-rs" },
+    { crate = "aws-lc-sys", reason = "D-71: no C/ASM crypto sys crates" },
+    { crate = "aws-lc-fips-sys", reason = "D-71: no C/ASM crypto sys crates" },
+    { crate = "openssl", reason = "D-71: pure-Rust TLS only; no OpenSSL" },
+    { crate = "openssl-sys", reason = "D-71: no OpenSSL sys bindings" },
+    { crate = "cc", reason = "D-71: no C compiler build dependencies" },
+    { crate = "bindgen", reason = "D-71: no libclang/bindgen FFI generation" },
+    { crate = "clang-sys", reason = "D-71: no libclang build dependencies" },
+    { crate = "rustables", reason = "D-50/D-71: replaced by pure-Rust nf_tables netlink" },
+    { crate = "rustables-sys", reason = "D-50/D-71: no C libnftnl/libmnl bindings" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

@@ -3,32 +3,55 @@ name: ci
 on:
   push:
     branches: [main]
+  pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build-test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Install libclang
-        run: sudo apt-get update && sudo apt-get install -y libclang-dev
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Format
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path tests/harness/control/Cargo.toml --all -- --check
+          cargo fmt --manifest-path tests/harness/fake-pia/Cargo.toml --all -- --check
+          cargo fmt --manifest-path tests/harness/internet/Cargo.toml --all -- --check
       - name: Clippy
         run: |
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo clippy --manifest-path tests/harness/control/Cargo.toml --all-targets --locked -- -D warnings
+          cargo clippy --manifest-path tests/harness/fake-pia/Cargo.toml --all-targets --locked -- -D warnings
           cargo clippy --manifest-path tests/harness/internet/Cargo.toml --all-targets --locked -- -D warnings
       - name: Build
         run: cargo build --workspace --locked
       - name: Test
-        run: cargo test --workspace --locked
+        run: |
+          cargo test --workspace --locked
+          cargo test --manifest-path tests/harness/fake-pia/Cargo.toml --locked
+      - name: Install supply-chain audit tools
+        run: cargo install --locked cargo-audit cargo-deny
+      - name: Supply-chain audit and dependency boundary
+        run: |
+          cargo audit
+          cargo audit --no-fetch -f tests/harness/control/Cargo.lock
+          cargo audit --no-fetch -f tests/harness/fake-pia/Cargo.lock
+          cargo audit --no-fetch -f tests/harness/internet/Cargo.lock
+          cargo deny --workspace --locked check all
+          cargo deny --workspace --locked --offline --all-features check all
+          cargo tree -p vpn-sidecar --edges no-dev --target all --locked > deps.txt
+          cargo run -p ci-check --locked -- deps deps.txt
 
   priv-tests:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Privileged module tests
-        run: cargo run -p priv-runner --locked -- priv_smoke tunnel net firewall
+        run: cargo run -p priv-runner --locked -- priv_smoke tunnel net firewall pia
 
   harness:
     runs-on: ubuntu-latest
@@ -38,10 +61,10 @@ jobs:
       HARNESS_HOST_MODULE_CONTROL: "1"
       # EXPECT_* only records the current wave's state; later waves move ids into
       # EXPECT_PASS; never remove an id from EXPECT_PASS.
-      EXPECT_PASS: "T1 T2 T3 T4 T5 T6 T7 T8 T9 T10 T11 T12"
+      EXPECT_PASS: "T1 T2 T3 T4 T5 T6 T7 T8 T9 T10 T11 T12 T13 T14 T15 T16 T17 T18 T19 T20"
       EXPECT_MISSING_IMAGE: ""
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Check passwordless sudo for T9 host module control
         run: sudo -n true
       - name: Build sidecar image
@@ -57,7 +80,7 @@ jobs:
         run: cargo run -p ci-check --locked -- expect harness-all.txt harness-exit-code.txt
       - name: Upload harness output
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: harness-all
           path: harness-all.txt
@@ -68,20 +91,20 @@ jobs:
     env:
       SIDECAR_IMAGE: vpn-sidecar-control:dev
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Build leaky control image
         run: docker build -t vpn-sidecar-control:dev tests/harness/control
       - name: Run control tests (must detect leaks)
         run: |
           set +e
           set -o pipefail
-          cargo run -p harness --locked -- t1 t2 t6 2>&1 | tee control.txt
+          cargo run -p harness --locked -- t1 t2 t6 t12 2>&1 | tee control.txt
           exit 0
       - name: Check control detects leaks
         run: cargo run -p ci-check --locked -- control control.txt
       - name: Upload control output
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: control
           path: control.txt
@@ -94,8 +117,8 @@ jobs:
       matrix:
         arch: [amd64, arm64]
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
       - name: Build product image
         run: |
           set -o pipefail
@@ -114,10 +137,12 @@ jobs:
       - name: Assert image contents
         env:
           ARCH: ${{ matrix.arch }}
-        run: cargo run -p ci-check --locked -- image "$ARCH" file.txt files.txt
+        run: |
+          cargo run -p ci-check --locked -- image "$ARCH" file.txt files.txt
+          cargo run -p ci-check --locked -- elf ./vpn-sidecar
       - name: Upload image artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: image-${{ matrix.arch }}
           path: |

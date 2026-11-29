@@ -7,5 +7,5 @@ publish = false
 [dependencies]
 base64 = "0.22"
 getrandom = "0.2"
-x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
+x25519-dalek = { version = "3", features = ["static_secrets", "zeroize"] }
 zeroize = "1"

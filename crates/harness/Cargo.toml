@@ -11,6 +11,6 @@ goblin = "0.9"
 tar = "0.4"
 flate2 = "1"
 ruzstd = "0.9"
-x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
+x25519-dalek = { version = "3", features = ["static_secrets", "zeroize"] }
 getrandom = "0.2"
 zeroize = "1"
