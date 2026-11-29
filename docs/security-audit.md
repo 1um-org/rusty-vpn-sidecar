@@ -248,7 +248,7 @@
 - **Description:** `zeroize` is absent from `Cargo.toml`. `Key([u8; 32])`, `Interface`, `Peer`, and `WgConfig` derive `Clone` without `Zeroize`/`ZeroizeOnDrop`. `startup::read_config` holds plaintext keys in an unzeroized `String`, `parse_key` allocates an unzeroized `Vec<u8>`, and `std::process::exit(0/1)` at `main.rs:45, 50, 69` skips `Drop` destructors.
 - **Exploit / Risk:** WireGuard private/preshared keys and (in Wave 4) PIA username/password/tokens remain in heap/stack memory and core dumps after parsing and exit.
 - **Planned Fix or Accepted-Risk Rationale:** Add pure-Rust `zeroize` (`ZeroizeOnDrop` on `Key`, `WgConfig`, and Wave 4 PIA credentials/tokens; `Zeroizing<String>` for config/token buffers; direct stack buffer decode in `parse_key`); return `ExitCode` from `main()` instead of `std::process::exit` so destructors always run.
-- **Status:** `FIXED` — commit `4a5237f` (`Cargo.toml`, `Cargo.lock`, `src/config.rs`, `src/startup.rs`, `src/main.rs`; Wave 4 PIA credentials will also apply `ZeroizeOnDrop`)
+- **Status:** `FIXED` — commits `4a5237f`, `3edc5bf`, `113cbf9` (`Cargo.toml`, `Cargo.lock`, `src/config.rs`, `src/startup.rs`, `src/main.rs`, `src/pia/*`; Wave 4 PIA credentials, tokens, PF signatures, and key buffers apply `ZeroizeOnDrop`/`Zeroizing`, `Debug` redaction, and exact capacity pre-allocation)
 
 #### `SECRET-02` — Resolver Symlink Following, Non-Atomic Writes & Config Value Echoing
 - **ID:** `SECRET-02`
@@ -258,7 +258,7 @@
 - **Description:** `net::write_resolver` opens `/etc/resolv.conf` with `truncate(true)` without checking `symlink_metadata` for symlinks or regular-file type. `config.rs` echoes raw values (`{item}`, `{value}`, `{port}`) in parse errors. *(Test-only)* `tests/harness/control/src/main.rs:152` writes private keys to `/tmp/wg.conf` with default `0644` permissions.
 - **Exploit / Risk:** Symlink at `/etc/resolv.conf` could truncate unintended target files; raw field echoing risks leaking misconfigured secrets into logs; non-atomic writes for future `forwarded_port` could expose empty/partial reads.
 - **Planned Fix or Accepted-Risk Rationale:** Reject symlinks via `symlink_metadata` in `write_resolver` and `read_config`; write Wave 4 `forwarded_port` atomically via temp file + `0644` + `sync_all` + `rename`; scrub raw field values from config parse error messages.
-- **Status:** `FIXED` — commit `4a5237f` (`src/net/mod.rs`, `src/config.rs`, `src/startup.rs`; Wave 4 `forwarded_port` atomic write & Wave 5 test-only `control/src/main.rs` remain)
+- **Status:** `FIXED` — commits `4a5237f`, `3edc5bf`, `113cbf9` (`src/net/mod.rs`, `src/config.rs`, `src/startup.rs`, `src/pia/pf.rs`; Wave 4 `PIA_PORT_FILE` atomic `0644` symlink-rejecting write/removal implemented; Wave 5 test-only `control/src/main.rs` remains)
 
 ---
 
