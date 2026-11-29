@@ -97,75 +97,47 @@ fn validate_ipv4_peer(ip: Ipv4Addr, what: &str) -> Result<(), FirewallError> {
 /// invalid conntrack drop, IPv6 drop, Docker embedded DNS `127.0.0.11` drop,
 /// and loopback accept.
 fn baseline_rules() -> Result<Vec<RuleSpec>, FirewallError> {
-    let mut rules = Vec::with_capacity(12);
-
-    // forward
-    rules.push(
+    Ok(vec![
+        // forward
         RuleBuilder::new(ChainHook::Forward)
             .ct_state(CT_STATE_INVALID)
             .drop_verdict(),
-    );
-    rules.push(
         RuleBuilder::new(ChainHook::Forward)
             .nfproto_ipv6()
             .drop_verdict(),
-    );
-
-    // input
-    rules.push(
+        // input
         RuleBuilder::new(ChainHook::Input)
             .ct_state(CT_STATE_INVALID)
             .drop_verdict(),
-    );
-    rules.push(
         RuleBuilder::new(ChainHook::Input)
             .nfproto_ipv6()
             .drop_verdict(),
-    );
-    rules.push(
         RuleBuilder::new(ChainHook::Input)
             .saddr_v4(DOCKER_DNS_IP)
             .drop_verdict(),
-    );
-    rules.push(
         RuleBuilder::new(ChainHook::Input)
             .daddr_v4(DOCKER_DNS_IP)
             .drop_verdict(),
-    );
-    rules.push(
         RuleBuilder::new(ChainHook::Input)
             .iifname(LO_IFACE)?
             .accept(),
-    );
-
-    // output
-    rules.push(
+        // output
         RuleBuilder::new(ChainHook::Output)
             .ct_state(CT_STATE_INVALID)
             .drop_verdict(),
-    );
-    rules.push(
         RuleBuilder::new(ChainHook::Output)
             .nfproto_ipv6()
             .drop_verdict(),
-    );
-    rules.push(
         RuleBuilder::new(ChainHook::Output)
             .daddr_v4(DOCKER_DNS_IP)
             .drop_verdict(),
-    );
-    rules.push(
         RuleBuilder::new(ChainHook::Output)
             .saddr_v4(DOCKER_DNS_IP)
             .drop_verdict(),
-    );
-    rules.push(
         RuleBuilder::new(ChainHook::Output)
             .oifname(LO_IFACE)?
             .accept(),
-    );
-
-    Ok(rules)
+    ])
 }
 
 fn build_bootstrap_rules(
