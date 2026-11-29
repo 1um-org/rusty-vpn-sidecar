@@ -1,136 +1,205 @@
 # rusty-vpn-sidecar
 
-`vpn-sidecar` is a small Rust container that connects the torrent client to a VPN provider over kernel WireGuard. The torrent client shares the sidecar's network namespace, so it cannot send traffic outside the tunnel. If the tunnel is down, it has no network at all (kill switch).
+`vpn-sidecar` is a small static Rust container that connects a companion torrent container to a VPN provider over kernel WireGuard. The torrent container joins the sidecar's network namespace (`network_mode: "service:vpn"`), so all peer and tracker traffic goes through `wg0` or is dropped by an `nf_tables` kill switch.
 
 ## What it is and is not
 
 - It is the **torrent download tunnel only**: the box to the VPN provider, used for peer and tracker traffic.
 - It is **not** the tunnel between the box and its client apps. That is a separate component and is not designed or configured here.
 
-Status: wave 5 (boundary, footprint, README); see docs/plan/WAVES.md.
+Status: hardened `hardening-pia-refactor` (pure-Rust `nf_tables` netlink kill switch, `fwmark` policy routing, pure-Rust PIA NextGen TLS + port forwarding, zeroized secrets, container hardening, `T1..T20` harness); see [docs/plan/WAVES.md](docs/plan/WAVES.md).
 
-## Running it
+## Modes & Configuration
 
-The target is a Debian host with Docker Compose. The Compose stack (`compose.yaml`) lives in the integration repo https://github.com/1um-org/rusty-mediabox: steps 1 and 3 run there, step 2 runs here.
+`vpn-sidecar` validates all environment variables, config/CA files, and outer-interface state **while `drop_all` is enforced**, before opening bootstrap or runtime firewall rules. Any failure during startup or `SIGTERM`/`SIGINT` deletes `wg0` (best-effort), removes `PIA_PORT_FILE` if configured, and atomically applies `apply_drop_all()` before exiting non-zero (`ExitCode`).
 
-1. Put the VPN provider's WireGuard config at `./wg0.conf`. Compose mounts it read-only at `/config/wg0.conf`.
+### 1. Static `wg0.conf` mode (`VPN_MODE=static`)
 
-   The accepted format is the standard one providers hand out:
+Selected when `VPN_MODE=static`, or by default when `VPN_MODE` and all `PIA_*` variables are unset.
 
-   ```ini
-   [Interface]
-   PrivateKey = <base64 private key>
-   Address = 10.233.0.2/32
-   DNS = 10.232.0.10
+- `WG_CONFIG_PATH` (default: `/config/wg0.conf`): must be an absolute path without `..` or trailing `/`. Read via `O_NOFOLLOW` + regular-file check (`<= 64 KiB` / `65,536` bytes); symlinks, directories, FIFOs, and oversized files are rejected.
+- Format (`wg-quick`-style INI):
 
-   [Peer]
-   PublicKey = <base64 public key>
-   Endpoint = 10.231.0.2:51820
-   AllowedIPs = 0.0.0.0/0
-   PersistentKeepalive = 25
-   ```
+  ```ini
+  [Interface]
+  PrivateKey = <base64 32-byte non-zero key>
+  Address = 10.233.0.2/32
+  DNS = 10.232.0.10
 
-   Rules:
-   - `[Interface]` needs `PrivateKey`, `Address` and `DNS`.
-   - Exactly one `[Peer]`, with `PublicKey`, `Endpoint` and `AllowedIPs`.
-   - `Endpoint` must be an IP address and port (`IP:port`), not a hostname.
-   - Unknown keys or sections are errors. The sidecar then exits and nothing is opened.
+  [Peer]
+  PublicKey = <base64 32-byte non-zero key>
+  Endpoint = 198.51.100.10:51820
+  AllowedIPs = 0.0.0.0/0
+  PersistentKeepalive = 25
+  ```
 
-2. Build the sidecar image:
+- Strict fail-closed validation (`src/config.rs`):
+  - `[Interface]` requires `PrivateKey` (valid 32-byte base64, non-zero), `Address` (at least one IPv4 CIDR with non-unspecified address and prefix `1..=32`), and `DNS` (at least one non-unspecified/non-multicast/non-broadcast IPv4 address). Optional `MTU` (`1280..=9000`).
+  - Exactly one `[Peer]` section is required, with `PublicKey` (valid 32-byte base64, non-zero), `Endpoint` (`IPv4:port`, non-zero port, non-unspecified/loopback/multicast/broadcast; hostnames are rejected so no pre-tunnel DNS occurs), and `AllowedIPs` (at least one IPv4 CIDR). Optional `PresharedKey` (non-zero 32-byte base64) and `PersistentKeepalive` (`0..=65535` or `off`).
+  - Unknown sections, unknown keys, duplicate keys, or keys outside sections fail closed before replacing `drop_all`.
 
-   ```sh
-   docker build -f docker/Dockerfile -t vpn-sidecar .
-   ```
+### 2. Dynamic ENV PIA NextGen mode (`VPN_MODE=pia`)
 
-3. Start with the VPN on:
+Selected when `VPN_MODE=pia` or auto-detected whenever **any** `PIA_*` environment variable is set (partial or unknown `PIA_*` configs fail closed rather than falling back to static mode).
 
-   ```sh
-   docker compose --profile vpn up -d
-   ```
+| Environment variable | Required / Default | Description |
+|---|---|---|
+| `PIA_SERVER_IP` | **Required** | PIA WireGuard server IPv4 address (non-unspecified/loopback/multicast/broadcast). |
+| `PIA_SERVER_CN` | **Required** | Expected TLS DNS hostname / Subject CN for `/addKey` and port-forwarding verification. |
+| `PIA_USER` + `PIA_PASS` | **Required** (unless `PIA_TOKEN` set) | PIA credentials for `/authv3/generateToken` (non-empty, no CR/LF/NUL; `PIA_USER` rejects `:`). |
+| `PIA_TOKEN` | **Required** (unless `PIA_USER`+`PIA_PASS` set) | Pre-acquired PIA auth token (skips `/authv3/generateToken`). |
+| `PIA_META_IP` | Default: `PIA_SERVER_IP` | IPv4 address for `/authv3/generateToken` when `PIA_USER`/`PIA_PASS` are used. |
+| `PIA_META_CN` | Default: `PIA_SERVER_CN` | Expected TLS hostname / Subject CN for `/authv3/generateToken`. |
+| `PIA_AUTH_PORT` | Default: `443` | TCP port (`1..=65535`) for `/authv3/generateToken`. |
+| `PIA_WG_API_PORT` | Default: `1337` | TCP port (`1..=65535`) for `/addKey`. |
+| `PIA_PF_ENABLED` | Default: `true` | Strict `"true"` or `"false"` (case-insensitive) enabling PIA NextGen port forwarding. |
+| `PIA_PF_PORT` | Default: `19999` | TCP port (`1..=65535`) on `server_vip` inside `wg0` for `getSignature`/`bindPort`. |
+| `PIA_PORT_FILE` | Default: `/run/vpn/forwarded_port` | Absolute path with a non-root parent directory for atomically writing the active forwarded port (`"{port}\n"`, mode `0644`). |
+| `PIA_PF_KEEPALIVE_SECS` | Default: `900` | Port-forwarding `bindPort` keepalive interval in seconds (`1..=3600`). |
+| `PIA_CA_CERT` | Default: embedded `src/pia/ca.rsa.4096.crt` | Optional path to a single-cert PEM CA override (`O_NOFOLLOW`, regular file `<= 64 KiB`). |
+| `PIA_DNS` | Default: unset (uses `dns_servers` from `/addKey`) | Optional comma-separated override of `1..=8` IPv4 DNS servers. |
 
-   The sidecar is healthy only after a WireGuard handshake with the provider, so with an unreachable endpoint `vpn` stays unhealthy and the torrent container does not start.
+PIA bootstrap and port-forwarding lifecycle (`src/pia/`, `src/startup.rs`, `src/run.rs`):
 
-   Or start with the VPN off (no sidecar, the torrent client alone):
+- **Zero-DNS direct-IP TLS:** Connects directly to `SocketAddrV4` over pure-Rust `rustls 0.23` (`rustls-rustcrypto`) with a custom `PiaCertVerifier` pinned exclusively to the single PIA CA (enforces SAN when present, falling back to exact non-wildcard Subject CN only when SAN is absent).
+- **Atomic bootstrap transition:** Under `drop_all`, clears any stale `wg0` and `table 51820` rules/routes, switches atomically to `apply_bootstrap` (allowing only TCP to the pinned bootstrap `(ip, port)` targets on the outer interface), acquires a token (if needed), generates an ephemeral X25519 keypair, calls `/addKey` (always pinning the WG peer endpoint IP to `PIA_SERVER_IP` with `PersistentKeepalive = 25`), brings up `wg0` + routes + `/etc/resolv.conf` while bootstrap isolation holds, and atomically switches to `apply_runtime`.
+- **Port forwarding (`server_vip:PIA_PF_PORT`, default `19999`):** Calls `getSignature` and `bindPort` over `wg0`, rejects `port == 0`, payloads `> 16 KiB`, expired RFC 3339 timestamps, or collisions with `RPC_PORTS`, atomically opens `wg0` TCP+UDP for the active forwarded port via `apply_runtime`, and atomically writes `PIA_PORT_FILE` (mode `0644` via unique sibling temp file + `sync_all` + `rename`, refusing symlinks/non-regular files). Renews within 24 hours of expiration or on `bindPort` rejection; fails closed (`apply_runtime(None)` + removes `PIA_PORT_FILE`, escalating to `wg0` down + `apply_drop_all()` if firewall rollback fails).
 
-   ```sh
-   docker compose --profile novpn up -d
-   ```
+## Hardened Kill Switch, Policy Routing & Runtime Controls
 
-- The torrent image is used unmodified. The stand-in is `lscr.io/linuxserver/transmission:4.0.6`, set by `TORRENT_IMAGE`, until `rusty-transmission` is ready.
-- The web UI is on port 9091.
-- Transmission bind addresses: with Transmission stopped, set `"bind-address-ipv4"` in `./config/settings.json` to the `Address` from `wg0.conf` without the `/32` (for example `10.233.0.2`), so peers bind to the tunnel. Leave `"rpc-bind-address"` at `0.0.0.0`; it must not be the wg0 address. The harness does this with a mounted settings file: `tests/harness/transmission/settings.json` is mounted at `/defaults/settings.json`. The Transmission image is not modified.
-- Web UI from other networks: at startup, after the firewall and before the default route moves to wg0, the sidecar adds a policy rule `from <eth0 address>/32 lookup 51821` (priority 100) and table 51821 (the eth0 subnet, and a default via the original Docker gateway on eth0). Replies to web UI clients on other networks therefore leave by eth0, never wg0. The firewall is unchanged, and the rule and table stay through reconnects. Test 12 checks this with a client behind a router.
-- Minimum Docker Compose version: 2.17.0.
+`vpn-sidecar` installs one `nf_tables` `inet` table (`vpn_sidecar`) via pure-Rust netlink batches (`src/firewall/nft.rs`, `src/firewall/mod.rs`) with `forward`, `input`, and `output` base chains all set to policy `drop`:
 
-## Tests
+- **Outer interface detection (`OUTER_IFACE`):** Auto-detected from the main table's IPv4 default gateway (`gw.oif`) or overridden via validated `OUTER_IFACE` (`1..=15` ASCII graphic bytes, no `/`, not `lo` or `wg0`).
+- **WireGuard `fwmark` (`WG_FWMARK=0xca6c` / `51820`):** Set on the kernel WireGuard socket (`src/tunnel/kernel.rs`); outer-interface UDP endpoint egress requires `meta mark 0xca6c` so unprivileged processes in the shared namespace cannot send plaintext UDP to the endpoint.
+- **Policy routing (`src/net/mod.rs`):**
+  - `WG_TABLE = 51820` (`WG_RULE_PRIORITY = 200`): `not fwmark 0xca6c lookup 51820`, containing `default dev wg0` (metric `0`) and `blackhole default` (metric `1000`, `WG_BLACKHOLE_METRIC`) so `wg0` disappearance never falls back to `main`.
+  - `REPLY_TABLE = 51821` (`REPLY_RULE_PRIORITY = 100`): installs `from <outer_ip>/32 lookup 51821` for **all** IPv4 addresses on the outer interface (without L4 port selectors so Linux `rp_filter` `flowi4` lookups succeed), with link-scope subnet routes (`prefix < 32`) and default via the original gateway. Replies to allowed LAN RPC clients therefore always leave via the outer interface, even across subnets (`T12`).
+- **Chain baseline (`drop_all`, `bootstrap`, and `runtime`):**
+  - `forward`: `ct state invalid drop`, `meta nfproto ipv6 drop`, policy `drop` (no `accept` rules).
+  - `input` and `output`: start with `ct state invalid drop` and `meta nfproto ipv6 drop`, explicitly drop Docker embedded DNS `127.0.0.11` (`saddr`/`daddr`) before `lo` accept, and restrict `wg0` inbound strictly to `meta nfproto ipv4 ct state established,related accept` plus the active PIA `forwarded_port` (if enabled). `RPC_PORTS` is never opened on `wg0`.
+- **LAN RPC allowlist:**
+  - `RPC_PORTS` (default: `9091`, `1..=8` unique non-zero TCP ports).
+  - `RPC_ALLOW_CIDR` (default: `10.0.0.0/8,172.16.0.0/12,192.168.0.0/16`, `1..=16` IPv4 CIDRs with `1 <= prefix <= 32`). Enforced on the outer interface (`input` + `ct state established` `output`).
 
-The test harness runs 12 tests (T1-T12) with one command from a clean checkout:
+## Container Hardening, Compose Usage & RPC Safety
+
+Recommended container security settings (verified by `T20` in `tests/harness/compose.yaml`):
+
+- **Sidecar (`vpn`):** `cap_drop: [ALL]`, `cap_add: [NET_ADMIN]` (only capability needed), `read_only: true`, `security_opt: ["no-new-privileges:true"]`, `tmpfs: ["/run/vpn:rw,noexec,nosuid,nodev,mode=0755"]`, writable bind mount for `/etc/resolv.conf` (updated in-place with `O_TRUNC` + `O_NOFOLLOW`), and IPv6 disabled (`net.ipv6.conf.all.disable_ipv6=1`, `net.ipv6.conf.default.disable_ipv6=1`).
+- **Companion torrent container (`transmission-vpn`):** `network_mode: "service:vpn"`, `cap_drop: [ALL]` (zero capabilities, preventing `AF_PACKET` raw sockets), `read_only: true`, `security_opt: ["no-new-privileges:true"]`, `depends_on: vpn: { condition: service_healthy, restart: true }`.
+- **RPC & Transmission safety:**
+  - Enable Transmission RPC authentication (`rpc-authentication-required: true` with strong credentials) in production and narrow `RPC_ALLOW_CIDR` to the smallest trusted LAN CIDR(s) rather than leaving all RFC1918 space open.
+  - Disable UPnP/NAT-PMP (`"port-forwarding-enabled": false`) and avoid IPv6 wildcard binds (`"bind-address-ipv6": "::1"`) as configured in `tests/harness/transmission/settings.json`.
+  - Set `"bind-address-ipv4"` to the `wg0` address without `/32` when using static mode, and leave `"rpc-bind-address": "0.0.0.0"` (never bind RPC to `wg0`).
+- Minimum Docker Compose version: `2.17.0`.
+
+Build the product image:
 
 ```sh
 docker build -f docker/Dockerfile -t vpn-sidecar:dev .
-cargo run -p harness --locked -- all
 ```
 
-- `SIDECAR_IMAGE` selects the sidecar image under test (default `vpn-sidecar:dev`).
-- Single tests: `cargo run -p harness --locked -- t1 t2 t12` (any of T1 to T12; `list` prints them all).
-- T12: the Transmission web UI (port 9091) is reachable from a client on another subnet through a router, with the tunnel up and down, and the fake VPN server sees no packets from port 9091.
-- Output: one line per test, `T<n> PASS` or `T<n> FAIL: <reason>`.
-- Measured idle memory: see [docs/footprint.md](docs/footprint.md).
+## Verification & Tests
 
 Prerequisites:
-- A Debian host (Linux) with a loadable `wireguard` kernel module.
-- Docker and Docker Compose 2.17.0 or newer.
-- A Rust toolchain.
-- `sudo` for T9 (see side effects below).
-- `HARNESS_HOST_MODULE_CONTROL=1` for T9. Without it T9 fails. It is never skipped.
+- Linux host or Docker Desktop / OrbStack Linux VM with Docker and Docker Compose `>= 2.17.0`.
+- A Rust toolchain (`rustc`, `cargo`, `rustfmt`, `clippy`; `cargo-audit` and `cargo-deny` for supply-chain checks).
+- For `T9` only: a disposable Linux host with `sudo` and a loadable `wireguard` kernel module (`HARNESS_HOST_MODULE_CONTROL=1`).
 
-Privileged module tests (each runs in a privileged test container):
+1. **Harness E2E suite (`T1..T8`, `T10..T20` on macOS/non-host-module environments, or `all` with `T9` on disposable Linux):**
 
-```sh
-cargo run -p priv-runner --locked -- priv_smoke tunnel net firewall
-```
+   ```sh
+   docker build -f docker/Dockerfile -t vpn-sidecar:dev .
+   cargo run -p harness --locked -- t1 t2 t3 t4 t5 t6 t7 t8 t10 t11 t12 t13 t14 t15 t16 t17 t18 t19 t20
+   ```
 
-GitHub Actions (CI only) runs the workflow on pushes to `main` and on manual dispatch only. T9 runs for real only there, because it needs a disposable runner.
+   - `cargo run -p harness --locked -- list` prints all 20 tests (`t1..t20`).
+   - `SIDECAR_IMAGE` selects the image under test (default `vpn-sidecar:dev`).
+   - Output is one line per test: `T<n> PASS` or `T<n> FAIL: <reason>`.
+   - Measured idle memory and multi-arch binary sizes: see [docs/footprint.md](docs/footprint.md).
 
-## Side effects on the host
+2. **Leaky-control negative gate (`vpn-sidecar-control:dev`):**
 
-- **sudo**: T9 runs `sudo modprobe`, `sudo tee` and `sudo rm` on the host (as root) to unload, block and restore the `wireguard` module. Other tests do not use `sudo`.
-- **netprep** (run by the harness) disables IPv6 on the bridges `rmbx-lan` and `rmbx-inet` and on the host `default` interface. It lasts until reboot.
-- **T9** (only with `HARNESS_HOST_MODULE_CONTROL=1`) unloads the `wireguard` kernel module, blocks it through `modprobe.d`, and then restores it. Use this only on disposable CI runners, not developer hosts.
+   ```sh
+   docker build -t vpn-sidecar-control:dev tests/harness/control
+   SIDECAR_IMAGE=vpn-sidecar-control:dev cargo run -p harness --locked -- t1 t2 t6 t12
+   ```
+
+   Verify captured output passes `cargo run -p ci-check --locked -- control <output-file>` (`T1 PASS`, `T2 FAIL ... leak`, `T6 FAIL ... leak`, `T12 FAIL`).
+
+3. **Privileged module tests (`priv_smoke`, `tunnel`, `net`, `firewall`, `pia`):**
+
+   ```sh
+   cargo run -p priv-runner --locked -- priv_smoke tunnel net firewall pia
+   ```
+
+4. **Supply-chain, lint & boundary checks:**
+
+   ```sh
+   cargo fmt --all -- --check
+   cargo clippy --workspace --all-targets --locked -- -D warnings
+   cargo test --workspace --locked
+   cargo test --manifest-path tests/harness/fake-pia/Cargo.toml --locked
+   cargo audit
+   cargo audit --no-fetch -f tests/harness/control/Cargo.lock
+   cargo audit --no-fetch -f tests/harness/fake-pia/Cargo.lock
+   cargo audit --no-fetch -f tests/harness/internet/Cargo.lock
+   cargo deny --workspace --locked check all
+   cargo tree -p vpn-sidecar --edges no-dev --target all --locked > deps.txt
+   cargo run -p ci-check --locked -- deps deps.txt
+   ```
+
+   Multi-arch ELF & image boundary checks (`amd64` / `arm64`):
+
+   ```sh
+   docker buildx build --platform linux/amd64 -f docker/Dockerfile -t vpn-sidecar:dev-amd64 --load .
+   docker buildx build --platform linux/arm64 -f docker/Dockerfile -t vpn-sidecar:dev-arm64 --load .
+   cargo run -p ci-check --locked -- image <arch> <file.txt> <files.txt>
+   cargo run -p ci-check --locked -- elf <extracted-vpn-sidecar-binary>
+   ```
+
+5. **Explicit user-run checks (disposable Linux host / live provider):**
+   - **Host-module `T9`:** On a disposable Linux host (never a developer workstation), run:
+     ```sh
+     HARNESS_HOST_MODULE_CONTROL=1 cargo run -p harness --locked -- t9
+     ```
+     (`T9` uses `sudo modprobe -r wireguard` and `/etc/modprobe.d/harness-t9-wireguard.conf`, then restores the module.)
+   - **Live PIA smoke test:** Run the container against a real PIA NextGen region with `PIA_SERVER_IP`, `PIA_SERVER_CN`, and `PIA_USER`/`PIA_PASS` (or `PIA_TOKEN`) to verify real-world `/addKey` + `server_vip:19999` port forwarding end to end.
 
 ## Non-Rust dependencies
 
-The project rule is that all code is Rust. SPEC section 3 lists the approved exceptions. Each non-Rust item below is used as-is and is not ported.
+The project rule is that all code we write is Rust. [docs/plan/SPEC.md](docs/plan/SPEC.md) section 3 lists the approved exceptions; each non-Rust item below is used as-is and is not ported.
 
 | Item | Language | Where | Why allowed (SPEC section 3) |
 |---|---|---|---|
-| Linux kernel WireGuard | C | Host kernel, runtime | Part of the OS; the kernel WireGuard decision (section 2) |
-| Linux kernel netfilter (nftables) | C | Host kernel, runtime | Part of the OS; it enforces the kill switch |
+| Linux kernel WireGuard | C | Host kernel, runtime | Part of the OS; kernel WireGuard decision |
+| Linux kernel netfilter (nftables) | C | Host kernel, runtime | Part of the OS; enforces the kill switch |
 | Docker and Docker Compose | Go | Development and runtime, not shipped | Development-time runtime only, not shipped code |
-| musl libc | C | Statically linked into the binary by the Rust musl target | The libc allowed by SPEC test 11 |
-| libclang | C++ | Build time only, not shipped (bindgen, run by the `rustables` build script) | Build-time tool; not linked into the product |
-| Linux kernel headers (`linux-libc-dev-*-cross`) | C | Build time only, not shipped | Build-time headers for bindgen |
-| rust-lld | C++ (LLVM) | Build time only, not shipped (linker) | Build-time linker; not shipped |
-| `rust:1-bookworm` builder image (Debian userland, apt, `/bin/sh` for the Dockerfile `RUN` steps) | C and others | Build time only, not shipped | Build-time base; not in the product image |
-| alpine base images, tcpdump, curl, bind-tools, iproute2, iputils, wireguard-tools, iptables | C | Harness containers (vpn-server, capture, lan-client, router, control) | Test-only tools, never in the product image |
-| nftables, iputils-ping, libclang | C | priv-runner test image | Test-only tools, never in the product image |
-| `lscr.io/linuxserver/transmission` | C | Torrent stand-in container | Upstream image, unmodified; not our code |
+| musl libc | C | Statically linked into the binary by the Rust musl target | Allowed libc under SPEC test 11 |
+| `rust-lld` | C++ (LLVM) | Build time only, not shipped (linker) | Build-time linker; not shipped |
+| `rust:1-bookworm` builder image (`@sha256:75d26c23...`) | C and others | Build time only, not shipped | Build-time base; not in the product image |
+| Alpine base images (`@sha256:...`), `tcpdump`, `curl`, `bind-tools`, `iproute2`, `iputils`, `nftables`, `wireguard-tools`, `iptables`, `socat`, `openssl` | C | Harness containers (`vpn-server`, `capture`, `lan-client`, `router`, `control`, `fake-pia`) | Test-only tools, never in the product image |
+| `nftables`, `iputils-ping` | C | `priv-runner` test image | Test-only tools, never in the product image |
+| `lscr.io/linuxserver/transmission:4.0.6` (`@sha256:452310cb...`) | C | Torrent stand-in container | Upstream image, unmodified; not our code |
 
-The product image is `FROM scratch` with one static Rust binary. It contains no `wg`, `ip` or `nft` binaries and no `libnftnl` or `libmnl`. Ports to Rust required by this component: none.
+The product image is `FROM scratch` with one static Rust binary (`/usr/local/bin/vpn-sidecar`). It contains no `wg`, `ip`, or `nft` binaries, no `libnftnl` or `libmnl`, and no C crypto/TLS libraries (`ring`, `aws-lc-rs`, `openssl`).
 
 ## Crate choices
 
-- **rustables 0.9** (pinned `=0.9.0`) for nftables over netlink. It links no C library and runs no binary; its build script runs bindgen (libclang) at build time only, to read kernel header constants. `nf_tables` 0.1.0 was rejected because it has no `ct` expression.
-- **rtnetlink 0.24** for links, addresses and routes, and **wireguard-uapi 3** for the WireGuard device, both over netlink.
-- **tokio** with the `current_thread` runtime (`#[tokio::main(flavor = "current_thread")]`).
+- **Pure-Rust `nf_tables` batch engine (`src/firewall/nft.rs`) over `netlink-sys` 0.9:** Replaced `rustables`/`bindgen`/`libclang` so there is zero C/C++ build-time toolchain and full support for `forward` drop, `ct state invalid drop`, `meta nfproto ipv6 drop`, `meta mark`, and CIDR matching.
+- **`rtnetlink` 0.24** and **`wireguard-uapi` 3:** Kernel links, addresses, `fwmark`/reply policy routing, neighbour refresh, and WireGuard device control over netlink.
+- **Pure-Rust TLS & crypto:** `rustls` 0.23 (`default-features = false`), `rustls-rustcrypto` (`0.1.0-pre.0`), `tokio-rustls` 0.26 (`default-features = false`), `rustls-webpki` 0.103 (`default-features = false`), `x509-parser` 0.18, `x25519-dalek` 3, `getrandom` 0.2, and `zeroize` 1. `deny.toml` and `ci-check deps`/`elf` ban `ring`, `aws-lc-rs`, `openssl`, `cc`, `bindgen`, `clang-sys`, and `rustables` from the active dependency graph and ELF binary.
+- **`tokio`** with the `current_thread` runtime (`#[tokio::main(flavor = "current_thread")]`).
 
 ## Known limits
 
-- `depends_on` with `restart: true` does not reattach the torrent container after the sidecar is recreated. Recreate the torrent container too: `docker compose --profile vpn up -d --force-recreate`.
-- Owner amendment: ARP is outside SPEC 6.2. T2 and T3 ignore ARP in their leak check, T6 never matched ARP, and T4 still counts every non-WireGuard frame, ARP included. The sidecar keeps the next hop to the endpoint fresh over netlink (re-added while the tunnel is fresh, `eth0` ARP base reachable time 3600 s). The kernel still answers ARP requests on the local link. The single `inet` firewall table cannot filter ARP, by design.
-- IPv6 is disabled.
+- `depends_on` with `restart: true` does not reattach the torrent container after the sidecar is recreated. Recreate the torrent container too (`docker compose --profile vpn up -d --force-recreate`).
+- Owner amendment: ARP is outside the packet-leak checks (originally SPEC 6.2). `T2` and `T3` ignore ARP in their leak check (`tunnel_leaks_except_arp`), `T6` never matched ARP, and `T4` still counts every non-WireGuard frame, ARP included. The sidecar keeps the next hop to the endpoint fresh over netlink (base reachable time 3600 s). The single `inet` firewall table cannot filter ARP by design.
+- IPv6 is disabled (`meta nfproto ipv6 drop` in nftables + container `disable_ipv6=1` sysctls).
 
-## Plan
+## Plan & Audits
 
 - [docs/plan/SPEC.md](docs/plan/SPEC.md): specification and definition of done
 - [docs/plan/WAVES.md](docs/plan/WAVES.md): waves and tasks
+- [docs/security-audit.md](docs/security-audit.md): adversarial security audit (27/27 findings `FIXED`)
+- [docs/done-audit.md](docs/done-audit.md): verification and spec coverage audit

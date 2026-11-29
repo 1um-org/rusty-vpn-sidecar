@@ -2,49 +2,51 @@
 
 ## 1. Header & Audit Scope
 
-- **Repository:** `/Users/amartins/Desktop/1um/rusty-vpn-sidecar`
+- **Repository:** `/Users/amartins/Desktop/1um/rusty-vpn-sidecar` (`1um-org/rusty-vpn-sidecar`)
 - **Branch:** `hardening-pia-refactor`
-- **Commit:** `9a1424b`
+- **Commit:** `3a0decf` (verified code, CI, and audit baseline including `49bb420`; finalized with Wave 5B documentation reconciliation)
 - **Audit Type:** Adversarial security, fail-closed, secrets-handling, supply-chain, and code-hygiene audit
 - **Toolchain & Environment Baseline:**
-  - Host OS: macOS (`rustc 1.91.1`)
-  - Local build note: `cargo check` / `cargo test` fail on macOS due to Linux-only `netlink-sys` / netlink dependencies; Linux/Docker builds are required for compilation and integration verification.
-  - Supply-chain tooling: `cargo-audit` and `cargo-deny` are not yet installed locally and are absent from CI.
-- **Scope:** Production sidecar crate (`src/`), Docker/Compose manifests (`docker/`, `tests/harness/compose.yaml`), CI workflows (`.github/workflows/ci.yml`), privileged test runner and harness (`crates/priv-runner/`, `crates/harness/`, `crates/ci-check/`), and repository documentation/spikes (`README.md`, `docs/`, `spikes/`).
+  - Verified Linux/Docker container baseline (`rust:1-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94`): `rustc 1.100.0`, `clippy 0.1.100`, `cargo-audit 0.23.0` (`advisory-db`, 1590 advisories), `cargo-deny 0.22.2`
+  - Supply-chain tooling: `cargo audit` (all 4 lockfiles) and `cargo deny --workspace --locked check all` (plus `--offline --all-features`) active locally and wired into `.github/workflows/ci.yml`
+  - Legacy `spikes/` directory removed in `3291730` (`docs/spikes/` retained read-only as historical Wave 0 logs)
+- **Scope:** Production sidecar crate (`src/`, `Cargo.toml`, `Cargo.lock`, `deny.toml`), Docker/Compose manifests (`docker/`, `tests/harness/compose.yaml`), CI workflows (`.github/workflows/ci.yml`), privileged test runner and harness (`crates/priv-runner/`, `crates/harness/`, `crates/ci-check/`), and repository documentation (`README.md`, `docs/`, `tests/harness/DESIGN.md`).
 
 ---
 
 ## 2. Summary Table
 
-| ID | Severity | Category | Location | Status |
+All `27` findings (`SEC-01..13`, `FC-01..05`, `SECRET-01..02`, `SC-01..03`, `KISS-01..04`) are **`FIXED`**.
+
+| ID | Severity | Category | Location (`3a0decf`) | Status |
 | --- | --- | --- | --- | --- |
-| `SEC-01` | CRITICAL | Security & Exposure (Non-WG UDP Exfiltration / Missing `fwmark`) | `src/tunnel/kernel.rs:103-106`, `src/firewall/mod.rs`, `src/firewall/nft.rs`, `tests/firewall.rs` | `FIXED` |
-| `SEC-02` | CRITICAL | Security & Exposure (`wg0` Unrestricted Inbound Exposure & Unauthenticated RPC) | `src/firewall/mod.rs`, `tests/firewall.rs`, `tests/harness/transmission/settings.json` | `FIXED` |
-| `SEC-03` | CRITICAL | Security & Exposure (Outer-Interface Unrestricted RPC Exposure & Hardcoded Port) | `src/env.rs`, `src/firewall/mod.rs`, `src/startup.rs`, `tests/firewall.rs` | `FIXED` |
-| `SEC-04` | HIGH | Security & Exposure (Missing `CAP_NET_RAW` Drop / `AF_PACKET` Bypass & Container Hardening Gaps) | `tests/harness/compose.yaml:51-88`, `docs/plan/SPEC.md:70-87`, `docker/Dockerfile:44-51` | `FIXED` |
-| `SEC-05` | HIGH | Security & Exposure (Docker Embedded DNS `127.0.0.11` Loopback Exfiltration Channel) | `src/firewall/mod.rs`, `tests/firewall.rs` | `FIXED` |
-| `SEC-06` | HIGH | Security & Exposure (Hardcoded `"eth0"` Outer Interface Name) | `src/startup.rs`, `src/net/mod.rs`, `src/firewall/mod.rs`, `src/run.rs`, `tests/net.rs` | `FIXED` |
-| `SEC-07` | HIGH | Security & Exposure (Missing `forward` Drop Chain) | `src/firewall/mod.rs`, `src/firewall/nft.rs`, `tests/firewall.rs` | `FIXED` |
-| `SEC-08` | HIGH | Security & Exposure (Incomplete IPv6 Blocking in Firewall, Compose Sysctl & Config) | `src/firewall/mod.rs`, `src/firewall/nft.rs`, `tests/firewall.rs`, `tests/harness/compose.yaml` | `FIXED` |
-| `SEC-09` | MEDIUM | Security & Exposure (Missing `ct state invalid drop`) | `src/firewall/mod.rs`, `src/firewall/nft.rs`, `tests/firewall.rs` | `FIXED` |
-| `SEC-10` | MEDIUM | Security & Exposure (Metric-Dependent Default Route Replacement & Unchecked Prefix in `add_reply_rule`) | `src/net/mod.rs`, `src/startup.rs`, `src/run.rs`, `tests/net.rs` | `FIXED` |
-| `SEC-11` | MEDIUM | Security & Exposure (Committed Static WireGuard Keys & Committed `.run/` Binary Artifacts) | `tests/harness/keys/client.key:1`, `tests/harness/keys/server.key:1`, `tests/harness/keys/server.conf:4`, `tests/harness/keys/wg0.conf:4`, `tests/harness/.gitignore:1`, `tests/harness/.run/t10/footprint.txt:1` | `FIXED` |
-| `SEC-12` | MEDIUM | Security & Exposure (Insecure Test Harness Transmission Defaults & `0777` Host Dirs) | `tests/harness/transmission/settings.json:10`, `tests/harness/transmission/settings.json:35`, `tests/harness/transmission/settings.json:43-53`, `crates/harness/src/docker.rs:128` | `FIXED` |
-| `SEC-13` | HIGH | Security & Exposure (Harness `netprep` Host Sysctl Mutation & Over-Privileged `priv-runner`) | `tests/harness/compose.yaml:41-49`, `crates/priv-runner/src/main.rs:122` | `FIXED` |
-| `FC-01` | HIGH | Fail-Closed (Firewall Opened Before Semantic/Kernel/Net Validation; Partial Startup & Missing WG Module Not Reverted to `drop_all`) | `src/startup.rs:48-67`, `src/startup.rs:108-171`, `src/tunnel/kernel.rs:113-145`, `src/main.rs:45` | `FIXED` |
-| `FC-02` | HIGH | Fail-Closed (Future Handshake Clock-Skew Bug Causes Fail-Open Health & Watchdog Stall) | `src/health.rs:10-18`, `src/health.rs:29`, `src/health.rs:69-73`, `src/run.rs:37-43` | `FIXED` |
-| `FC-03` | HIGH | Fail-Closed (Missing Validation in `config::parse`: Optional `DNS`, Port `0`, `/0` Address, All-Zero Keys, IPv6-Only `Address`/`AllowedIPs`) | `src/config.rs:175-179`, `src/config.rs:191-198`, `src/config.rs:233-238`, `src/config.rs:263-271`, `src/config.rs:281-294`, `src/config.rs:296-318`, `src/net/mod.rs:96-121` | `FIXED` |
-| `FC-04` | MEDIUM | Fail-Closed (Reconnect Path Cannot Recreate Deleted `wg0` & Delays 180s on Initial Handshake Failure) | `src/run.rs:32-44`, `src/run.rs:66-103`, `src/tunnel/kernel.rs:85-109`, `src/tunnel/kernel.rs:161-165` | `FIXED` |
-| `FC-05` | MEDIUM | Fail-Closed (Signal Cancellation During Startup & Unbounded Config Read) | `src/main.rs:38-70`, `src/startup.rs:103-106`, `src/startup.rs:121-171` | `FIXED` |
-| `SECRET-01` | HIGH | Secrets Handling (Missing `zeroize` on Keys, Config Buffers & Future PIA Credentials) | `Cargo.toml:10-16`, `src/config.rs:11-18`, `src/config.rs:27-47`, `src/config.rs:263-271`, `src/startup.rs:42-51`, `src/main.rs:41-69` | `FIXED` |
-| `SECRET-02` | MEDIUM | Secrets Handling (Resolver Symlink Following, Non-Atomic Writes & Config Value Echoing) | `src/net/mod.rs:351-369`, `src/config.rs:169`, `src/config.rs:177`, `src/config.rs:210`, `src/config.rs:299`, `src/config.rs:316`, `tests/harness/control/src/main.rs:152` | `FIXED` |
-| `SC-01` | HIGH | Supply-Chain & Build Security (Unpinned Base Images, Unpinned Packages & Unpinned GitHub Actions) | `docker/Dockerfile:9`, `docker/Dockerfile:16-21`, `crates/priv-runner/Dockerfile:2-4`, `tests/harness/compose.yaml:42,73,91,157,186`, `tests/harness/capture/Dockerfile:1-2`, `tests/harness/lan-client/Dockerfile:1-2`, `tests/harness/vpn-server/Dockerfile:1-2`, `tests/harness/control/Dockerfile:1-8`, `tests/harness/internet/Dockerfile:1-7`, `.github/workflows/ci.yml:10-14,60,84,98,120` | `PARTIAL` |
-| `SC-02` | HIGH | Supply-Chain & Build Security (`rustables` C++ `libclang` Build Chain, `regex` Bloat & Triple Netlink Stack) | `Cargo.toml`, `Cargo.lock`, `src/firewall/nft.rs`, `src/firewall/mod.rs` | `FIXED` |
-| `SC-03` | MEDIUM | Supply-Chain & Build Security (Missing `cargo-audit`/`cargo-deny` in CI & `T11` Blind to Static C Libraries) | `.github/workflows/ci.yml:9-24`, `crates/harness/src/boundary.rs:152-172`, `crates/ci-check/src/lib.rs:169-207`, `Cargo.lock:1-1031` | `PARTIAL` |
-| `KISS-01` | MEDIUM | KISS / Test Hygiene (Test-Only Helpers Compiled Into Prod Binary) | `src/firewall/mod.rs:85-99,154-179`, `src/net/mod.rs:392-401`, `src/run.rs:24-44`, `src/tunnel/kernel.rs:18-26` | `FIXED` |
-| `KISS-02` | LOW | YAGNI (Speculative Single-Impl Async Traits `Tunnel` and `Steps`) | `src/tunnel/mod.rs:11-16`, `src/tunnel/kernel.rs:85`, `src/startup.rs:13-20` | `FIXED` |
-| `KISS-03` | LOW | DRY (Duplicated Netlink/Link/Neighbour/Harness Helpers) | `src/net/mod.rs:82-92,170-178,440-467`, `src/tunnel/kernel.rs:64-71`, `src/startup.rs:121-122`, `src/run.rs:50-56`, `tests/net.rs:55-63,247-269`, `crates/harness/src/tests/t4.rs:76-85`, `crates/harness/src/tests/t5.rs:44-53`, `crates/harness/src/tests/t9.rs:11`, `crates/harness/src/tests/t12.rs:17` | `FIXED` |
-| `KISS-04` | MEDIUM | Repo Hygiene (Broken `spikes/`, Stale `README.md`/`docs/`/`.github/workflows/ci.yml` Drift & Harness Nits) | `spikes/arp-silence/Dockerfile:8-9`, `spikes/s1-firewall/`, `spikes/s2-wireguard/`, `spikes/s4-docker/compose.yaml`, `docker/Dockerfile:13`, `README.md:10,14`, `docs/done-audit.md:3,81`, `docs/plan/INDEX.md`, `docs/plan/SPEC.md`, `docs/plan/WAVES.md`, `.github/workflows/ci.yml:14`, `crates/harness/src/pcap.rs:197`, `crates/harness/src/tests/t5.rs:38`, `crates/harness/src/tests/t12.rs:186`, `crates/ci-check/src/lib.rs:94-121` | `PARTIAL` |
+| `SEC-01` | CRITICAL | Security & Exposure (Non-WG UDP Exfiltration / Missing `fwmark`) | `src/tunnel/kernel.rs:16,206`, `src/firewall/mod.rs:286-293`, `src/firewall/nft.rs:279-286` | `FIXED` |
+| `SEC-02` | CRITICAL | Security & Exposure (`wg0` Unrestricted Inbound Exposure & Unauthenticated RPC) | `src/firewall/mod.rs:228-272`, `src/pia/pf.rs:318-325`, `tests/harness/transmission/settings.json:43-53`, `README.md` | `FIXED` |
+| `SEC-03` | CRITICAL | Security & Exposure (Outer-Interface Unrestricted RPC Exposure & Hardcoded Port) | `src/env.rs:16-19,57-132`, `src/firewall/mod.rs:273-283,300-311`, `src/startup.rs:633-641` | `FIXED` |
+| `SEC-04` | HIGH | Security & Exposure (Missing `CAP_NET_RAW` Drop / `AF_PACKET` Bypass & Container Hardening Gaps) | `tests/harness/compose.yaml:54-97`, `crates/harness/src/tests/t20.rs:23-196`, `docs/plan/SPEC.md`, `README.md` | `FIXED` |
+| `SEC-05` | HIGH | Security & Exposure (Docker Embedded DNS `127.0.0.11` Loopback Exfiltration Channel) | `src/firewall/mod.rs:28,108-114,124-130`, `tests/firewall.rs` | `FIXED` |
+| `SEC-06` | HIGH | Security & Exposure (Hardcoded `"eth0"` Outer Interface Name) | `src/env.rs:389-401`, `src/startup.rs:547-583`, `src/net/mod.rs:232-280`, `src/run.rs:135-143,268-274` | `FIXED` |
+| `SEC-07` | HIGH | Security & Exposure (Missing `forward` Drop Chain) | `src/firewall/mod.rs:94-100`, `src/firewall/nft.rs:147-171,661-682`, `crates/harness/src/tests/t16.rs` | `FIXED` |
+| `SEC-08` | HIGH | Security & Exposure (Incomplete IPv6 Blocking in Firewall, Compose Sysctl & Config) | `src/firewall/mod.rs:98-123,250-299`, `src/config.rs:398-410`, `tests/harness/compose.yaml:64-66`, `tests/harness/transmission/settings.json:10` | `FIXED` |
+| `SEC-09` | MEDIUM | Security & Exposure (Missing `ct state invalid drop`) | `src/firewall/mod.rs:95-120`, `src/firewall/nft.rs:55,375-387`, `crates/harness/src/tests/t16.rs:255-341` | `FIXED` |
+| `SEC-10` | MEDIUM | Security & Exposure (Metric-Dependent Default Route Replacement & Unchecked Prefix in `add_reply_rule`) | `src/net/mod.rs:399-414,598-742,825-851`, `src/startup.rs:710-727`, `src/run.rs:352-354` | `FIXED` |
+| `SEC-11` | MEDIUM | Security & Exposure (Committed Static WireGuard Keys & Committed `.run/` Binary Artifacts) | `crates/harness/src/keys.rs:76-120`, `crates/priv-runner/src/main.rs:30-67,149-179`, `tests/harness/.gitignore` | `FIXED` |
+| `SEC-12` | MEDIUM | Security & Exposure (Insecure Test Harness Transmission Defaults & `0777` Host Dirs) | `tests/harness/transmission/settings.json:10,35`, `crates/harness/src/docker.rs:138-165`, `tests/harness/control/src/main.rs:105,171-180` | `FIXED` |
+| `SEC-13` | HIGH | Security & Exposure (Harness `netprep` Host Sysctl Mutation & Over-Privileged `priv-runner`) | `tests/harness/compose.yaml:41-81`, `crates/priv-runner/src/main.rs:185-203,328-339`, `crates/harness/src/tests/t19.rs` | `FIXED` |
+| `FC-01` | HIGH | Fail-Closed (Firewall Opened Before Semantic/Kernel/Net Validation; Partial Startup & Missing WG Module Not Reverted to `drop_all`) | `src/startup.rs:363-448`, `src/tunnel/kernel.rs:21-29,73-115`, `src/main.rs:6-25,89-102` | `FIXED` |
+| `FC-02` | HIGH | Fail-Closed (Future Handshake Clock-Skew Bug Causes Fail-Open Health & Watchdog Stall) | `src/health.rs:6-21,25-46`, `src/run.rs:52-131` | `FIXED` |
+| `FC-03` | HIGH | Fail-Closed (Missing Validation in `config::parse`: Optional `DNS`, Port `0`, `/0` Address, All-Zero Keys, IPv6-Only `Address`/`AllowedIPs`) | `src/config.rs:91-108,310-417`, `tests/config.rs` | `FIXED` |
+| `FC-04` | MEDIUM | Fail-Closed (Reconnect Path Cannot Recreate Deleted `wg0` & Delays 180s on Initial Handshake Failure) | `src/run.rs:26-29,70-130,186-222`, `src/tunnel/kernel.rs:65-71,130-160` | `FIXED` |
+| `FC-05` | MEDIUM | Fail-Closed (Signal Cancellation During Startup & Unbounded Config Read) | `src/startup.rs:28,33-101,363-448`, `src/net/mod.rs:100-109`, `src/main.rs:6-25,83-102` | `FIXED` |
+| `SECRET-01` | HIGH | Secrets Handling (Missing `zeroize` on Keys, Config Buffers & Future PIA Credentials) | `Cargo.toml:17`, `src/config.rs:12-89,425-443`, `src/pia/config.rs:58-92`, `src/pia/mod.rs:77-82,202-228`, `src/pia/http.rs:151-227`, `src/main.rs:29-103` | `FIXED` |
+| `SECRET-02` | MEDIUM | Secrets Handling (Resolver Symlink Following, Non-Atomic Writes & Config Value Echoing) | `src/net/mod.rs:759-795`, `src/pia/pf.rs:395-490`, `src/config.rs:159-499`, `src/env.rs:29-40,389-406`, `tests/harness/control/src/main.rs:105,171-180` | `FIXED` |
+| `SC-01` | HIGH | Supply-Chain & Build Security (Unpinned Base Images, Unpinned Packages & Unpinned GitHub Actions) | `docker/Dockerfile:9`, `crates/priv-runner/Dockerfile:2`, `tests/harness/*/Dockerfile`, `tests/harness/compose.yaml:43,83,107,163,186`, `.github/workflows/ci.yml:16,52,67,83,94,107,120,121,145` | `FIXED` |
+| `SC-02` | HIGH | Supply-Chain & Build Security (`rustables` C++ `libclang` Build Chain, `regex` Bloat & Triple Netlink Stack) | `Cargo.toml`, `Cargo.lock`, `docker/Dockerfile`, `crates/priv-runner/Dockerfile`, `src/firewall/nft.rs`, `src/firewall/mod.rs` | `FIXED` |
+| `SC-03` | MEDIUM | Supply-Chain & Build Security (Missing `cargo-audit`/`cargo-deny` in CI & `T11` Blind to Static C Libraries) | `deny.toml`, `.github/workflows/ci.yml:17-46,141-142`, `crates/harness/src/boundary.rs:7-31,203-293`, `crates/ci-check/src/lib.rs:235-367` | `FIXED` |
+| `KISS-01` | MEDIUM | KISS / Test Hygiene (Test-Only Helpers Compiled Into Prod Binary) | `tests/common/mod.rs`, `src/firewall/mod.rs`, `src/net/mod.rs`, `src/run.rs`, `src/tunnel/kernel.rs` | `FIXED` |
+| `KISS-02` | LOW | YAGNI (Speculative Single-Impl Async Traits `Tunnel` and `Steps`) | `src/tunnel/mod.rs`, `src/tunnel/kernel.rs`, `src/startup.rs:104-286` | `FIXED` |
+| `KISS-03` | LOW | DRY (Duplicated Netlink/Link/Neighbour/Harness Helpers) | `src/net/mod.rs:100-187`, `src/run.rs:135-183`, `crates/harness/src/tests/window.rs` | `FIXED` |
+| `KISS-04` | MEDIUM | Repo Hygiene (Broken `spikes/`, Stale `README.md`/`docs/`/`.github/workflows/ci.yml` Drift & Harness Nits) | `README.md`, `docs/*`, `.github/workflows/ci.yml`, `docker/Dockerfile`, `crates/ci-check/src/lib.rs:94-136`, `crates/harness/src/pcap.rs:196-203` | `FIXED` |
 
 ---
 
@@ -56,131 +58,147 @@
 - **ID:** `SEC-01`
 - **Severity:** `CRITICAL`
 - **Category:** Security & Exposure (Non-WG UDP Exfiltration / Missing `fwmark`)
-- **file:line:** `src/tunnel/kernel.rs:103-106`, `src/firewall/mod.rs`, `src/firewall/nft.rs`, `tests/firewall.rs`
-- **Description:** `firewall::apply` permits any packet matching `oifname "eth0" ip daddr <ep_ip> udp dport <ep_port> accept` and `iifname "eth0" ip saddr <ep_ip> udp sport <ep_port> ct state established accept`, while `KernelTunnel::reapply` configures `wireguard_uapi::linux::set::Device` without setting a WireGuard `fwmark`.
-- **Exploit / Risk:** Any unprivileged process inside the shared network namespace (such as `transmission-vpn` or a compromised parser) can open a plain UDP socket to `<endpoint_ip>:<endpoint_port>` and exfiltrate arbitrary unencrypted payloads over `eth0` and receive replies via conntrack, completely bypassing WireGuard encryption.
-- **Planned Fix or Accepted-Risk Rationale:** Set a dedicated `fwmark` (e.g. `0xca6c`) on the kernel WireGuard device over netlink, and require `meta mark <WG_FWMARK>` on the outer-interface UDP output rule in `nftables`. Unprivileged processes without `CAP_NET_ADMIN` cannot set `SO_MARK`, isolating endpoint UDP strictly to the kernel WireGuard socket.
-- **Status:** `FIXED` — commits `879a931`, `ef5d3a2` (`src/tunnel/kernel.rs` `WG_FWMARK = 0xca6c`, `src/firewall/mod.rs`, `src/firewall/nft.rs`, `src/startup.rs`, `tests/firewall.rs`, `tests/tunnel.rs`, `tests/net.rs`)
+- **Original Issue:** `firewall::apply` permitted any packet matching `oifname "eth0" ip daddr <ep_ip> udp dport <ep_port> accept` while `KernelTunnel::reapply` configured WireGuard without a socket `fwmark`, allowing unprivileged processes in the shared namespace to send plaintext UDP directly to `<endpoint_ip>:<endpoint_port>`.
+- **Fix & `HEAD` (`3a0decf`) Locations:**
+  - `src/tunnel/kernel.rs:16,206`: sets `WG_FWMARK = 0xca6c` (`51820`) on the kernel WireGuard device via `.fwmark(WG_FWMARK)`.
+  - `src/firewall/nft.rs:279-286` and `src/firewall/mod.rs:286-293`: outer-interface UDP endpoint egress rule requires `meta mark == cfg.wg_fwmark` (`RuleBuilder::mark(cfg.wg_fwmark)`).
+  - `src/net/mod.rs:598-629`: policy rule `not fwmark 0xca6c lookup 51820` (`WG_TABLE`) routes unmarked UDP to `wg0`/`blackhole`.
+- **Status:** `FIXED` — commits `879a931`, `ef5d3a2`, `cbbdb8f`.
+- **Verification Evidence:** `priv-runner` (`firewall`, `tunnel`: `14/14 PASS`) and harness `T15 PASS` (`crates/harness/src/tests/t15.rs:36-115`: unprivileged `cap_drop: [ALL]` bound UDP to `10.231.0.2:51820` receives `EPERM`; unbound UDP forced off `eth0`; `eth0.pcap` carries only valid WireGuard headers).
 
 #### `SEC-02` — `wg0` Unrestricted Inbound Exposure & Unauthenticated RPC
 - **ID:** `SEC-02`
 - **Severity:** `CRITICAL`
 - **Category:** Security & Exposure (`wg0` Unrestricted Inbound Exposure & Unauthenticated RPC)
-- **file:line:** `src/firewall/mod.rs`, `src/firewall/nft.rs`, `tests/firewall.rs`, `tests/harness/transmission/settings.json`, `README.md`
-- **Description:** `firewall::apply` inserts `iifname "wg0" accept` and `oifname "wg0" accept` unconditionally. Transmission binds RPC to `0.0.0.0:9091` with `"rpc-authentication-required": false` and `"rpc-whitelist-enabled": false` (`tests/harness/transmission/settings.json:43-53`).
-- **Exploit / Risk:** Any host on the VPN provider's tunnel subnet, compromised VPN gateway, or remote internet peer (especially once port forwarding is enabled) can open new connections to any port listening on `wg0`, including unauthenticated Transmission RPC on TCP `9091`, allowing remote torrent injection, filesystem writes, and data exfiltration.
-- **Planned Fix or Accepted-Risk Rationale:** Replace `iifname "wg0" accept` with `iifname "wg0" ct state established,related accept`, plus explicit `iifname "wg0" {tcp,udp} dport <active_forwarded_port> ct state new,established accept` only when PIA port forwarding is active (rejecting forwarded port == any configured RPC port). Never permit `9091` inbound on `wg0`.
-- **Status:** `FIXED` — commit `879a931` (`src/firewall/mod.rs`, `src/firewall/nft.rs`, `tests/firewall.rs`; `wg0` restricted to `ct state established,related` + optional active `forwarded_port`, rejecting `0` or collision with `rpc_ports`; Wave 5 `tests/harness/transmission/settings.json` / `README.md` cleanup)
+- **Original Issue:** `iifname "wg0" accept` allowed any remote VPN peer/gateway to reach any listening port on `wg0`, including unauthenticated Transmission RPC (`9091`).
+- **Fix & `HEAD` (`3a0decf`) Locations:**
+  - `src/firewall/mod.rs:250-272`: `wg0` input allows only `meta nfproto ipv4 ct state established,related accept` plus optional `tcp`/`udp dport <forwarded_port> accept` when PIA port forwarding is active; `build_runtime_rules` (`L228-237`) rejects `forwarded_port == 0` or any collision with `rpc_ports`.
+  - `src/pia/pf.rs:318-325`: `decode_pf_payload` rejects `port == 0` and any collision with `rpc_ports`.
+  - `tests/harness/transmission/settings.json:9,35,43-53` and `README.md`: hardened Transmission defaults (`port-forwarding-enabled: false`, `bind-address-ipv6: "::1"`) and explicit production RPC auth + `RPC_ALLOW_CIDR` guidance documented.
+- **Status:** `FIXED` — commits `879a931`, `113cbf9`, `336810e`, plus Wave 5B `README.md` reconciliation.
+- **Verification Evidence:** `priv-runner` (`firewall`, `pia`: `14/14 PASS`), harness `T13 PASS` (`vpn-server` -> `10.233.0.2:9091` blocked; `input` chain contains `ct state established,related` only on `wg0`), and `T18 PASS` (PF port `41234` -> `41235` open on `wg0`, `9091` blocked, `FailAll` closes PF port).
 
 #### `SEC-03` — Outer-Interface Unrestricted RPC Exposure & Hardcoded Port
 - **ID:** `SEC-03`
 - **Severity:** `CRITICAL`
 - **Category:** Security & Exposure (Outer-Interface Unrestricted RPC Exposure & Hardcoded Port)
-- **file:line:** `src/env.rs`, `src/firewall/mod.rs`, `src/startup.rs`, `tests/firewall.rs`
-- **Description:** `RPC_PORT` is hardcoded to `9091`, and `iifname "eth0" tcp dport 9091 accept` accepts inbound TCP 9091 from any IPv4 or IPv6 source (`0.0.0.0/0` and `::/0`) without CIDR restrictions.
-- **Exploit / Risk:** Combined with unauthenticated Transmission RPC bound to `0.0.0.0`, publishing `9091:9091` on a host with a public or multi-tenant network exposes unauthenticated full control of the torrent client to the entire network/internet.
-- **Planned Fix or Accepted-Risk Rationale:** Make RPC port(s) ENV-configurable (default `9091`, validated non-zero `u16` list) and enforce a strict IPv4 source CIDR allowlist ENV (default `10.0.0.0/8,172.16.0.0/12,192.168.0.0/16`, fail-closed on malformed syntax, reject `0.0.0.0/0` by default) on the outer interface input rule (`ip saddr { <cidrs> } tcp dport { <ports> } ct state new,established accept`), with matching `ip daddr { <cidrs> }` on output `ct state established`.
-- **Status:** `FIXED` — commits `879a931`, `ef5d3a2` (`src/env.rs`, `src/firewall/mod.rs`, `src/startup.rs`, `tests/firewall.rs`; bounded ENV `RPC_PORTS` & `RPC_ALLOW_CIDR` enforced on outer interface)
+- **Original Issue:** Port `9091` was hardcoded and accepted from `0.0.0.0/0` / `::/0`.
+- **Fix & `HEAD` (`3a0decf`) Locations:**
+  - `src/env.rs:16-19,57-132,324-387`: configurable `RPC_PORTS` (default `9091`, `1..=8` unique non-zero ports) and `RPC_ALLOW_CIDR` (default RFC1918 `10.0.0.0/8,172.16.0.0/12,192.168.0.0/16`, `1..=16` IPv4 CIDRs with `1 <= prefix <= 32`, rejecting `0.0.0.0/0` and malformed inputs fail-closed without echoing raw values).
+  - `src/firewall/mod.rs:273-283,300-311` and `src/startup.rs:633-641`: outer-interface input and `ct state established` output rules enforce `ip saddr`/`ip daddr` CIDR masks and configured `rpc_ports`.
+- **Status:** `FIXED` — commits `879a931`, `ef5d3a2`, `cbbdb8f`.
+- **Verification Evidence:** `cargo test --workspace --locked` (`src/env.rs` & `src/firewall/mod.rs` unit tests), `priv-runner` (`firewall`), and harness `T14 PASS` (`RPC_ALLOW_CIDR=10.234.0.0/24` allows `lan2-client` and blocks `lan-client`).
 
 #### `SEC-04` — Missing `CAP_NET_RAW` Drop / `AF_PACKET` Bypass & Container Hardening Gaps
 - **ID:** `SEC-04`
 - **Severity:** `HIGH`
 - **Category:** Security & Exposure (Missing `CAP_NET_RAW` Drop / `AF_PACKET` Bypass & Container Hardening Gaps)
-- **file:line:** `tests/harness/compose.yaml:51-88`, `docs/plan/SPEC.md:70-87`, `docker/Dockerfile:44-51`
-- **Description:** Neither `tests/harness/compose.yaml` (`vpn` and `transmission-vpn`), `docs/plan/SPEC.md`, nor `README.md` configures `cap_drop: [ALL]` (retaining Docker defaults including `CAP_NET_RAW`), `security_opt: ["no-new-privileges:true"]`, or `read_only: true`. `docker/Dockerfile` sets no `USER` directive.
-- **Exploit / Risk:** Any process holding default `CAP_NET_RAW` (e.g. `transmission-vpn`) can open an `AF_PACKET` raw socket and inject/sniff raw L2 Ethernet frames directly on `eth0`, completely bypassing `inet` nftables filter hooks. Missing `read_only: true` and `no-new-privileges:true` expands post-compromise persistence.
-- **Planned Fix or Accepted-Risk Rationale:** Document and test `cap_drop: [ALL]` + minimal `cap_add: [NET_ADMIN]` (only on `vpn`, zero caps on `transmission-vpn`), `security_opt: ["no-new-privileges:true"]`, and `read_only: true` (with explicit writable tmpfs/bind mounts only for `/etc/resolv.conf` and forwarded port file) in Compose specs and harness Compose.
-- **Status:** `FIXED` — commits `336810e`, `cbbdb8f` (`tests/harness/compose.yaml` `cap_drop: [ALL]`, `cap_add: [NET_ADMIN]` on `vpn` only, `read_only: true`, `no-new-privileges:true`, verified by `T20`; `docs/plan/SPEC.md`/`README.md` doc sync tracked under `KISS-04` for Wave 5B)
+- **Original Issue:** `tests/harness/compose.yaml`, `docs/plan/SPEC.md`, and `README.md` lacked `cap_drop: [ALL]`, `read_only: true`, and `no-new-privileges:true`, leaving `CAP_NET_RAW` (`AF_PACKET`) enabled by default.
+- **Fix & `HEAD` (`3a0decf`) Locations:**
+  - `tests/harness/compose.yaml:54-104`: `vpn` enforces `cap_drop: [ALL]`, `cap_add: [NET_ADMIN]`, `read_only: true`, `security_opt: ["no-new-privileges:true"]`, `/run/vpn` tmpfs `0755`; `transmission-vpn` enforces `cap_drop: [ALL]` (zero capabilities), `read_only: true`, `security_opt: ["no-new-privileges:true"]`, non-root `user`, and direct `transmission-daemon` entrypoint.
+  - `docs/plan/SPEC.md` and `README.md`: hardened Compose specification and `cap_drop`/`read_only`/`no-new-privileges` requirements documented.
+- **Status:** `FIXED` — commits `336810e`, `cbbdb8f`, plus Wave 5B `docs/plan/SPEC.md`/`README.md` reconciliation.
+- **Verification Evidence:** Harness `T20 PASS` (`crates/harness/src/tests/t20.rs:23-196` checks `docker inspect`, `/proc/1/status` `CapEff`/`NoNewPrivs`, `/proc/1/mounts` `/` `ro`, and `touch /etc/ro_probe` failure) and `T15 PASS` (unprivileged `cap_drop: [ALL]` probe).
 
 #### `SEC-05` — Docker Embedded DNS `127.0.0.11` Loopback Exfiltration Channel
 - **ID:** `SEC-05`
 - **Severity:** `HIGH`
 - **Category:** Security & Exposure (Docker Embedded DNS `127.0.0.11` Loopback Exfiltration Channel)
-- **file:line:** `src/firewall/mod.rs`, `tests/firewall.rs`
-- **Description:** `apply_drop_all()` and `apply()` accept all traffic on `lo` (`iifname "lo" accept`, `oifname "lo" accept`). On user-defined Docker networks, Docker injects iptables NAT redirecting `127.0.0.11:53` to Docker's host-side DNS proxy socket (`WAVES.md:199`).
-- **Exploit / Risk:** Any process in the shared namespace that ignores `/etc/resolv.conf` and queries `127.0.0.11:53` (UDP or TCP) leaks DNS queries straight to the host's DNS resolver via loopback without ever touching `eth0` or `wg0`.
-- **Planned Fix or Accepted-Risk Rationale:** Explicitly drop `ip daddr 127.0.0.11` (and `127.0.0.11` source) before `oifname "lo" accept` / `iifname "lo" accept` in all rulesets (`drop_all`, bootstrap, runtime).
-- **Status:** `FIXED` — commit `879a931` (`src/firewall/mod.rs`, `tests/firewall.rs`; `127.0.0.11` saddr/daddr dropped before `lo` accept in `drop_all`, `bootstrap`, and `runtime`)
+- **Original Issue:** Unconditional `lo` accept rules allowed DNS queries to Docker's embedded `127.0.0.11` NAT proxy over loopback.
+- **Fix & `HEAD` (`3a0decf`) Locations:**
+  - `src/firewall/mod.rs:28,108-116,124-132`: `baseline_rules()` inserts `ip saddr 127.0.0.11 drop` and `ip daddr 127.0.0.11 drop` before `iifname "lo" accept` and `oifname "lo" accept` in all rulesets (`drop_all`, `bootstrap`, `runtime`).
+- **Status:** `FIXED` — commit `879a931`.
+- **Verification Evidence:** `priv-runner` (`firewall`), `tests/common/mod.rs:22-33`, and `T17` `assert_drop_all_ruleset` verification (`crates/harness/src/tests/window.rs:311-353`).
 
 #### `SEC-06` — Hardcoded `"eth0"` Outer Interface Name
 - **ID:** `SEC-06`
 - **Severity:** `HIGH`
 - **Category:** Security & Exposure (Hardcoded `"eth0"` Outer Interface Name)
-- **file:line:** `src/startup.rs`, `src/net/mod.rs`, `src/firewall/mod.rs`, `src/run.rs`, `tests/net.rs`
-- **Description:** `"eth0"` is hardcoded across `firewall::apply`, `firewall::expected_ruleset`, `LinuxSteps::net_setup` (`set_arp_base_reachable_ms`), and `run::refresh_next_hop` (`refresh_neighbour`), even though `LinuxSteps::net_setup` queries `gw.oif` dynamically (`src/startup.rs:125, 137`).
-- **Exploit / Risk:** On networks/runtimes where the default-gateway interface is not `eth0` (e.g., `eth1`, `enp0s3`, Podman/Kubernetes/macvlan/multi-NIC containers), `set_arp_base_reachable_ms` fails (`NoInterface("eth0")`). If `eth0` is a secondary/management NIC while `eth1` is the default gateway, `firewall::apply` opens RPC/UDP on the wrong NIC and drops WireGuard on the real outer interface.
-- **Planned Fix or Accepted-Risk Rationale:** Auto-detect the outer interface name dynamically from `gw.oif` via rtnetlink link lookup (with optional ENV override validated against non-`lo`/non-`wg0` interfaces), and pass it to `firewall`, `set_arp_base_reachable_ms`, and `run::run`.
-- **Status:** `FIXED` — commits `879a931`, `ef5d3a2` (`src/startup.rs`, `src/net/mod.rs`, `src/firewall/mod.rs`, `src/run.rs`, `tests/net.rs`; outer interface auto-detected via `gw.oif` or validated `OUTER_IFACE`, zero hardcoded `"eth0"` in `src/`)
+- **Original Issue:** `"eth0"` was hardcoded across `firewall`, `net_setup`, and `run::refresh_next_hop`.
+- **Fix & `HEAD` (`3a0decf`) Locations:**
+  - `src/env.rs:122-125,389-406` and `src/startup.rs:547-583`: auto-detects outer interface from `gw.oif` via `link_name_by_index` or validates `OUTER_IFACE` (`default_gateway_v4_on`), rejecting `lo`, `wg0`, `/`, and names `> 15` bytes.
+  - `src/startup.rs:634,719`, `src/firewall/mod.rs:66,244,277,288,304`, and `src/run.rs:135-143,268-274`: propagate detected/configured `outer_iface` everywhere (zero hardcoded `"eth0"` in `src/`).
+- **Status:** `FIXED` — commits `879a931`, `ef5d3a2`.
+- **Verification Evidence:** `src/env.rs` & `src/startup.rs` unit tests + `priv-runner` (`net`, `firewall`, `pia` using non-`eth0` `veth` names).
 
 #### `SEC-07` — Missing `forward` Drop Chain
 - **ID:** `SEC-07`
 - **Severity:** `HIGH`
 - **Category:** Security & Exposure (Missing `forward` Drop Chain)
-- **file:line:** `src/firewall/mod.rs`, `src/firewall/nft.rs`, `tests/firewall.rs`
-- **Description:** `firewall::begin` creates only `input` (`HookClass::In`) and `output` (`HookClass::Out`) chains; there is no `forward` base chain (`HookClass::Forward`, policy `drop`).
-- **Exploit / Risk:** If `net.ipv4.ip_forward=1` is enabled or inherited in the namespace, packets arriving on `wg0` or `eth0` can traverse `NF_INET_FORWARD` and cross between `eth0` and `wg0` without hitting `input` or `output` rules.
-- **Planned Fix or Accepted-Risk Rationale:** Add `chain forward` (`hook forward`, `priority 0`, `policy drop`, `ct state invalid drop`, `meta nfproto ipv6 drop`, `drop`) to all rulesets (`drop_all`, bootstrap, runtime).
-- **Status:** `FIXED` — commit `879a931` (`src/firewall/mod.rs`, `src/firewall/nft.rs`, `tests/firewall.rs`; `forward` drop chain in all rulesets)
+- **Original Issue:** `vpn_sidecar` created only `input` and `output` chains, leaving `NF_INET_FORWARD` unfiltered if `ip_forward=1`.
+- **Fix & `HEAD` (`3a0decf`) Locations:**
+  - `src/firewall/nft.rs:147-171,661-682` and `src/firewall/mod.rs:94-100`: creates `ChainHook::Forward` (`type filter hook forward priority filter; policy drop;`) with `ct state invalid drop` and `meta nfproto ipv6 drop` (and zero `accept` rules) in all rulesets (`drop_all`, `bootstrap`, `runtime`).
+- **Status:** `FIXED` — commit `879a931`.
+- **Verification Evidence:** `priv-runner` (`firewall`) and harness `T16 PASS` (`crates/harness/src/tests/t16.rs:100-147,159-253`: forwarded probes with `net.ipv4.ip_forward=1` produce 0 packets on `wg0`/`eth0`).
 
 #### `SEC-08` — Incomplete IPv6 Blocking in Firewall, Compose Sysctl & Config
 - **ID:** `SEC-08`
 - **Severity:** `HIGH`
 - **Category:** Security & Exposure (Incomplete IPv6 Blocking in Firewall, Compose Sysctl & Config)
-- **file:line:** `src/firewall/mod.rs`, `src/firewall/nft.rs`, `tests/firewall.rs`, `tests/harness/compose.yaml`
-- **Description:** `firewall::apply` runs in an `inet` table and opens `iifname "wg0" accept`, `oifname "wg0" accept`, and `eth0` port `9091` rules without `meta nfproto ipv4` or an upfront `meta nfproto ipv6 drop` rule; if an IPv6 endpoint is in `wg0.conf`, `firewall::apply` builds `ip6` endpoint rules (`src/firewall/mod.rs:157, 208-213`) before `startup.rs:130` rejects IPv6 endpoints; `tests/harness/compose.yaml:56-57` omits `net.ipv6.conf.default.disable_ipv6: 1` on `vpn`; `settings.json:10` sets `"bind-address-ipv6": "::"`.
-- **Exploit / Risk:** Running without host/Compose IPv6 sysctls (standalone `docker run`, K8s, or dynamic `wg0`) allows IPv6 traffic over `wg0`, `eth0` port `9091`, or an IPv6 endpoint.
-- **Planned Fix or Accepted-Risk Rationale:** Insert `meta nfproto ipv6 drop` at the top of `input`, `output`, and `forward` in ALL rulesets (`drop_all`, bootstrap, runtime); reject IPv6 endpoints during upfront validation before firewall switch; set `net.ipv6.conf.default.disable_ipv6: 1` in Compose.
-- **Status:** `FIXED` — commit `879a931` (`src/firewall/mod.rs`, `src/firewall/nft.rs`, `tests/firewall.rs`; `meta nfproto ipv6 drop` in `forward`/`input`/`output` + IPv4-only rules; Wave 5 Compose/settings sysctl & bind hardening)
+- **Original Issue:** Firewall lacked upfront `meta nfproto ipv6 drop`, `wg0` rules lacked `meta nfproto ipv4`, `compose.yaml` omitted `net.ipv6.conf.default.disable_ipv6: 1`, and `settings.json` set `"bind-address-ipv6": "::"`.
+- **Fix & `HEAD` (`3a0decf`) Locations:**
+  - `src/firewall/mod.rs:98-123,250-299`: `meta nfproto ipv6 drop` in `forward`, `input`, and `output` across all rulesets; `wg0` and `addr`/`cidr` rules enforce `meta nfproto ipv4`.
+  - `src/config.rs:398-410` and `src/startup.rs:412-414`: IPv6 endpoints rejected during upfront validation before replacing `drop_all`.
+  - `tests/harness/compose.yaml:64-66,111-113,145-146,178-180,190-191,210-212`: `net.ipv6.conf.all.disable_ipv6=1` and `net.ipv6.conf.default.disable_ipv6=1` applied per container.
+  - `tests/harness/transmission/settings.json:10`: `"bind-address-ipv6": "::1"`.
+- **Status:** `FIXED` — commits `879a931`, `336810e`, `cbbdb8f`.
+- **Verification Evidence:** `priv-runner` (`firewall`), harness `T6 PASS` (`dns_ipv6_leaks_without_host_mld`), and `T16 PASS` (`ping -6 ::1` and `curl http://[::1]:9091/` blocked; `0` outbound IPv6 frames).
 
 #### `SEC-09` — Missing `ct state invalid drop`
 - **ID:** `SEC-09`
 - **Severity:** `MEDIUM`
 - **Category:** Security & Exposure (Missing `ct state invalid drop`)
-- **file:line:** `src/firewall/mod.rs`, `src/firewall/nft.rs`, `tests/firewall.rs`
-- **Description:** None of the nftables chains drop `ct state invalid` packets before evaluating stateless rules.
-- **Exploit / Risk:** Malformed/out-of-state TCP/UDP packets matching stateless accept rules bypass conntrack validation rather than being dropped immediately.
-- **Planned Fix or Accepted-Risk Rationale:** Add `ct state invalid drop` as the first rule of `input`, `output`, and `forward` chains in all rulesets.
-- **Status:** `FIXED` — commit `879a931` (`src/firewall/mod.rs`, `src/firewall/nft.rs`, `tests/firewall.rs`; `ct state invalid drop` first rule in `forward`/`input`/`output`)
+- **Original Issue:** Chains lacked an initial `ct state invalid drop` rule.
+- **Fix & `HEAD` (`3a0decf`) Locations:**
+  - `src/firewall/nft.rs:55,375-387` and `src/firewall/mod.rs:95-120`: `ct state invalid drop` is the first rule in `forward`, `input`, and `output` across `drop_all`, `bootstrap`, and `runtime`.
+- **Status:** `FIXED` — commit `879a931`.
+- **Verification Evidence:** `src/firewall/mod.rs:366-384`, `priv-runner` (`firewall`), and harness `T16 PASS` (`crates/harness/src/tests/t16.rs:255-341`: unsolicited TCP `FIN+ACK` arrives on `eth0` and is silently dropped with no RST/reply).
 
 #### `SEC-10` — Metric-Dependent Default Route Replacement & Unchecked Prefix in `add_reply_rule`
 - **ID:** `SEC-10`
 - **Severity:** `MEDIUM`
 - **Category:** Security & Exposure (Metric-Dependent Default Route Replacement & Unchecked Prefix in `add_reply_rule`)
-- **file:line:** `src/net/mod.rs`, `src/startup.rs`, `src/run.rs`, `tests/net.rs`
-- **Description:** (1) `net::set_default_route` installs a metric-0 default route with `.replace()`, which leaves an original default route with metric > 0 intact in `main`; (2) `startup.rs:140-143` adds `REPLY_TABLE` only for the first IPv4 address on `gw.oif`; (3) `add_reply_rule` does not validate `1..=32` prefix (`0` writes `0.0.0.0/0` in table `51821`); (4) `refresh_neighbour` stops refreshing `next_hop` after 180s handshake age (`src/run.rs:37-38`), allowing ARP probes to resume after 1h during an outage.
-- **Exploit / Risk:** Non-zero metric default route remains in `main` as fallback routing off `wg0`; secondary outer IP replies leak into `wg0`; prefix `0` corrupts `REPLY_TABLE`.
-- **Planned Fix or Accepted-Risk Rationale:** Migrate to `fwmark`-based policy routing (`table 51820` with `default dev wg0` + `blackhole default metric 1000`, `not fwmark <WG_FWMARK> lookup 51820`), add `REPLY_TABLE` rules for all IPv4 addresses on `<outer_if>`, and validate `1..=32` prefixes.
-- **Status:** `FIXED` — commits `4a5237f`, `ef5d3a2` (`src/net/mod.rs`, `src/startup.rs`, `src/run.rs`, `tests/net.rs`; `fwmark` policy routing `table 51820` + `blackhole default`, multi-IP `REPLY_TABLE = 51821` skipping `/32` subnet routes, `1..=32` prefix check, continuous neighbour refresh)
+- **Original Issue:** `set_default_route` replaced metric-0 in `main` (leaving higher-metric defaults intact), `add_reply_rule` handled only the first outer IPv4 address without `1..=32` prefix validation, and `refresh_neighbour` stopped refreshing after 180s stale handshakes.
+- **Fix & `HEAD` (`3a0decf`) Locations:**
+  - `src/net/mod.rs:399-414,598-629`: `apply_tunnel_routing` installs `blackhole default metric 1000` + `default dev wg0 metric 0` in `WG_TABLE = 51820` and `not fwmark 0xca6c lookup 51820` at priority `200`, never relying on `main` metric replacement.
+  - `src/net/mod.rs:631-742` and `src/startup.rs:710-718`: `add_reply_rules` validates `!addrs.is_empty()` and `1 <= prefix <= 32`, installs link-scope subnet routes for `prefix < 32` + default via gateway in `REPLY_TABLE = 51821`, and installs `from <ip>/32 lookup 51821` (no L4 selectors, preserving `rp_filter` `flowi4` compatibility) for **all** outer IPv4 addresses.
+  - `src/run.rs:126-129,352-354`: `TickPlan.refresh_neighbour` is always `true`, refreshing `next_hop` as `NUD_REACHABLE` continuously even during outages.
+- **Status:** `FIXED` — commits `4a5237f`, `ef5d3a2`.
+- **Verification Evidence:** `src/net/mod.rs` & `src/run.rs` unit tests, `priv-runner` (`net`: `4/4 PASS`), and harness `T2`/`T3`/`T12 PASS`.
 
 #### `SEC-11` — Committed Static WireGuard Keys & Committed `.run/` Binary Artifacts
 - **ID:** `SEC-11`
 - **Severity:** `MEDIUM`
 - **Category:** Security & Exposure (Committed Static WireGuard Keys & Committed `.run/` Binary Artifacts)
-- **file:line:** `tests/harness/keys/client.key:1`, `tests/harness/keys/server.key:1`, `tests/harness/keys/server.conf:4`, `tests/harness/keys/wg0.conf:4`, `tests/harness/.gitignore:1`, `tests/harness/.run/t10/footprint.txt:1`
-- **Description:** Static WireGuard private keys (`client.key`, `server.key`, `server.conf`, `wg0.conf`) are committed in git (`tests/harness/keys/README.txt:1` marks them test-only). `tests/harness/.run/` is listed in `tests/harness/.gitignore:1`, yet tracked binary artifacts (`t10/footprint.txt`, `*.pcap`, `*.bin`, `*.torrent`) remain committed in git.
-- **Exploit / Risk:** Committed private keys trigger secret scanners and risk accidental copy-paste reuse; committed `.run/` 32 MiB `.bin`/`.pcap` artifacts bloat git and diverge from docs.
-- **Planned Fix or Accepted-Risk Rationale:** Untrack `tests/harness/.run/` from git and replace committed static harness keys with ephemeral runtime-generated or isolated test fixtures.
-- **Status:** `FIXED` — commit `336810e` (`tests/harness/.run/` untracked, static keys in `tests/harness/keys/` removed, replaced by ephemeral per-run X25519 keys in `crates/harness/src/keys.rs` and `crates/priv-runner/src/main.rs`)
+- **Original Issue:** Static keys were committed under `tests/harness/keys/` and binary artifacts were tracked under `tests/harness/.run/`.
+- **Fix & `HEAD` (`3a0decf`) Locations:**
+  - Removed all tracked files under `tests/harness/keys/` and `tests/harness/.run/` from git (`336810e`); `tests/harness/.gitignore` ignores `.run/`.
+  - `crates/harness/src/keys.rs:76-120` and `crates/priv-runner/src/main.rs:30-67,149-179`: generate fresh ephemeral X25519 keypairs per run via `getrandom` + `x25519-dalek` (`0700` dirs, `0600` private keys/configs, `Cleanup::drop` removal in `priv-runner`).
+- **Status:** `FIXED` — commit `336810e` (upgraded to `x25519-dalek 3.0.0` in `49bb420`).
+- **Verification Evidence:** `git ls-files tests/harness/keys tests/harness/.run` returns empty; `priv-runner` (`14/14 PASS`) and harness (`19/19 PASS`) run cleanly with ephemeral keys.
 
 #### `SEC-12` — Insecure Test Harness Transmission Defaults & `0777` Host Dirs
 - **ID:** `SEC-12`
 - **Severity:** `MEDIUM`
 - **Category:** Security & Exposure (Insecure Test Harness Transmission Defaults & `0777` Host Dirs)
-- **file:line:** `tests/harness/transmission/settings.json:10`, `tests/harness/transmission/settings.json:35`, `tests/harness/transmission/settings.json:43-53`, `crates/harness/src/docker.rs:128`
-- **Description:** `settings.json` enables `"port-forwarding-enabled": true` (UPnP/NAT-PMP probes), `"bind-address-ipv6": "::"`, disables RPC auth/whitelists, and `crates/harness/src/docker.rs:128` sets mode `0777` on `.run/<test_id>/{pcap,seed,watch,torrents,leech}`.
-- **Exploit / Risk:** Local users on a shared Linux host can tamper with `0777` harness artifacts; `settings.json` acts as an insecure copy-paste template in `README.md:61`.
-- **Planned Fix or Accepted-Risk Rationale:** Disable UPnP/NAT-PMP (`"port-forwarding-enabled": false`), lock down IPv6 bind in `settings.json`, document RPC hardening, and tighten harness directory permissions.
-- **Status:** `FIXED` — commit `336810e` (`tests/harness/transmission/settings.json` `port-forwarding-enabled: false` & `bind-address-ipv6: "::1"`, `crates/harness/src/docker.rs` `0755`/`0700` host dirs + `HARNESS_UID`/`HARNESS_GID`, `tests/harness/control/src/main.rs` `/run/vpn/wg.conf` `0600` + unlink)
+- **Original Issue:** `settings.json` enabled UPnP/NAT-PMP and `::` IPv6 bind, `docker.rs` created `0777` host directories, and `control` left `/tmp/wg.conf` with `0644`.
+- **Fix & `HEAD` (`3a0decf`) Locations:**
+  - `tests/harness/transmission/settings.json:10,35`: `"bind-address-ipv6": "::1"`, `"port-forwarding-enabled": false`.
+  - `crates/harness/src/docker.rs:138-165`: creates host run dirs at `0755` (`0700` for `keys/` and `resolv/`) and sets `HARNESS_UID`/`HARNESS_GID` for `transmission-vpn`.
+  - `tests/harness/control/src/main.rs:14,105,171-180`: writes `/run/vpn/wg.conf` with `0600` permissions and unlinks it immediately after `wg setconf`.
+- **Status:** `FIXED` — commit `336810e`.
+- **Verification Evidence:** `crates/harness` unit tests + harness `T1..T8, T10..T20 PASS` + `leaky-control` gate (`T1 PASS`, `T2/T6/T12 FAIL`).
 
 #### `SEC-13` — Harness `netprep` Host Sysctl Mutation & Over-Privileged `priv-runner`
 - **ID:** `SEC-13`
 - **Severity:** `HIGH`
 - **Category:** Security & Exposure (Harness `netprep` Host Sysctl Mutation & Over-Privileged `priv-runner`)
-- **file:line:** `tests/harness/compose.yaml:41-49`, `crates/priv-runner/src/main.rs:122`
-- **Description:** `tests/harness/compose.yaml:41-49` (`netprep`) runs `sysctl -w net.ipv6.conf.default.disable_ipv6=1` inside the host network namespace, permanently mutating the host kernel sysctl until reboot. `crates/priv-runner/src/main.rs:122` runs tests with `--privileged` instead of minimal capabilities.
-- **Exploit / Risk:** Running the test harness silently mutates host networking state outside the test containers (violating test isolation and host-immutability constraints); `--privileged` masks missing-capability bugs that would fail under least-privilege `NET_ADMIN`.
-- **Planned Fix or Accepted-Risk Rationale:** Remove host sysctl mutation from `netprep` (isolate sysctls per-container via Compose `sysctls:` or test-container netns) and scope `priv-runner` to minimal capabilities (`--cap-add NET_ADMIN --cap-add NET_RAW`) instead of `--privileged`.
-- **Status:** `FIXED` — commit `336810e` (`netprep` host sysctl mutation removed from `tests/harness/compose.yaml`, per-container IPv6 disable `sysctls`, `crates/priv-runner/src/main.rs` scoped from `--privileged` to `--cap-drop ALL --security-opt no-new-privileges:true` + per-target minimal caps)
+- **Original Issue:** `netprep` ran `sysctl -w net.ipv6.conf.default.disable_ipv6=1` in the host network namespace and `priv-runner` launched containers with `--privileged`.
+- **Fix & `HEAD` (`3a0decf`) Locations:**
+  - `tests/harness/compose.yaml:41-81`: `netprep` removed completely; replaced by `keyprep` (`network_mode: none`, `read_only: true`, `no-new-privileges:true`) and per-container `disable_ipv6` `sysctls`.
+  - `crates/priv-runner/src/main.rs:185-203,328-339`: drops `--privileged` in favor of `--cap-drop ALL --security-opt no-new-privileges:true` with minimal per-target capabilities (`priv_smoke`: none; `tunnel`/`net`: `NET_ADMIN`; `firewall`: `NET_ADMIN`+`NET_RAW` for `/bin/ping`; `pia`: `NET_ADMIN`+`SYS_ADMIN`+`NET_BIND_SERVICE` for `unshare(CLONE_NEWNET)`).
+- **Status:** `FIXED` — commit `336810e`.
+- **Verification Evidence:** `priv-runner` (`priv_smoke tunnel net firewall pia`: `14/14 PASS`) and harness `T6`/`T19`/`T20 PASS` with zero host sysctl mutation.
 
 ---
 
@@ -190,51 +208,58 @@
 - **ID:** `FC-01`
 - **Severity:** `HIGH`
 - **Category:** Fail-Closed (Firewall Opened Before Semantic/Kernel/Net Validation; Partial Startup & Missing WG Module Not Reverted to `drop_all`)
-- **file:line:** `src/startup.rs:48-67`, `src/startup.rs:108-171`, `src/tunnel/kernel.rs:113-145`, `src/main.rs:45`
-- **Description:** `startup()` executes `firewall(&cfg)` (`L54`) before `tunnel_up(&cfg)` (`L59`) and `net_setup(&cfg)` (`L64`). Semantic checks (`endpoint` IPv4 check at `L129-131`, `wg0` IPv4 address, `dns` IPv4 check at `L164`) and kernel WireGuard module availability (`tunnel_up`) run *after* `firewall(&cfg)` has replaced `drop_all` with endpoint + RPC rules. On failure, `main.rs:45` calls `exit(1)` without reverting to `drop_all` or deleting partial `wg0`.
-- **Exploit / Risk:** Malformed configs (IPv6 endpoint, IPv6-only `Address`/`DNS`, missing gateway) or a missing kernel WireGuard module leave `vpn_sidecar` nftables with UDP endpoint + TCP 9091 holes (and partial `wg0`) instead of `drop_all`.
-- **Planned Fix or Accepted-Risk Rationale:** Validate all config/ENV invariants before replacing `drop_all` (errors keep `drop_all`), and wrap post-`drop_all` setup so any failure in `tunnel_up`, `net_setup`, or PIA bootstrap deletes partial `wg0` and atomically re-applies `apply_drop_all()` before exiting non-zero. Add unit/containerized missing-WG-module check.
-- **Status:** `FIXED` — commit `4a5237f` (`src/startup.rs`, `src/config.rs`, `src/env.rs`, `src/tunnel/kernel.rs`, `src/main.rs`)
+- **Original Issue:** Semantic and outer-network checks ran after replacing `drop_all`, and startup errors exited without deleting partial `wg0` or restoring `drop_all`.
+- **Fix & `HEAD` (`3a0decf`) Locations:**
+  - `src/startup.rs:381-448`: applies `drop_all` first (`L386`), then validates environment (`read_env`), config/CA (`read_config`/`parse`), IPv4 endpoint, and outer network (`validate_net`) **before** any bootstrap or runtime firewall replacement.
+  - `src/startup.rs:363-378`: `rollback_and_fail` clears PF context, deletes partial `wg0` (`tunnel_down`), and atomically re-applies `drop_all` on any post-`drop_all` error.
+  - `src/tunnel/kernel.rs:21-29,73-115`: maps `EOPNOTSUPP`/`EAFNOSUPPORT`/`ENOENT` to `TunnelError::KernelWireGuardMissing`.
+  - `src/main.rs:6-25,89-102`: `shutdown_cleanup` removes `PIA_PORT_FILE` (if set), deletes `wg0`, and re-applies `apply_drop_all()`.
+- **Status:** `FIXED` — commit `4a5237f`.
+- **Verification Evidence:** `src/startup.rs` unit tests (`bad_config_stops_after_read_and_never_applies_endpoint_rules`, `invalid_env_stops_before_firewall_and_keeps_drop_all`, `simulated_missing_wg_module_rolls_back_wg0_and_restores_drop_all`, `partial_startup_net_failure_rolls_back_wg0_and_restores_drop_all`, `pia_failure_at_any_post_drop_all_step_rolls_back_wg0_and_restores_drop_all`) and harness `T17 PASS` + `T19 PASS`.
 
 #### `FC-02` — Future Handshake Clock-Skew Bug Causes Fail-Open Health & Watchdog Stall
 - **ID:** `FC-02`
 - **Severity:** `HIGH`
 - **Category:** Fail-Closed (Future Handshake Clock-Skew Bug Causes Fail-Open Health & Watchdog Stall)
-- **file:line:** `src/health.rs:10-18`, `src/health.rs:29`, `src/health.rs:69-73`, `src/run.rs:37-43`
-- **Description:** `health::is_fresh` uses wall-clock `SystemTime::now()` and explicitly returns `true` when `t > now` (`Err(_)` from `now.duration_since(t)`, asserted by `future_handshake_is_fresh` at `src/health.rs:69-73`).
-- **Exploit / Risk:** If the system clock steps backward (NTP/hypervisor correction) after a handshake, `t > now` causes `is_fresh()` to return `true` continuously until wall clock catches up, marking a dead tunnel `healthy` and preventing `run::run` from ever calling `Action::Reestablish`.
-- **Planned Fix or Accepted-Risk Rationale:** Reject skewed/future handshake timestamps (`t > now + MAX_CLOCK_SKEW` e.g. `5s` => `false`) in `health::is_fresh`, and track monotonic `Instant` of handshake progression in `run::run`.
-- **Status:** `FIXED` — commit `4a5237f` (`src/health.rs`, `src/run.rs`)
+- **Original Issue:** `health::is_fresh` returned `true` whenever `t > now`, stalling health checks and reconnects on backward clock steps.
+- **Fix & `HEAD` (`3a0decf`) Locations:**
+  - `src/health.rs:6-21,25-46`: rejects future handshakes beyond `MAX_CLOCK_SKEW = 5s` (`e.duration() <= max.min(MAX_CLOCK_SKEW)`), and `check()` reports a distinct error when `t > now + MAX_CLOCK_SKEW`.
+  - `src/run.rs:52-131`: `Watchdog` tracks both wall-clock (`last_seen_sys`) and monotonic `Instant` (`last_progress_at`) so NTP skew/slewing cannot suppress `TunnelAction::Reestablish`.
+- **Status:** `FIXED` — commit `4a5237f`.
+- **Verification Evidence:** `src/health.rs:78-113` and `src/run.rs:446-537` unit tests passing (`206 passed` workspace suite).
 
 #### `FC-03` — Missing Validation in `config::parse`: Optional `DNS`, Port `0`, `/0` Address, All-Zero Keys, IPv6-Only `Address`/`AllowedIPs`
 - **ID:** `FC-03`
 - **Severity:** `HIGH`
 - **Category:** Fail-Closed (Missing Validation in `config::parse`: Optional `DNS`, Port `0`, `/0` Address, All-Zero Keys, IPv6-Only `Address`/`AllowedIPs`)
-- **file:line:** `src/config.rs:175-179`, `src/config.rs:191-198`, `src/config.rs:233-238`, `src/config.rs:263-271`, `src/config.rs:281-294`, `src/config.rs:296-318`, `src/net/mod.rs:96-121`
-- **Description:** `DNS` is optional (`iface.dns.unwrap_or_default()` at `config.rs:236`) and only fails at the end of `net_setup`; `parse_key` (`L263-271`) accepts `[0u8; 32]`; `parse_endpoint` (`L296-318`) accepts port `0`, `0.0.0.0`, `127.0.0.1`, multicast, and IPv6; `parse_cidr` (`L281-294`) accepts `0.0.0.0/0` for `Address`; `add_addresses` (`net/mod.rs:107-109`) silently skips IPv6 leaving `wg0` without an IP; `MTU` accepts `0`.
-- **Exploit / Risk:** Invalid/degenerate configs pass `parse()` and partially initialize firewall/routes/interfaces before failing or silently leaving `wg0` unaddressed.
-- **Planned Fix or Accepted-Risk Rationale:** Enforce strict fail-closed validation in `config::parse` / `validate`: non-zero `PrivateKey`/`PublicKey`, valid IPv4 non-zero-port non-unspecified/non-loopback/non-multicast `Endpoint`, at least one IPv4 `Address` (`1..=32`), at least one IPv4 `DNS`, IPv4 `AllowedIPs`, and sane `MTU`.
-- **Status:** `FIXED` — commit `4a5237f` (`src/config.rs`, `tests/config.rs`)
+- **Original Issue:** `DNS` was optional, keys could be `[0u8; 32]`, endpoints accepted port `0`/unspecified/loopback/multicast/IPv6, addresses accepted `/0` or IPv6-only, and `MTU` accepted `0`.
+- **Fix & `HEAD` (`3a0decf`) Locations:**
+  - `src/config.rs:91-108,310-417`: both `parse()` and `WgConfig::validate()` enforce required IPv4 `DNS` (non-unspecified/multicast/broadcast), non-zero 32-byte `PrivateKey`/`PublicKey`/`PresharedKey`, IPv4 `Address` (`1..=32`, non-unspecified), IPv4 `AllowedIPs`, IPv4 non-zero-port non-unspecified/loopback/multicast/broadcast `Endpoint`, and `MTU` in `1280..=9000`.
+- **Status:** `FIXED` — commit `4a5237f`.
+- **Verification Evidence:** `tests/config.rs` (`31 passed`) and `src/config.rs:506-525`.
 
 #### `FC-04` — Reconnect Path Cannot Recreate Deleted `wg0` & Delays 180s on Initial Handshake Failure
 - **ID:** `FC-04`
 - **Severity:** `MEDIUM`
 - **Category:** Fail-Closed (Reconnect Path Cannot Recreate Deleted `wg0` & Delays 180s on Initial Handshake Failure)
-- **file:line:** `src/run.rs:32-44`, `src/run.rs:66-103`, `src/tunnel/kernel.rs:85-109`, `src/tunnel/kernel.rs:161-165`
-- **Description:** `KernelTunnel::last_handshake` returns `Ok(None)` when `wg0` is absent (`L163-165`), and `run::run` calls `tunnel.reapply(cfg)` (`L97`) which only calls `WG_CMD_SET_DEVICE` without recreating `wg0`. `last_reset` starts at `Instant::now()` (`run.rs:66`) while `startup()` never waits for initial handshake, delaying recovery 180s on boot failure. Blocking `WgSocket` netlink calls run directly inside `current_thread` tokio runtime (`main.rs:5`).
-- **Exploit / Risk:** External deletion of `wg0` wedges the sidecar in a 180s no-op loop; blocking syscalls can stall signal handling.
-- **Planned Fix or Accepted-Risk Rationale:** Distinguish missing `wg0` from stale handshake (recreate interface/routes or fail closed to `drop_all`), trigger initial handshake promptly, and keep blocking syscalls off the async event loop.
-- **Status:** `FIXED` — commit `4a5237f` (`src/run.rs`, `src/tunnel/kernel.rs`, `src/tunnel/mod.rs`)
+- **Original Issue:** Missing `wg0` was indistinguishable from no handshake, blocking `WgSocket` calls ran on the `current_thread` runtime, and initial handshake failure waited 180s.
+- **Fix & `HEAD` (`3a0decf`) Locations:**
+  - `src/tunnel/kernel.rs:65-71,130-160`: `handshake_status()` returns `HandshakeStatus::Missing | Never | At(t)` and runs blocking `WgSocket` calls inside `tokio::task::spawn_blocking`.
+  - `src/run.rs:26-29,70-130,186-222,337-349`: uses `INITIAL_RECONNECT_AFTER = 15s` until first handshake, `RECONNECT_AFTER = 180s` thereafter, and calls `recreate_tunnel` on `HandshakeStatus::Missing` (falling back to `emergency_fail_closed` if recreation fails).
+- **Status:** `FIXED` — commit `4a5237f`.
+- **Verification Evidence:** `src/run.rs:364-573` unit tests and harness `T3 PASS` (`vpn`/`transmission-vpn` `StartedAt`/`RestartCount` unchanged).
 
 #### `FC-05` — Signal Cancellation During Startup & Unbounded Config Read
 - **ID:** `FC-05`
 - **Severity:** `MEDIUM`
 - **Category:** Fail-Closed (Signal Cancellation During Startup & Unbounded Config Read)
-- **file:line:** `src/main.rs:38-70`, `src/startup.rs:103-106`, `src/startup.rs:121-171`
-- **Description:** `tokio::select!` in `main.rs:55-59` cancels `startup()` on `SIGTERM`/`SIGINT` and deletes `wg0` without re-applying `drop_all`, leaving `startup.rs:122` spawned task leaked until process exit if cancelled mid-flight (risk increases during Wave 4 async PIA bootstrap). `LinuxSteps::read_config` reads `/config/wg0.conf` with unbounded `std::fs::read_to_string` without checking regular-file or size limit.
-- **Exploit / Risk:** Mounted FIFO/device node/huge file hangs or OOMs startup; signal cancellation during bootstrap leaves open firewall rules if netns persists.
-- **Planned Fix or Accepted-Risk Rationale:** Enforce regular-file check and 64 KiB cap on config reads; re-apply `apply_drop_all()` on shutdown/cancellation; wrap all netlink connection tasks in RAII drop guards.
-- **Status:** `FIXED` — commit `3291730` (`Nl` RAII) + `4a5237f` (`src/startup.rs`, `src/main.rs`, `src/net/mod.rs`)
+- **Original Issue:** Startup signal cancellation did not restore `drop_all`, `read_config` was unbounded, and rtnetlink tasks lacked RAII abort guards.
+- **Fix & `HEAD` (`3a0decf`) Locations:**
+  - `src/startup.rs:28,33-101`: `read_bounded_file` enforces `symlink_metadata` regular-file check, `O_NOFOLLOW`, `f_meta` regular-file check, and `MAX_CONFIG_BYTES = 65_536` (64 KiB) read cap.
+  - `src/net/mod.rs:100-109`: `Nl` RAII guard aborts its spawned rtnetlink connection task on drop.
+  - `src/main.rs:6-25,83-102`: `SIGTERM`/`SIGINT` cancellation invokes `shutdown_cleanup` (`remove_port_file`, `wg0` down, `apply_drop_all()`) and exits `1`.
+- **Status:** `FIXED` — commits `3291730`, `4a5237f`.
+- **Verification Evidence:** `src/startup.rs:1173-1213` unit tests (`read_config_rejects_{symlink,oversized_file,directory}`) and harness `T4 PASS` + `T17 PASS` + `T19 PASS`.
 
 ---
 
@@ -244,21 +269,27 @@
 - **ID:** `SECRET-01`
 - **Severity:** `HIGH`
 - **Category:** Secrets Handling (Missing `zeroize` on Keys, Config Buffers & Future PIA Credentials)
-- **file:line:** `Cargo.toml:10-16`, `src/config.rs:11-18`, `src/config.rs:27-47`, `src/config.rs:263-271`, `src/startup.rs:42-51`, `src/main.rs:41-69`
-- **Description:** `zeroize` is absent from `Cargo.toml`. `Key([u8; 32])`, `Interface`, `Peer`, and `WgConfig` derive `Clone` without `Zeroize`/`ZeroizeOnDrop`. `startup::read_config` holds plaintext keys in an unzeroized `String`, `parse_key` allocates an unzeroized `Vec<u8>`, and `std::process::exit(0/1)` at `main.rs:45, 50, 69` skips `Drop` destructors.
-- **Exploit / Risk:** WireGuard private/preshared keys and (in Wave 4) PIA username/password/tokens remain in heap/stack memory and core dumps after parsing and exit.
-- **Planned Fix or Accepted-Risk Rationale:** Add pure-Rust `zeroize` (`ZeroizeOnDrop` on `Key`, `WgConfig`, and Wave 4 PIA credentials/tokens; `Zeroizing<String>` for config/token buffers; direct stack buffer decode in `parse_key`); return `ExitCode` from `main()` instead of `std::process::exit` so destructors always run.
-- **Status:** `FIXED` — commits `4a5237f`, `3edc5bf`, `113cbf9` (`Cargo.toml`, `Cargo.lock`, `src/config.rs`, `src/startup.rs`, `src/main.rs`, `src/pia/*`; Wave 4 PIA credentials, tokens, PF signatures, and key buffers apply `ZeroizeOnDrop`/`Zeroizing`, `Debug` redaction, and exact capacity pre-allocation)
+- **Original Issue:** WireGuard keys/configs were not zeroized, `Debug` was unredacted, and `std::process::exit` skipped destructors.
+- **Fix & `HEAD` (`3a0decf`) Locations:**
+  - `Cargo.toml:17`: enables `zeroize = { version = "1", features = ["derive"] }`.
+  - `src/config.rs:12-89,425-443`: `Key`, `Interface`, `Peer`, and `WgConfig` derive `Zeroize`/`ZeroizeOnDrop` with `[REDACTED]` `Debug` output; `parse_key` decodes directly into a `Zeroizing<[u8; 48]>` stack buffer.
+  - `src/pia/config.rs:58-92`, `src/pia/mod.rs:77-82,202-228`, `src/pia/http.rs:151-227`, `src/pia/pf.rs:107-124,141-157`: `RedactedString`, `PiaAuth`, `PiaRegistration`, `PfSignature`, API response structs, and exact-capacity `build_add_key_path`/`build_get_request`/`build_get_signature_path`/`build_bind_port_path` buffers use `Zeroize`/`ZeroizeOnDrop`/`Zeroizing`.
+  - `src/main.rs:29-103`: `main()` returns `std::process::ExitCode` so all destructors execute on exit.
+- **Status:** `FIXED` — commits `4a5237f`, `3edc5bf`, `113cbf9`.
+- **Verification Evidence:** `src/pia/config.rs:366-424`, `src/pia/mod.rs:481-489`, `src/pia/pf.rs` unit tests, and `priv-runner` (`pia`).
 
 #### `SECRET-02` — Resolver Symlink Following, Non-Atomic Writes & Config Value Echoing
 - **ID:** `SECRET-02`
 - **Severity:** `MEDIUM`
 - **Category:** Secrets Handling (Resolver Symlink Following, Non-Atomic Writes & Config Value Echoing)
-- **file:line:** `src/net/mod.rs:351-369`, `src/config.rs:169`, `src/config.rs:177`, `src/config.rs:210`, `src/config.rs:299`, `src/config.rs:316`, `tests/harness/control/src/main.rs:152`
-- **Description:** `net::write_resolver` opens `/etc/resolv.conf` with `truncate(true)` without checking `symlink_metadata` for symlinks or regular-file type. `config.rs` echoes raw values (`{item}`, `{value}`, `{port}`) in parse errors. *(Test-only)* `tests/harness/control/src/main.rs:152` writes private keys to `/tmp/wg.conf` with default `0644` permissions.
-- **Exploit / Risk:** Symlink at `/etc/resolv.conf` could truncate unintended target files; raw field echoing risks leaking misconfigured secrets into logs; non-atomic writes for future `forwarded_port` could expose empty/partial reads.
-- **Planned Fix or Accepted-Risk Rationale:** Reject symlinks via `symlink_metadata` in `write_resolver` and `read_config`; write Wave 4 `forwarded_port` atomically via temp file + `0644` + `sync_all` + `rename`; scrub raw field values from config parse error messages.
-- **Status:** `FIXED` — commits `4a5237f`, `3edc5bf`, `113cbf9` (`src/net/mod.rs`, `src/config.rs`, `src/startup.rs`, `src/pia/pf.rs`; Wave 4 `PIA_PORT_FILE` atomic `0644` symlink-rejecting write/removal implemented; Wave 5 test-only `control/src/main.rs` remains)
+- **Original Issue:** `write_resolver` did not check symlinks, raw config/env values could appear in parse errors, `PIA_PORT_FILE` needed atomic regular-file writes, and `control` wrote `wg.conf` with default permissions.
+- **Fix & `HEAD` (`3a0decf`) Locations:**
+  - `src/net/mod.rs:759-795`: `write_resolver` checks `symlink_metadata` + `O_NOFOLLOW` + file descriptor `is_file()` before truncating/writing `/etc/resolv.conf`.
+  - `src/pia/pf.rs:395-490`: `write_port_file` / `remove_port_file` reject symlinks and non-regular files and atomically write `"{port}\n"` via unique sibling temp file (`O_NOFOLLOW`, `0o644`) + `sync_all` + `rename`.
+  - `src/config.rs:159-499`, `src/env.rs:29-40,389-406`, `src/pia/config.rs:215-350`, `src/pia/http.rs:28-56`: raw secret/config/env values are never echoed in error messages.
+  - `tests/harness/control/src/main.rs:105,171-180`: test-only `control` writes `/run/vpn/wg.conf` at `0o600` and unlinks it immediately after `wg setconf`.
+- **Status:** `FIXED` — commits `4a5237f`, `3edc5bf`, `113cbf9`, `336810e`.
+- **Verification Evidence:** `src/net/mod.rs:988-1012`, `src/pia/pf.rs`, `src/config.rs:506-525`, `src/env.rs:453-556`, `src/pia/config.rs:426-544` unit tests, and harness `T18 PASS`.
 
 ---
 
@@ -268,31 +299,36 @@
 - **ID:** `SC-01`
 - **Severity:** `HIGH`
 - **Category:** Supply-Chain & Build Security (Unpinned Base Images, Unpinned Packages & Unpinned GitHub Actions)
-- **file:line:** `docker/Dockerfile:9`, `docker/Dockerfile:16-21`, `crates/priv-runner/Dockerfile:2-4`, `tests/harness/compose.yaml:42,73,91,157,186`, `tests/harness/capture/Dockerfile:1-2`, `tests/harness/lan-client/Dockerfile:1-2`, `tests/harness/vpn-server/Dockerfile:1-2`, `tests/harness/control/Dockerfile:1-8`, `tests/harness/internet/Dockerfile:1-7`, `.github/workflows/ci.yml:10-14,60,84,98,120`
-- **Description:** All Dockerfiles use mutable tags (`rust:1-bookworm`, `rust:1.91-alpine`, `alpine:3.20`, `lscr.io/linuxserver/transmission:4.0.6`) with zero `@sha256:...` digest pinning, unpinned `apt-get`/`apk` installs, and `.github/workflows/ci.yml` uses mutable action tags (`@v4`, `@v3`) instead of commit SHAs.
-- **Exploit / Risk:** Upstream tag compromise or silent image rebuild injects malicious compilers/packages into product images or CI runners.
-- **Planned Fix or Accepted-Risk Rationale:** Pin builder and base image digests in `docker/Dockerfile` (and harness Dockerfiles) via `@sha256:...`, and pin GitHub Actions to full 40-char commit SHAs.
-- **Status:** `PARTIAL` — commit `336810e` (multi-arch `@sha256:...` digests pinned across `docker/Dockerfile`, `crates/priv-runner/Dockerfile`, `tests/harness/*/Dockerfile`, and `tests/harness/compose.yaml`; `.github/workflows/ci.yml` action SHA-pinning remains for Wave 5B)
+- **Original Issue:** Dockerfiles, `compose.yaml`, and `.github/workflows/ci.yml` used mutable tags (`rust:1-bookworm`, `alpine:3.20`, `@v4`, `@v3`).
+- **Fix & `HEAD` (`3a0decf`) Locations:**
+  - Multi-arch `@sha256:...` digests pinned in `docker/Dockerfile:9`, `crates/priv-runner/Dockerfile:2`, `tests/harness/capture/Dockerfile:1`, `tests/harness/control/Dockerfile:1,7`, `tests/harness/fake-pia/Dockerfile:1,7`, `tests/harness/internet/Dockerfile:1,6`, `tests/harness/lan-client/Dockerfile:1`, `tests/harness/vpn-server/Dockerfile:1`, `tests/harness/compose.yaml:43,83,107,163,186`, and `crates/harness/src/docker.rs:82`.
+  - Full 40-char commit SHAs pinned in `.github/workflows/ci.yml`: `actions/checkout@11d5960a326750d5838078e36cf38b85af677262` (`v4.4.0`, `:16,52,67,94,120`), `actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02` (`v4.6.2`, `:83,107,145`), and `docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f` (`v3.12.0`, `:121`), with `permissions: contents: read` (`:9-10`).
+- **Status:** `FIXED` — commits `336810e`, `49bb420`.
+- **Verification Evidence:** Local multi-arch `docker buildx build` (`amd64` + `arm64`) and `docker build` succeeded from pinned digests; `git ls-remote --tags` verified every action SHA and `ruby -ryaml -e 'YAML.load_file(".github/workflows/ci.yml")'` passed (`handover/wave5b-audit.log:112-120`).
 
 #### `SC-02` — `rustables` C++ `libclang` Build Chain, `regex` Bloat & Triple Netlink Stack
 - **ID:** `SC-02`
 - **Severity:** `HIGH`
 - **Category:** Supply-Chain & Build Security (`rustables` C++ `libclang` Build Chain, `regex` Bloat & Triple Netlink Stack)
-- **file:line:** `Cargo.toml`, `Cargo.lock`, `src/firewall/nft.rs`, `src/firewall/mod.rs`
-- **Description:** `rustables = "=0.9.0"` requires `bindgen 0.73.2` -> `clang-sys 1.9.1` -> `libclang-dev` + `linux-libc-dev-amd64-cross` + `linux-libc-dev-arm64-cross` at build time, mixing `-gnu` cross headers into musl builds and breaking macOS/non-Debian builds. It also drags `regex 1.13.1`, `ipnetwork`, `nix`, and `thiserror 2.0.21` into runtime, alongside three separate netlink stacks (`rtnetlink`, `neli` via `wireguard-uapi`, and `rustables`).
-- **Exploit / Risk:** Bloated TCB, fragile cross-ABI header mixing, and inability to express hardened rules (`meta mark`, `ct state invalid`, `forward` chain, CIDR sets) cleanly.
-- **Planned Fix or Accepted-Risk Rationale:** Replace `rustables` with a compact pure-Rust `nf_tables` netlink batch module over `netlink-sys`/`netlink-packet-core` + Linux UAPI constants, dropping `bindgen`/`libclang-dev`/`linux-libc-dev-*-cross`/`regex`/`nix` completely.
-- **Status:** `FIXED` — commit `879a931` (`Cargo.toml`, `Cargo.lock`, `src/firewall/nft.rs`, `src/firewall/mod.rs`; `rustables`, `bindgen`, `clang-sys`, `regex`, `ipnetwork` removed in favor of pure-Rust `nf_tables` over `netlink-sys`; `nix` remains transitively via `rtnetlink`; `docker/Dockerfile` dead `libclang-dev` lines tracked for Wave 5)
+- **Original Issue:** `rustables = "=0.9.0"` pulled `bindgen`/`clang-sys`/`libclang-dev`/cross-glibc headers/`regex`/`ipnetwork`/`nix`.
+- **Fix & `HEAD` (`3a0decf`) Locations:**
+  - `Cargo.toml`, `Cargo.lock`, `src/firewall/nft.rs`, `src/firewall/mod.rs`: replaced `rustables` with pure-Rust `nf_tables` netlink batch engine over `netlink-sys = "0.9"`, removing `rustables`, `bindgen`, `clang-sys`, `regex`, and `ipnetwork`. (`nix` remains solely transitively under `rtnetlink 0.24`, accepted under `SC-02` / `D-50`.)
+  - `docker/Dockerfile:9-30` and `crates/priv-runner/Dockerfile:1-5`: removed all `libclang-dev` and `linux-libc-dev-*-cross` packages and `BINDGEN_EXTRA_CLANG_ARGS` env vars.
+- **Status:** `FIXED` — commits `879a931`, `336810e`.
+- **Verification Evidence:** `cargo tree -p vpn-sidecar --edges no-dev --target all --locked` confirms zero `rustables`/`bindgen`/`clang-sys`/`regex` crates; `ci-check deps` and `ci-check elf` pass on both `amd64` and `arm64` static binaries.
 
 #### `SC-03` — Missing `cargo-audit`/`cargo-deny` in CI & `T11` Blind to Static C Libraries
 - **ID:** `SC-03`
 - **Severity:** `MEDIUM`
 - **Category:** Supply-Chain & Build Security (Missing `cargo-audit`/`cargo-deny` in CI & `T11` Blind to Static C Libraries)
-- **file:line:** `.github/workflows/ci.yml:9-24`, `crates/harness/src/boundary.rs:152-172`, `crates/ci-check/src/lib.rs:169-207`, `Cargo.lock:1-1031`
-- **Description:** `.github/workflows/ci.yml` runs no `cargo audit`, `cargo deny`, or `cargo fmt --check`, and does not trigger on `pull_request`. `boundary.rs:152-172` (`check_elf`) checks only `DT_NEEDED` and `nftnl_`/`mnl_socket`, so statically linked C crypto libraries (`ring`, `aws-lc-rs`, `openssl-sys`) compiled into a static musl binary pass `T11` and `ci-check image` silently.
-- **Exploit / Risk:** Wave 4 TLS/HTTP dependencies could silently pull in C/assembly libraries violating "no non-libc C libs in product image" or vulnerable crates without CI failing.
-- **Planned Fix or Accepted-Risk Rationale:** Add `cargo audit` and `cargo deny` (banning unapproved C/sys crates) locally and in `ci.yml` (plus `pull_request` trigger and `cargo fmt --check`), and extend `boundary.rs` / `ci-check` to check `Cargo.lock`/ELF symbols for forbidden C libraries.
-- **Status:** `PARTIAL` — commit `804f555` (`crates/harness/src/boundary.rs`, `T11`, and `crates/ci-check` extended to detect static C symbols/bytes and activated `cargo tree` dependency graphs respecting `D-71`; `.github/workflows/ci.yml` `cargo-audit`/`cargo-deny`/PR trigger/CI wiring remains for Wave 5B)
+- **Original Issue:** CI lacked `cargo audit`/`cargo deny`/`cargo fmt --check`/PR trigger, and `T11`/`ci-check` checked only `DT_NEEDED` and `nftnl_`/`mnl_socket`, missing static C crypto libs.
+- **Fix & `HEAD` (`3a0decf`) Locations:**
+  - `Cargo.toml`, `Cargo.lock`, `crates/{harness,priv-runner}/Cargo.toml`: bumped `x25519-dalek` `"2"` -> `"3"`, remediating `RUSTSEC-2026-0620` (`curve25519-dalek 4.1.3` -> `5.1.0`).
+  - `deny.toml:1-68`: bans `ring`, `aws-lc-rs`, `aws-lc-sys`, `aws-lc-fips-sys`, `openssl`, `openssl-sys`, `cc`, `bindgen`, `clang-sys`, `rustables`, `rustables-sys` from the active `[graph] targets` (`x86_64`/`aarch64` musl & gnu), per `D-71` (while `Cargo.lock` retains weak-dep `ring`/`cc` solely from `rustls-webpki`'s unactivated `ring` feature), and documents `RUSTSEC-2024-0436` (`paste 1.0.15` compile-time proc-macro under `rustls-rustcrypto`, no runtime code and no patched release).
+  - `.github/workflows/ci.yml:3-7,17-46,141-142`: adds `pull_request:` trigger, `cargo fmt --check`, `cargo audit` on all 4 lockfiles, `cargo deny --workspace --locked check all` (+ `--offline --all-features`), `cargo tree` -> `ci-check deps`, and `ci-check elf`.
+  - `crates/harness/src/boundary.rs:7-31,203-293` and `crates/ci-check/src/lib.rs:235-367`: check ELF symbol tables + raw bytes (`nftnl_`, `mnl_socket`, `OPENSSL_`, `BORINGSSL`, `aws_lc_`, `ring_core_`, `GFp_`, `libcrypto`, `libssl`) and active `cargo tree` graphs (`D-71`).
+- **Status:** `FIXED` — commits `804f555`, `49bb420`, `3a0decf`.
+- **Verification Evidence:** `cargo audit` exits `0` across workspace and all 3 standalone harness lockfiles; `cargo deny --workspace --locked check all` and `--all-features` exit `0` (`advisories ok, bans ok, licenses ok, sources ok`); `ci-check deps` exits `0`; `ci-check elf` and `T11 PASS` pass for `amd64` and `arm64`.
 
 ---
 
@@ -302,57 +338,62 @@
 - **ID:** `KISS-01`
 - **Severity:** `MEDIUM`
 - **Category:** KISS / Test Hygiene (Test-Only Helpers Compiled Into Prod Binary)
-- **file:line:** `src/firewall/mod.rs:85-99,154-179`, `src/net/mod.rs:392-401`, `src/run.rs:24-44`, `src/tunnel/kernel.rs:18-26`
-- **Description:** `expected_drop_all_ruleset()`, `expected_ruleset()`, and `net::ipv4_rules()` are `pub` in `src/` exclusively for integration tests; `run::Action`/`decide` and `kernel::classify_link_add_errno` are `pub` solely for in-file unit tests.
-- **Exploit / Risk:** Expands production binary surface and couples prod code to test snapshot strings.
-- **Planned Fix or Accepted-Risk Rationale:** Move or gate test-only helpers out of production builds (`#[cfg(test)]` or `tests/`) and keep internal unit-tested helpers private.
-- **Status:** `FIXED` — commit `3291730` (`tests/common/mod.rs`, `tests/firewall.rs`, `src/firewall/mod.rs`, `src/net/mod.rs`, `src/run.rs`, `src/tunnel/kernel.rs`)
+- **Original Issue:** `expected_drop_all_ruleset`, `expected_ruleset`, `net::ipv4_rules`, and unit-test helpers were compiled into production builds.
+- **Fix & `HEAD` (`3a0decf`) Locations:**
+  - `tests/common/mod.rs:10-188`: hosts `expected_drop_all_ruleset`, `expected_bootstrap_ruleset`, `expected_ruleset`, and `ipv4_rules` strictly under `tests/`.
+  - `src/firewall/mod.rs`, `src/net/mod.rs`, `src/run.rs`, `src/tunnel/kernel.rs`: internal test helpers kept private or gated under `#[cfg(test)]`.
+- **Status:** `FIXED` — commit `3291730`.
+- **Verification Evidence:** `cargo build --locked --release -p vpn-sidecar` + `cargo test --workspace --locked` (`206 passed`).
 
 #### `KISS-02` — Speculative Single-Impl Async Traits `Tunnel` and `Steps`
 - **ID:** `KISS-02`
 - **Severity:** `LOW`
 - **Category:** YAGNI (Speculative Single-Impl Async Traits `Tunnel` and `Steps`)
-- **file:line:** `src/tunnel/mod.rs:11-16`, `src/tunnel/kernel.rs:85`, `src/startup.rs:13-20`
-- **Description:** `pub trait Tunnel` (`#[allow(async_fn_in_trait)]`) has only one implementor (`KernelTunnel`) and `run.rs` bypasses it to call `KernelTunnel::reapply`; `pub trait Steps` similarly wraps 5 sequential startup calls with one implementor (`LinuxSteps`).
-- **Exploit / Risk:** Unnecessary abstraction/indirection with no second implementation (`SPEC.md:17`).
-- **Planned Fix or Accepted-Risk Rationale:** Remove speculative single-impl traits and use concrete types/functions cleanly (unless a genuine second abstraction is needed).
-- **Status:** `FIXED` — commit `3291730` (`src/tunnel/mod.rs`, `src/tunnel/kernel.rs`, `src/startup.rs`)
+- **Original Issue:** Single-implementation `Tunnel` and `Steps` traits added indirection with no second production implementation.
+- **Fix & `HEAD` (`3a0decf`) Locations:**
+  - `src/tunnel/mod.rs`, `src/tunnel/kernel.rs:51-180`: concrete `KernelTunnel` methods.
+  - `src/startup.rs:104-286`: `#[cfg(test)]`-gated `Backend::Fake` alongside concrete `LinuxSteps`.
+- **Status:** `FIXED` — commit `3291730`.
+- **Verification Evidence:** `cargo clippy --workspace --all-targets --locked -- -D warnings` (`0` warnings) + `cargo test --workspace --locked`.
 
 #### `KISS-03` — Duplicated Netlink/Link/Neighbour/Harness Helpers
 - **ID:** `KISS-03`
 - **Severity:** `LOW`
 - **Category:** DRY (Duplicated Netlink/Link/Neighbour/Harness Helpers)
-- **file:line:** `src/net/mod.rs:82-92,170-178,440-467`, `src/tunnel/kernel.rs:64-71`, `src/startup.rs:121-122`, `src/run.rs:50-56`, `tests/net.rs:55-63,247-269`, `crates/harness/src/tests/t4.rs:76-85`, `crates/harness/src/tests/t5.rs:44-53`, `crates/harness/src/tests/t9.rs:11`, `crates/harness/src/tests/t12.rs:17`
-- **Description:** `link_index`, `rtnetlink::new_connection` + `tokio::spawn` + `abort` (`run.rs` opens a new netlink socket every 5s), and netlink query helpers are duplicated across `src/net`, `src/tunnel/kernel.rs`, `src/startup.rs`, `src/run.rs`, and `tests/net.rs`; `start_transfer` and server address constants are duplicated across harness tests `t4`/`t5` and `t9`/`t12`.
-- **Exploit / Risk:** Socket churn in `run.rs` and divergent fixes during Waves 2–5 refactors.
-- **Planned Fix or Accepted-Risk Rationale:** Centralize RAII `Nl` netlink handle + `link_index` in `src/net/`, reuse persistent handle in `run.rs`, and share harness helpers in `crates/harness/src/tests/window.rs`.
-- **Status:** `FIXED` — commits `3291730`, `804f555` (`src/net/mod.rs` `Nl`, `src/tunnel/kernel.rs`, `src/startup.rs`, `src/run.rs`, `tests/net.rs`, `tests/tunnel.rs`; Wave 5A harness DRY helpers extracted in `crates/harness/src/tests/window.rs` and `t4.rs`/`t5.rs`/`t9.rs`/`t12.rs`)
+- **Original Issue:** Netlink socket/index boilerplate and harness `start_transfer` / `WAIT` / endpoint constants were duplicated across modules and tests.
+- **Fix & `HEAD` (`3a0decf`) Locations:**
+  - `src/net/mod.rs:100-187` and `src/run.rs:135-183`: centralized RAII `Nl` handle + `link_index`/`require_link_index` reused persistently in `run.rs`.
+  - `crates/harness/src/tests/window.rs:102-611`: shared `start_transfer`, `nft_list`, `chain_block`, `assert_drop_all_ruleset`, `holder_override_yaml`, and capture helpers across `T2..T20`.
+- **Status:** `FIXED` — commits `3291730`, `804f555`.
+- **Verification Evidence:** `cargo test --workspace --locked` (`harness` `53 passed`, `vpn-sidecar` `99 passed`) + `19/19` harness E2E pass.
 
 #### `KISS-04` — Broken `spikes/`, Stale `README.md`/`docs/`/`.github/workflows/ci.yml` Drift & Harness Nits
 - **ID:** `KISS-04`
 - **Severity:** `MEDIUM`
 - **Category:** Repo Hygiene (Broken `spikes/`, Stale `README.md`/`docs/`/`.github/workflows/ci.yml` Drift & Harness Nits)
-- **file:line:** `spikes/arp-silence/Dockerfile:8-9`, `spikes/s1-firewall/`, `spikes/s2-wireguard/`, `spikes/s4-docker/compose.yaml`, `docker/Dockerfile:13`, `README.md:10,14`, `docs/done-audit.md:3,81`, `docs/plan/INDEX.md`, `docs/plan/SPEC.md`, `docs/plan/WAVES.md`, `.github/workflows/ci.yml:14`, `crates/harness/src/pcap.rs:197`, `crates/harness/src/tests/t5.rs:38`, `crates/harness/src/tests/t12.rs:186`, `crates/ci-check/src/lib.rs:94-121`
-- **Description:** `spikes/arp-silence/Dockerfile` references deleted files (`ruleset.nft`, `entrypoint.sh`); unused spike crates (`s1-firewall`, `s2-wireguard`, `s4-docker`) clutter the repo; `docker/Dockerfile:13` references `rustables-sys`; `.github/workflows/ci.yml:14` installs `libclang-dev` for that stale CI pipeline; `README.md`, `docs/done-audit.md`, and `docs/plan/*` contain stale Wave 5/6 and `rusty-mediabox` path drift; `ci-check control` misses `T12`; minor nits exist in `pcap.rs:197`, `t5.rs:38`, and `t12.rs:186`.
-- **Exploit / Risk:** Stale documentation and broken spike files confuse operators and security reviewers about actual repo state and controls.
-- **Planned Fix or Accepted-Risk Rationale:** Remove `spikes/`, reconcile `README.md`, `docs/`, `docker/Dockerfile`, and `.github/workflows/ci.yml` with the hardened Wave 2–5 architecture, and fix harness `ci-check`/`t5`/`t12`/`pcap.rs` nits.
-- **Status:** `PARTIAL` — commits `3291730`, `336810e`, `804f555` (`spikes/` removed; Wave 5A resolved `docker/Dockerfile:13` dead `libclang-dev` comments/env, `pcap.rs:197`, `t5.rs:38`, `t12.rs:186`, and `ci-check control` `T12` enforcement; `README.md`, `docs/`, and `.github/workflows/ci.yml` remain for Wave 5B)
+- **Original Issue:** Broken `spikes/`, dead `libclang`/`rustables` refs in `docker/Dockerfile` & `.github/workflows/ci.yml`, stale `README.md` & `docs/*` drift (`eth0`, `rustables`, `spikes/`, `rusty-mediabox`, `T1..T11`/`T1..T12`), and minor `ci-check control`/`pcap.rs`/`t5.rs`/`t12.rs` nits.
+- **Fix & `HEAD` (`3a0decf`) Locations:**
+  - `spikes/` removed (`3291730`); `docker/Dockerfile` cleaned (`336810e`); `crates/ci-check/src/lib.rs:94-136` (`check_control` requires `T12 FAIL`) and `crates/harness/src/pcap.rs:196-203`/`t5.rs`/`t12.rs` fixed (`804f555`).
+  - `.github/workflows/ci.yml` updated for `fmt`, `audit`, `deny`, `deps`, `elf`, `priv-runner` (`pia`), `T1..T20`, and `leaky-control` (`t1 t2 t6 t12`) (`49bb420`).
+  - `README.md`, `docs/footprint.md`, `docs/done-audit.md`, `docs/harness-matrix.md`, `docs/plan/{INDEX,SPEC,WAVES}.md`, `tests/harness/DESIGN.md`, and `docs/security-audit.md` reconciled in Wave 5B (`3a0decf` + Wave 5B docs).
+- **Status:** `FIXED` — commits `3291730`, `336810e`, `804f555`, `49bb420`, `3a0decf`, plus Wave 5B docs reconciliation.
+- **Verification Evidence:** `ci-check control` passes on `vpn-sidecar-control:dev` (`t1 t2 t6 t12`); `T11` `check_readme` passes; `yaml` & `cargo test --workspace --locked` pass.
 
 ---
 
-## 4. Planned Target Architecture (Waves 2–5)
+## 4. Implemented Hardened Architecture (Waves 2–5B)
 
-1. **Pure-Rust `nf_tables` Netlink Batch Module + `fwmark` Policy Routing:**
-   - Replace `rustables` (and its `bindgen` / `clang-sys` / `libclang-dev` / `linux-libc-dev-*-cross` / `regex` / `nix` dependency chain) with a compact pure-Rust `nf_tables` netlink batch module built over `netlink-sys` / `netlink-packet-core` + Linux UAPI constants.
-   - Set a dedicated `fwmark` (e.g., `0xca6c`) on the kernel WireGuard device over netlink and require `meta mark <WG_FWMARK>` on outer-interface UDP endpoint egress in `nftables`, eliminating non-WG UDP exfiltration (`SEC-01`).
-   - Enforce `ct state invalid drop`, `meta nfproto ipv6 drop`, `127.0.0.11` loopback drops, `forward` drop chain, dynamic outer interface detection, configurable RPC port(s) with strict IPv4 CIDR allowlists, and `wg0` stateful inbound restrictions (`SEC-02`, `SEC-03`, `SEC-05`, `SEC-06`, `SEC-07`, `SEC-08`, `SEC-09`).
-   - Migrate routing from metric-0 `main` replacement to `fwmark`-based policy routing (`table 51820` with `default dev wg0` + `blackhole default metric 1000`, `not fwmark <WG_FWMARK> lookup 51820`) alongside `table 51821` (`REPLY_TABLE`) for all outer-interface IPv4 addresses—accounting for the Linux `rp_filter` `flowi4` source/mark constraint (`SEC-10`).
+1. **Pure-Rust `nf_tables` Netlink Batch Engine + `fwmark` Policy Routing:**
+   - Replaced `rustables` (and `bindgen`/`clang-sys`/`libclang-dev`/`linux-libc-dev-*-cross`/`regex`/`ipnetwork`) with a pure-Rust `nf_tables` netlink batch module (`src/firewall/nft.rs` over `netlink-sys`) speaking `NFNL_MSG_BATCH_BEGIN`..`NFNL_MSG_BATCH_END` directly with strict ACK draining.
+   - Configured `WG_FWMARK = 0xca6c` (`51820`) on kernel `wg0` (`src/tunnel/kernel.rs:16,206`) and required `meta mark 0xca6c` on outer-interface UDP endpoint egress (`src/firewall/mod.rs:286-293`), eliminating unprivileged non-WG UDP exfiltration (`SEC-01`, `T15`).
+   - Enforced `forward`, `input`, and `output` `policy drop` chains with `ct state invalid drop`, `meta nfproto ipv6 drop`, `127.0.0.11` Docker embedded DNS drops, dynamic `OUTER_IFACE` detection (`gw.oif` or validated `OUTER_IFACE`), `RPC_PORTS`/`RPC_ALLOW_CIDR` IPv4 allowlisting, and `wg0` `ct state established,related` + active PF port restrictions (`SEC-02`, `SEC-03`, `SEC-05`–`SEC-09`).
+   - Migrated routing to `fwmark` policy routing (`WG_TABLE = 51820` with `blackhole default metric 1000` + `default dev wg0 metric 0`, priority `200` `not fwmark 0xca6c`) alongside multi-IP `REPLY_TABLE = 51821` (priority `100` `from <outer_ip>/32` for all outer IPv4 addresses without L4 port selectors, preserving Linux `rp_filter` `flowi4` compatibility) and continuous `NUD_REACHABLE` neighbour refresh (`SEC-10`).
 
 2. **Pure-Rust TLS + Zero-DNS PIA NextGen Integration:**
-   - Use pure-Rust TLS (`rustls` `0.23` without `ring` or `aws-lc-rs`, evaluating `rustls-rustcrypto` vs `rustls-graviola` under the strict no-non-libc-C-libs product-image rule) verified by `cargo-audit`, `cargo-deny`, and expanded ELF/`Cargo.lock` boundary checks (`SC-03`).
-   - Implement zero-DNS PIA NextGen provisioning (`authv3/generateToken` on `:443` -> `addKey` on `:1337` -> WireGuard tunnel switch -> `server_vip:19999` `getSignature`/`bindPort` + atomic `forwarded_port` write via temp file + `0644` + `sync_all` + `rename`) with `zeroize` (`ZeroizeOnDrop` / `Zeroizing<String>`) across keys, config buffers, and credentials (`SECRET-01`, `SECRET-02`).
-   - Enforce fail-closed upfront validation, `apply_drop_all()` rollback on setup error or signal cancellation, monotonic/skew-bounded handshake health checks, and `ExitCode` returns (`FC-01`–`FC-05`).
+   - Implemented pure-Rust TLS (`rustls 0.23` `default-features = false` + `rustls-rustcrypto 0.1.0-pre.0` + `rustls-webpki` + `x509-parser` + `x25519-dalek 3.0.0`) verified by `cargo audit`, `cargo deny --workspace --locked check all` (`deny.toml`), `ci-check deps`/`elf`, and `T11` (`SC-03`).
+   - Implemented zero-DNS PIA NextGen provisioning (`authv3/generateToken` -> `/addKey` with ephemeral X25519 keypair and endpoint pinned to `PIA_SERVER_IP` -> `wg0` setup under `apply_bootstrap` -> atomic switch to `apply_runtime` -> `server_vip:19999` `getSignature`/`bindPort` lifecycle + atomic `0644` symlink-rejecting `PIA_PORT_FILE` writes) with `Zeroize`/`ZeroizeOnDrop`/`Zeroizing` and redacted `Debug` across all secrets (`SECRET-01`, `SECRET-02`, `T18`).
+   - Enforced fail-closed upfront validation under `drop_all`, monotonic + skew-bounded handshake health checks (`MAX_CLOCK_SKEW = 5s`, `INITIAL_RECONNECT_AFTER = 15s`), `wg0` recreation/emergency fail-closed fallback, `ExitCode` returns from `main()`, and `wg0` down + `apply_drop_all()` cleanup on partial failure or `SIGTERM`/`SIGINT` (`FC-01`–`FC-05`, `T17`, `T19`).
 
-3. **Hardened Compose / Docker & Repository Hygiene:**
-   - Apply `cap_drop: [ALL]`, minimal `cap_add: [NET_ADMIN]` on the VPN sidecar only (zero capabilities on companion containers such as `transmission-vpn`), `read_only: true` with minimal explicit writable mounts (`/etc/resolv.conf`, forwarded port file), `security_opt: ["no-new-privileges:true"]`, and `net.ipv6.conf.default.disable_ipv6: 1` (`SEC-04`, `SEC-08`).
-   - Pin all builder/base Docker images by `@sha256:...` digest and GitHub Actions by 40-char commit SHA (`SC-01`), remove host-mutating `netprep` sysctl writes and `--privileged` from `priv-runner` (`SEC-13`), and clean up `spikes/`, `.run/` git tracking, static harness keys, and stale docs (`SEC-11`, `SEC-12`, `KISS-01`–`KISS-04`).
+3. **Hardened Compose / Docker & Supply-Chain Hygiene:**
+   - Enforced `cap_drop: [ALL]`, `cap_add: [NET_ADMIN]` on `vpn` only (zero caps on `transmission-vpn`), `read_only: true`, `security_opt: ["no-new-privileges:true"]`, hardened `settings.json`, and per-container `disable_ipv6=1` sysctls (`SEC-04`, `SEC-08`, `SEC-12`, `T20`).
+   - Pinned all Dockerfiles/Compose base images by multi-arch `@sha256:...` digest (`amd64` & `arm64` `6.97MB` `FROM scratch`, `T10` `4.633 MiB` idle RAM) and pinned `.github/workflows/ci.yml` actions by 40-char commit SHA (`SC-01`), removed `netprep` and `--privileged` in `priv-runner` (`SEC-13`), replaced static keys with ephemeral per-run keys (`SEC-11`), and removed `spikes/` (`KISS-01`–`KISS-04`).

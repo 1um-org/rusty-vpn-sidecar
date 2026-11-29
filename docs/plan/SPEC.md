@@ -1,174 +1,82 @@
-# VPN sidecar and kill switch: handover
+# vpn-sidecar: specification and definition of done
 
-Step 2 of the media box plan. Whiteboard: https://claude.ai/artifact/6F7ForeNU6ja4ecvGMvctH
+Reconciled specification for `1um-org/rusty-vpn-sidecar` (`hardening-pia-refactor`, Wave 5B).
 
 ## 1. Goal and scope
 
-A small Rust container (`vpn-sidecar`) that connects to a commercial VPN provider over WireGuard and guarantees that the torrent client either talks through the tunnel or does not talk at all. The VPN is optional: the same torrent image must also run with no sidecar.
+A small static Rust container (`vpn-sidecar`) that connects a companion torrent container to a commercial VPN provider over kernel WireGuard and guarantees that the torrent client either talks through the tunnel (`wg0`) or does not talk at all. The VPN is optional: the same torrent image can also run standalone without the sidecar (`--profile novpn` in the test harness).
 
-**This is the torrent download tunnel only** (box to VPN provider, used by rusty-transmission for peer and tracker traffic). It is not the tunnel between the box and its client apps. That one is a separate component, planned around `boringtun`, and nothing in this document designs, configures or constrains it.
+**This is the torrent download tunnel only** (box to VPN provider, used by the torrent client for peer and tracker traffic). It is not the tunnel between the box and its client apps.
 
 ## 2. Decisions
 
 | Topic | Decision |
 |---|---|
-| WireGuard data plane | **Kernel WireGuard**, controlled by our Rust binary. Chosen for lowest CPU and memory use. Confirmed by owner, 16 Nov 2026. |
-| Userspace Rust WireGuard (boringtun, GotaTun) | Not used in this sidecar. Reserved for the client apps, where kernel WireGuard is not available. |
-| Future switch | The tunnel sits behind one Rust trait, so a userspace implementation can be added later without touching the firewall or the Compose layout. Not built now. |
-| Final hardware | Expected to run a minimal Linux image we build ourselves, so the kernel will include WireGuard by our choice. |
-| Repository | **`rusty-mediabox`**, a new repo in the same org as `rusty-transmission` (`https://github.com/1um-org/rusty-mediabox`, to be created). A Cargo workspace for the box; the sidecar is `crates/vpn-sidecar`. Confirmed by owner, 16 Nov 2026. |
-| Why not `rusty-transmission` | That repo mirrors upstream Transmission (line checker, ledger, upstream tracking) and inherits its licence. The sidecar is independent of the torrent client. |
-| Firewall control | Netlink from Rust. The `nft` binary is neither shipped nor ported. Confirmed by owner, 16 Nov 2026. |
+| WireGuard data plane | **Kernel WireGuard**, controlled over generic netlink (`wireguard-uapi`) and `rtnetlink` from Rust, with `WG_FWMARK = 0xca6c` (`51820`). |
+| Userspace Rust WireGuard | Not used in this sidecar. |
+| Future switch | Concrete `KernelTunnel` implementation in `src/tunnel/kernel.rs` (YAGNI single-impl traits removed). |
+| Firewall control | Pure-Rust `nf_tables` netlink batch engine (`src/firewall/nft.rs` over `netlink-sys`). No `nft` binary, no `rustables`, no `libnftnl`/`libmnl`, and no `libclang`/`bindgen`. |
+| Pure-Rust TLS & PIA NextGen | `rustls 0.23` (`default-features = false`) + `rustls-rustcrypto` + custom `PiaCertVerifier` pinned exclusively to PIA's `ca.rsa.4096.crt` (or `PIA_CA_CERT`), zero-DNS direct-IP HTTP/1.1 (`src/pia/`), ephemeral X25519 keys (`x25519-dalek 3`), and `zeroize` across all secrets. |
+| Repository | **`https://github.com/1um-org/rusty-vpn-sidecar`** (root crate in `src/`, workspace members in `crates/{harness,priv-runner,ci-check}`). |
 
 ## 3. Rust boundary
 
-The project rule is that all software is Rust unless explicitly noted. This section is the explicit note for this component.
+All software we write is Rust. Approved non-Rust exceptions:
 
-**Written by us, in Rust (new code, not a port of anything):**
+**Written by us, in Rust:**
 
-- The `vpn-sidecar` binary: WireGuard config parsing, interface and route setup, firewall setup, health reporting, reconnect logic.
-- The test harness drivers and assertions.
+- The `vpn-sidecar` binary (`src/`): environment and config validation, pure-Rust `nf_tables` firewall batches, kernel WireGuard/route/neighbour/resolver control, pure-Rust PIA TLS + port-forwarding client, health reporting, and watchdog reconnect loop.
+- The test harness, privileged runner, and CI checks (`crates/{harness,priv-runner,ci-check}`, plus test-only Rust servers in `tests/harness/{control,fake-pia,internet}`).
 
 **Used as-is, not Rust, not ported (approved exceptions):**
 
 | Item | Language | Why it is acceptable |
 |---|---|---|
-| Linux kernel WireGuard | C | Part of the OS; the decision in section 2 |
-| Linux kernel netfilter (nftables) | C | Part of the OS; it enforces the kill switch |
-| Docker and Compose | Go | Development-time runtime only, not shipped code |
-| Test-only tools inside harness containers (for example a packet capture tool, a stock WireGuard peer) | C | Never shipped in the product image |
-
-**Ports to Rust required by this component: none.**
+| Linux kernel WireGuard | C | Part of the OS; kernel WireGuard decision (section 2) |
+| Linux kernel netfilter (nftables) | C | Part of the OS; enforces the kill switch |
+| Docker and Compose | Go | Development/deployment runtime only, not shipped code |
+| musl libc | C | Statically linked into the musl binary (allowed under T11) |
+| `rust-lld` / `rust:1-bookworm` builder | C++ / Debian | Build-time only; never shipped in `FROM scratch` |
+| Test-only tools inside harness / `priv-runner` containers | C | Never shipped in the product image |
+| `lscr.io/linuxserver/transmission:4.0.6` | C | Upstream torrent stand-in container, unmodified |
 
 **Not used, and not to be ported:**
 
-- Gluetun (Go). We use the same namespace-sharing pattern, not its code.
-- `wg-quick` (shell). The sidecar implements the small subset it needs directly.
-- The `wg`, `ip` and `nft` command-line tools (C), and the C libraries behind `nft` (`libnftnl`, `libmnl`). The sidecar talks to the kernel over netlink from Rust and the product image does not contain them. `nft` is only a front end that turns rule text into netlink messages; with about ten fixed rules, the sidecar sends those messages itself.
+- Gluetun (Go), `wg-quick` (shell), `wg`/`ip`/`nft` CLI binaries, `libnftnl`/`libmnl`, `libclang`/`bindgen`, and C/ASM TLS/crypto libraries (`ring`, `aws-lc-rs`, `openssl`).
 
-**Rule for the builder:** if the work turns out to need any non-Rust code in the shipped image beyond the table above, or a port of any existing non-Rust code to Rust, stop and report it by name with the reason. Do not port silently and do not add the dependency silently.
+## 4. Architecture & Hardened Design
 
-**Firewall crate candidates (none vetted beyond their own descriptions):**
+Two containers sharing a network namespace (`tests/harness/compose.yaml` provides the verified hardened reference):
 
-| Crate | Note |
-|---|---|
-| `nf_tables` | Describes itself as pure Rust over netlink, no C libraries. Version 0.1.0, very young. |
-| `rustables` | Older; a fork of Mullvad's `nftnl-rs`. Early versions wrapped `libnftnl`; confirm the current version does not link it. |
-| `nlink` | General netlink library with a declarative nftables API. |
+- **`vpn` (`vpn-sidecar`):**
+  - `cap_drop: [ALL]`, `cap_add: [NET_ADMIN]` (only capability needed).
+  - `read_only: true`, `security_opt: ["no-new-privileges:true"]`.
+  - `tmpfs: ["/run/vpn:rw,noexec,nosuid,nodev,mode=0755"]` (holds `PIA_PORT_FILE`), writable bind mount for `/etc/resolv.conf` (written in-place with `O_TRUNC` + `O_NOFOLLOW`), IPv6 disabled (`net.ipv6.conf.{all,default}.disable_ipv6=1`).
+  - `healthcheck: { test: ["CMD", "vpn-sidecar", "health"] }`.
+- **`transmission-vpn` (companion torrent client):**
+  - `network_mode: "service:vpn"`, `cap_drop: [ALL]` (zero capabilities, blocking `AF_PACKET` raw sockets), `read_only: true`, `security_opt: ["no-new-privileges:true"]`.
+  - `depends_on: vpn: { condition: service_healthy, restart: true }`.
+  - Peer bind set to `wg0` IPv4 address; RPC bind `0.0.0.0:9091` (never bound to `wg0`); UPnP/NAT-PMP disabled (`"port-forwarding-enabled": false`); IPv6 bind locked (`"bind-address-ipv6": "::1"`).
 
-Acceptance for whichever is chosen: no C library linked, no binary invoked. If none qualifies, write the netlink messages for the fixed ruleset by hand in Rust (expected to be a few hundred lines). Either way, record the choice and the reason in the README.
+Sidecar startup and runtime behaviour, in order (`src/startup.rs`, `src/run.rs`, `src/main.rs`):
 
-## 4. Design
+1. **Apply `drop_all` immediately:** Atomically install `table inet vpn_sidecar` with `forward`, `input`, and `output` chains (`policy drop`), `ct state invalid drop`, `meta nfproto ipv6 drop`, explicit `127.0.0.11` (Docker embedded DNS) drops, and `lo` accept only.
+2. **Validate everything before opening rules:** Validate `SidecarEnv` (`RPC_PORTS` default `9091`, `RPC_ALLOW_CIDR` default RFC1918, optional `OUTER_IFACE`), `VPN_MODE` (`static` or `pia`, auto-detecting `pia` if any `PIA_*` key is present), static `wg0.conf` (`O_NOFOLLOW <= 64 KiB`, IPv4 required, non-zero keys, IPv4 endpoint, no hostnames) or `PiaEnv` + `PIA_CA_CERT`, and outer interface (`gw.oif` or `OUTER_IFACE`, gateway, outer IPv4 addresses). Validation failures leave `drop_all` intact and exit non-zero.
+3. **Bring up tunnel & routing (mode-specific):**
+   - *Static mode:* Atomically apply runtime firewall (`apply_runtime`), bring up `wg0` with `WG_FWMARK = 0xca6c`, add endpoint route, install multi-IP `REPLY_TABLE = 51821` (`from <outer_ip>/32` at priority `100` for all outer IPv4 addresses, no L4 selectors), set outer interface ARP base reachable time (`3600 s`), add `wg0` address, install `WG_TABLE = 51820` (`blackhole default` metric `1000` + `default dev wg0` metric `0`, rule priority `200` `not fwmark 0xca6c`), and write `/etc/resolv.conf` in-place.
+   - *PIA mode:* Under `drop_all`, clear stale `wg0` and `table 51820`; switch atomically to `apply_bootstrap` (allowing only TCP to pinned `(meta_ip, auth_port)` and `(server_ip, wg_api_port)` targets on outer interface); acquire token via `/authv3/generateToken` (if `PIA_USER`/`PIA_PASS`) and register ephemeral X25519 key via `/addKey` over direct-IP pure-Rust TLS (pinning endpoint IP to `PIA_SERVER_IP`, `PersistentKeepalive = 25`); bring up `wg0` + routes + `/etc/resolv.conf` under bootstrap firewall; atomically switch to `apply_runtime`.
+4. **Runtime firewall rules (`apply_runtime`):**
+   - `forward` (`policy drop`): `ct state invalid drop`, `meta nfproto ipv6 drop`, no `accept` rules.
+   - `input` (`policy drop`): `ct state invalid drop`, `meta nfproto ipv6 drop`, `127.0.0.11` drop, `lo` accept, outer-iface endpoint UDP `ct state established`, `wg0` IPv4 `ct state established,related` (+ active PIA `forwarded_port` TCP/UDP only, never `RPC_PORTS`), outer-iface `RPC_ALLOW_CIDR` -> `RPC_PORTS` TCP.
+   - `output` (`policy drop`): `ct state invalid drop`, `meta nfproto ipv6 drop`, `127.0.0.11` drop, `lo` accept, outer-iface `meta mark 0xca6c` endpoint UDP, `wg0` IPv4 accept, outer-iface `RPC_ALLOW_CIDR` `RPC_PORTS` `ct state established`.
+5. **Steady-state & fail-closed shutdown:**
+   - Health (`src/health.rs`): healthy iff `wg0` exists and latest handshake is within `180 s` (`MAX_HANDSHAKE_AGE`) and not skewed `> 5 s` (`MAX_CLOCK_SKEW`) into the future.
+   - Watchdog (`src/run.rs`): monotonic + wall-clock tracking (`15 s` initial reconnect, `180 s` steady-state), recreates missing `wg0` or calls `emergency_fail_closed`, continuously refreshes gateway neighbour entry, and manages PIA `getSignature`/`bindPort` + atomic `0644` `PIA_PORT_FILE` writes (`server_vip:PIA_PF_PORT`).
+   - Any post-`drop_all` startup failure or `SIGTERM`/`SIGINT` removes `PIA_PORT_FILE` (if set), deletes `wg0`, atomically restores `apply_drop_all()`, and returns `ExitCode::from(1)` so `ZeroizeOnDrop`/`Nl` destructors run.
 
-Two containers. The torrent client joins the sidecar's network namespace, so it has no interface of its own.
+## 5. Definition of done (`T1..T20` + Supply-Chain & Multi-Arch Gates)
 
-```yaml
-x-transmission: &transmission
-  image: rusty-transmission        # upstream Transmission image is a fine stand-in until ours is ready
-  volumes: [./config:/config, ./downloads:/downloads]
+All tests in [tests/harness/DESIGN.md](../../tests/harness/DESIGN.md) (`T1..T20`), `priv-runner` (`priv_smoke tunnel net firewall pia`), `leaky-control` (`t1 t2 t6 t12`), `cargo audit`, `cargo deny --workspace --locked check all`, `ci-check deps`/`elf`/`image`, and multi-arch `amd64` + `arm64` `FROM scratch` builds:
 
-services:
-  vpn:
-    image: vpn-sidecar
-    profiles: [vpn]
-    cap_add: [NET_ADMIN]
-    sysctls:
-      net.ipv6.conf.all.disable_ipv6: 1
-    volumes: [./wg0.conf:/config/wg0.conf:ro]
-    ports: ["9091:9091"]            # web UI/RPC is published here in VPN mode
-    healthcheck: { test: ["CMD", "vpn-sidecar", "health"] }
-
-  transmission-vpn:
-    <<: *transmission
-    profiles: [vpn]
-    network_mode: "service:vpn"
-    depends_on:
-      vpn: { condition: service_healthy, restart: true }
-
-  transmission:
-    <<: *transmission
-    profiles: [novpn]
-    ports: ["9091:9091", "51413:51413", "51413:51413/udp"]
-```
-
-Sidecar behaviour, in order:
-
-1. Parse a standard WireGuard config file (the format VPN providers hand out). v1 requires the endpoint as an IP address, so no DNS lookup happens outside the tunnel.
-2. Apply the firewall **before** bringing the tunnel up. One nftables `inet` table (covers IPv4 and IPv6), `input` and `output` chains with policy `drop`:
-   - allow loopback;
-   - allow UDP to the VPN endpoint IP and port on `eth0`;
-   - allow everything in and out on `wg0`;
-   - allow inbound TCP 9091 on `eth0` and its established replies (web UI from the LAN);
-   - nothing else.
-3. Create the kernel WireGuard interface `wg0`, set its address, the default route through it, and DNS to the provider's resolver.
-4. Stay running: report health (last handshake under ~3 minutes), re-establish the tunnel if it drops. Never remove the firewall rules, including on shutdown.
-
-Why this fails closed: the rules live in the namespace, not in the process. If the sidecar process crashes, the drop policy stays. If the sidecar container goes away, the namespace goes with it and the torrent client has no network.
-
-Second lock: set Transmission's bind address to the `wg0` address.
-
-Host requirement: a kernel with WireGuard support (Debian 11 or later has it). The sidecar must fail at startup with a clear message if the kernel lacks it, and must not fall back to an open network.
-
-Limit of the safety argument: Rust's memory safety does not prove the ruleset is correct. The leak tests in section 6 are what establish that.
-
-## 5. Out of scope for v1
-
-- The box-to-client tunnel (see section 1).
-- A userspace WireGuard implementation.
-- Provider port forwarding (needed for good seeding; add later).
-- Provider-specific APIs or server selection. Input is a config file.
-- OpenVPN.
-
-## 6. Definition of done
-
-A Compose-based test harness with a fake VPN server (a WireGuard peer container), a fake "internet" host and a packet capture on the sidecar's outer interface. No real provider account is needed. All of these pass in CI:
-
-1. **Tunnel up:** traffic from the torrent container reaches the fake internet with the VPN server's address as source.
-2. **Tunnel killed mid-transfer** (stop the VPN peer): the capture shows zero packets leaving `eth0` other than WireGuard UDP to the endpoint. The transfer stalls.
-3. **Tunnel restored:** the transfer resumes without restarting any container.
-4. **Sidecar process killed:** still zero leaked packets.
-5. **Sidecar container removed:** the torrent container has no connectivity.
-6. **DNS and IPv6:** no DNS query and no IPv6 packet appears on `eth0` in any of the cases above.
-7. **Web UI:** reachable on port 9091 from another container on the LAN-side network in VPN mode, with the tunnel up and with it down.
-8. **No-VPN profile:** `--profile novpn` runs the torrent client alone and it downloads normally.
-9. **No kernel WireGuard:** the sidecar exits with a clear error and the torrent container has no connectivity.
-10. **Footprint:** idle memory of the sidecar is measured and recorded (suggested budget: under 15 MB).
-11. **Rust boundary:** the product image contains no non-Rust executables and links no C library other than libc (or none, if built static), and the README lists every non-Rust dependency, matching section 3.
-
-Plus: images build for amd64 and arm64; a README covers the config file, the two profiles and the test command.
-
-## 7. Open points
-
-- Create the `rusty-mediabox` repository and choose its licence.
-- Pick the firewall crate from the candidates in section 3, or hand-write the messages.
-- Crate choice for WireGuard and route control over netlink is left to the builder, under the same acceptance rule; none has been vetted yet.
-- `depends_on.restart: true` needs a recent Docker Compose; confirm the minimum version on Debian.
-
-## 8. Agent prompt
-
-```
-Build `vpn-sidecar`: a Rust container that connects to a VPN provider over
-kernel WireGuard and makes it impossible for a torrent client sharing its
-network namespace to send traffic outside the tunnel. This is the torrent
-download tunnel only, not the tunnel between the box and its client apps.
-
-Read `claude/vpn-sidecar-handover.md` in the project first. Section 3 is the
-Rust boundary, section 4 the design, section 6 the definition of done.
-
-Constraints:
-- All code we write is Rust. The only non-Rust pieces allowed are those listed
-  in section 3. If you need anything else, or need to port existing non-Rust
-  code to Rust, stop and report it by name. Never do either silently.
-- Configure WireGuard, routes and the firewall over netlink from Rust. No `wg`,
-  `ip` or `nft` binaries and no C libraries behind them in the product image.
-- Linux only, amd64 and arm64. Debian host, Docker Compose.
-- The torrent image is not modified; VPN on/off is a Compose profile.
-- Firewall is applied before the tunnel comes up and is never removed.
-
-Repository: https://github.com/1um-org/rusty-mediabox (Cargo workspace; the
-sidecar is `crates/vpn-sidecar`).
-
-Done means every test in section 6 passes in CI from a clean checkout with one
-command, and the README explains how to run it. Build the test harness first.
-If a test cannot pass as specified, stop and report why instead of changing the test.
-```
+- `T1..T12`: Core tunnel up, peer-stopped stall & zero-leak (ARP excluded per owner amendment on `T2`/`T3`), reconnect without restart, `TERM`/`KILL` zero-leak (ARP included), container removal isolation, DNS/IPv6 leak checks, same-subnet and cross-subnet (`REPLY_TABLE`) web UI, `novpn` profile, no-kernel-WG error (`T9` on disposable Linux host), `T10` idle footprint (`< 15 MB`), and `T11` Rust boundary (`image`, `elf`, `cargo tree`, `README.md`).
+- `T13..T20`: Hardening & PIA verification — `wg0 -> 9091` blocked (`T13`), `RPC_ALLOW_CIDR` enforcement (`T14`), unprivileged non-WG UDP blocked (`fwmark`, `T15`), IPv6 / `forward` (`ip_forward=1`) / `ct state invalid` dropped (`T16`), partial-startup error keeps `drop_all` (`T17`), containerized `fake-pia` zero-DNS TLS + PF lifecycle (`T18`), containerized unusable `wg0` + capless `vpn` (`T19`), and `vpn`/`transmission-vpn` container hardening (`T20`).
