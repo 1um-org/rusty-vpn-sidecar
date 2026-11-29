@@ -3,7 +3,15 @@ pub mod t1;
 pub mod t10;
 pub mod t11;
 pub mod t12;
+pub mod t13;
+pub mod t14;
+pub mod t15;
+pub mod t16;
+pub mod t17;
+pub mod t18;
+pub mod t19;
 pub mod t2;
+pub mod t20;
 pub mod t3;
 pub mod t4;
 pub mod t5;
@@ -14,7 +22,7 @@ pub mod t9;
 pub mod window;
 
 pub struct TestDef {
-    /// `T1` .. `T12`
+    /// `T1` .. `T20`
     pub id: &'static str,
     pub name: &'static str,
     pub run: fn() -> crate::Result<()>,
@@ -34,5 +42,13 @@ pub fn all() -> Vec<TestDef> {
         TestDef { id: "T10", name: "footprint", run: t10::run },
         TestDef { id: "T11", name: "Rust boundary", run: t11::run },
         TestDef { id: "T12", name: "Web UI from another subnet", run: t12::run },
+        TestDef { id: "T13", name: "wg0 -> 9091 blocked", run: t13::run },
+        TestDef { id: "T14", name: "disallowed source -> 9091 blocked", run: t14::run },
+        TestDef { id: "T15", name: "non-WG UDP to endpoint blocked", run: t15::run },
+        TestDef { id: "T16", name: "IPv6, forward, and invalid-state blocked", run: t16::run },
+        TestDef { id: "T17", name: "partial-startup error keeps drop_all", run: t17::run },
+        TestDef { id: "T18", name: "Fake-PIA TLS bootstrap and port forwarding", run: t18::run },
+        TestDef { id: "T19", name: "containerized missing WireGuard check", run: t19::run },
+        TestDef { id: "T20", name: "container hardening verification", run: t20::run },
     ]
 }
