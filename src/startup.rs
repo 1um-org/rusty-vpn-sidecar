@@ -1,13 +1,84 @@
 //! Startup sequence: apply a drop-all kill-switch first, then read and parse
-//! the config, apply the endpoint ruleset, bring up the tunnel, then set
-//! addresses, routes, the reply rule and DNS. The order is fixed, and a failed
-//! step stops the sequence. Nothing here removes the firewall.
-//!
-//! The reply rule and its table are independent of wg0: they survive the
-//! steady-state loop, its re-establish, and wg0 being deleted at shutdown.
+//! the config, validate environment and outer networking before replacing the
+//! drop-all firewall, then apply endpoint rules, bring up the tunnel, and set
+//! addresses, routes, the reply rule and DNS. Any failure after replacing
+//! `drop_all` deletes any partial `wg0` and atomically restores `drop_all`.
+
+use std::io::Read as _;
+use std::path::Path;
+
+use zeroize::Zeroizing;
 
 #[cfg(any(target_os = "linux", test))]
 use crate::config::{parse, WgConfig};
+#[cfg(any(target_os = "linux", test))]
+use crate::env::SidecarEnv;
+
+/// Maximum permitted size of `wg0.conf` (64 KiB).
+pub const MAX_CONFIG_BYTES: u64 = 65_536;
+
+/// Reads a WireGuard configuration file safely into a zeroized buffer.
+/// Rejects symlinks, non-regular files (directories, FIFOs, sockets, devices),
+/// and files larger than [`MAX_CONFIG_BYTES`].
+pub fn read_config(path: &Path) -> Result<Zeroizing<String>, String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "read {}: config must be a regular file",
+            path.display()
+        ));
+    }
+    if meta.len() > MAX_CONFIG_BYTES {
+        return Err(format!(
+            "read {}: exceeds {} byte limit",
+            path.display(),
+            MAX_CONFIG_BYTES
+        ));
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let f = opts
+        .open(path)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    let f_meta = f
+        .metadata()
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if !f_meta.file_type().is_file() {
+        return Err(format!(
+            "read {}: config must be a regular file",
+            path.display()
+        ));
+    }
+    if f_meta.len() > MAX_CONFIG_BYTES {
+        return Err(format!(
+            "read {}: exceeds {} byte limit",
+            path.display(),
+            MAX_CONFIG_BYTES
+        ));
+    }
+
+    let mut raw = Zeroizing::new(Vec::with_capacity(MAX_CONFIG_BYTES as usize + 1));
+    f.take(MAX_CONFIG_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if raw.len() > MAX_CONFIG_BYTES as usize {
+        return Err(format!(
+            "read {}: exceeds {} byte limit",
+            path.display(),
+            MAX_CONFIG_BYTES
+        ));
+    }
+    let text = std::str::from_utf8(&raw)
+        .map_err(|e| format!("read {}: invalid UTF-8: {e}", path.display()))?;
+    Ok(Zeroizing::new(text.to_owned()))
+}
 
 #[cfg(any(target_os = "linux", test))]
 enum Backend<'a> {
@@ -28,14 +99,44 @@ impl Backend<'_> {
         }
     }
 
-    async fn read_config(&mut self) -> Result<String, String> {
+    async fn read_config(&mut self) -> Result<Zeroizing<String>, String> {
         match self {
             #[cfg(target_os = "linux")]
             Backend::Real(s) => s.read_config().await,
             #[cfg(test)]
             Backend::Fake(s) => {
                 s.step("read")?;
-                Ok(s.text.clone())
+                Ok(Zeroizing::new(s.text.clone()))
+            }
+        }
+    }
+
+    fn read_env(&mut self) -> Result<SidecarEnv, String> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Backend::Real(s) => s.read_env(),
+            #[cfg(test)]
+            Backend::Fake(s) => {
+                s.step("env")?;
+                SidecarEnv::from_lookup(|k| {
+                    s.env_pairs
+                        .iter()
+                        .find(|(ek, _)| *ek == k)
+                        .map(|(_, v)| (*v).to_string())
+                })
+                .map_err(|e| e.to_string())
+            }
+        }
+    }
+
+    async fn validate_net(&mut self, cfg: &WgConfig, env: &SidecarEnv) -> Result<(), String> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Backend::Real(s) => s.validate_net(cfg, env).await,
+            #[cfg(test)]
+            Backend::Fake(s) => {
+                let _ = (cfg, env);
+                s.step("validate_net")
             }
         }
     }
@@ -75,6 +176,15 @@ impl Backend<'_> {
             }
         }
     }
+
+    async fn tunnel_down(&mut self) -> Result<(), String> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Backend::Real(s) => s.tunnel_down().await,
+            #[cfg(test)]
+            Backend::Fake(s) => s.step("tunnel_down"),
+        }
+    }
 }
 
 /// Logs `msg` and returns it, for use as an error value.
@@ -86,11 +196,30 @@ fn fail(log: &mut dyn FnMut(&str), msg: String) -> String {
 
 /// Runs the startup sequence. Logs one line before each step and
 /// "startup complete" at the end. On the first error, logs it and returns it.
-/// The drop-all ruleset is applied before anything else, so a failure at any
-/// later step leaves all traffic blocked.
+/// The drop-all ruleset is applied before anything else, and all config, ENV,
+/// and outer-network checks run before `drop_all` is replaced. Any failure in
+/// post-`drop_all` setup deletes partial `wg0` and restores `drop_all`.
 #[cfg(target_os = "linux")]
 pub async fn startup(steps: &mut LinuxSteps, log: &mut dyn FnMut(&str)) -> Result<WgConfig, String> {
     run_startup(Backend::Real(steps), log).await
+}
+
+#[cfg(any(target_os = "linux", test))]
+async fn apply_and_setup(
+    steps: &mut Backend<'_>,
+    cfg: &WgConfig,
+    log: &mut dyn FnMut(&str),
+) -> Result<(), String> {
+    log("apply firewall");
+    steps.firewall(cfg).await?;
+
+    log("tunnel up");
+    steps.tunnel_up(cfg).await?;
+
+    log("address, routes, reply rule, dns");
+    steps.net_setup(cfg).await?;
+
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -110,28 +239,49 @@ async fn run_startup(
     };
 
     log("parse config");
-    let cfg = match parse(&config_text) {
+    let parsed = parse(&config_text);
+    drop(config_text);
+    let cfg = match parsed {
         Ok(cfg) => cfg,
         Err(e) => return Err(fail(log, format!("config: {e}"))),
     };
 
-    log("apply firewall");
-    if let Err(e) = steps.firewall(&cfg).await {
+    log("validate environment");
+    let env = match steps.read_env() {
+        Ok(env) => env,
+        Err(e) => return Err(fail(log, format!("env: {e}"))),
+    };
+
+    log("validate network");
+    if let Err(e) = steps.validate_net(&cfg, &env).await {
         return Err(fail(log, e));
     }
 
-    log("tunnel up");
-    if let Err(e) = steps.tunnel_up(&cfg).await {
-        return Err(fail(log, e));
+    match apply_and_setup(&mut steps, &cfg, log).await {
+        Ok(()) => {
+            log("startup complete");
+            Ok(cfg)
+        }
+        Err(e) => {
+            log(&e);
+            log("rollback: delete wg0 and restore drop-all firewall");
+            if let Err(de) = steps.tunnel_down().await {
+                log(&format!("rollback: wg0 delete failed: {de}"));
+            }
+            if let Err(fe) = steps.drop_all().await {
+                log(&format!("rollback: restore drop-all failed: {fe}"));
+            }
+            Err(e)
+        }
     }
+}
 
-    log("address, routes, reply rule, dns");
-    if let Err(e) = steps.net_setup(&cfg).await {
-        return Err(fail(log, e));
-    }
-
-    log("startup complete");
-    Ok(cfg)
+#[cfg(target_os = "linux")]
+struct ValidatedOuter {
+    gw: crate::net::Gateway,
+    iface: String,
+    src: std::net::Ipv4Addr,
+    prefix: u8,
 }
 
 /// The real steps, driven over netlink and the kernel firewall API.
@@ -139,6 +289,7 @@ async fn run_startup(
 pub struct LinuxSteps {
     config_path: std::path::PathBuf,
     tunnel: crate::tunnel::KernelTunnel,
+    outer: Option<ValidatedOuter>,
     next_hop: Option<std::net::Ipv4Addr>,
 }
 
@@ -148,6 +299,7 @@ impl LinuxSteps {
         Self {
             config_path: config_path.into(),
             tunnel: crate::tunnel::KernelTunnel::new("wg0"),
+            outer: None,
             next_hop: None,
         }
     }
@@ -158,13 +310,70 @@ impl LinuxSteps {
         self.next_hop
     }
 
+    /// The validated outer network interface name, saved by `validate_net`.
+    pub fn outer_iface(&self) -> Option<&str> {
+        self.outer.as_ref().map(|o| o.iface.as_str())
+    }
+
     async fn drop_all(&mut self) -> Result<(), String> {
         crate::firewall::apply_drop_all().map_err(|e| e.to_string())
     }
 
-    async fn read_config(&mut self) -> Result<String, String> {
-        std::fs::read_to_string(&self.config_path)
-            .map_err(|e| format!("read {}: {e}", self.config_path.display()))
+    async fn read_config(&mut self) -> Result<Zeroizing<String>, String> {
+        read_config(&self.config_path)
+    }
+
+    fn read_env(&mut self) -> Result<SidecarEnv, String> {
+        SidecarEnv::from_env().map_err(|e| e.to_string())
+    }
+
+    async fn validate_net(&mut self, _cfg: &WgConfig, env: &SidecarEnv) -> Result<(), String> {
+        let nl = crate::net::Nl::connect().map_err(|e| e.to_string())?;
+        let h = nl.handle();
+        let gw = crate::net::default_gateway_v4(h)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "no IPv4 default gateway".to_string())?;
+        let iface = match env.outer_iface.as_deref() {
+            Some(requested) => {
+                let idx = nl
+                    .require_link_index(requested)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if idx != gw.oif {
+                    return Err(
+                        "OUTER_IFACE does not match IPv4 default gateway interface".to_string()
+                    );
+                }
+                requested.to_string()
+            }
+            None => {
+                let name = nl
+                    .link_name_by_index(gw.oif)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "default gateway interface not found".to_string())?;
+                if name.is_empty() || name == "lo" || name == "wg0" {
+                    return Err("default gateway interface is invalid".to_string());
+                }
+                name
+            }
+        };
+        let addrs = crate::net::ipv4_addresses(h, gw.oif)
+            .await
+            .map_err(|e| e.to_string())?;
+        let &(src, prefix) = addrs
+            .iter()
+            .find(|&&(a, p)| crate::net::on_link(gw.addr, &[(a, p)]))
+            .or(addrs.first())
+            .ok_or_else(|| "no IPv4 address on outer interface".to_string())?;
+        self.outer = Some(ValidatedOuter {
+            gw,
+            iface,
+            src,
+            prefix,
+        });
+        Ok(())
     }
 
     async fn firewall(&mut self, cfg: &WgConfig) -> Result<(), String> {
@@ -175,44 +384,38 @@ impl LinuxSteps {
         self.tunnel.up(cfg).await.map_err(|e| e.to_string())
     }
 
+    async fn tunnel_down(&mut self) -> Result<(), String> {
+        self.tunnel.down().await.map_err(|e| e.to_string())
+    }
+
     async fn net_setup(&mut self, cfg: &WgConfig) -> Result<(), String> {
         use std::net::SocketAddr;
-        use std::path::Path;
 
+        let outer = self
+            .outer
+            .as_ref()
+            .ok_or_else(|| "outer network not validated".to_string())?;
         let nl = crate::net::Nl::connect().map_err(|e| e.to_string())?;
         let h = nl.handle();
-        // The gateway must be read before the default route is replaced.
-        let gw = crate::net::default_gateway_v4(h)
-            .await
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "no IPv4 default gateway".to_string())?;
         let SocketAddr::V4(endpoint) = cfg.peer.endpoint else {
             return Err("endpoint must be IPv4".to_string());
         };
-        let next_hop = crate::net::add_endpoint_route(h, *endpoint.ip(), &gw)
+        let next_hop = crate::net::add_endpoint_route(h, *endpoint.ip(), &outer.gw)
             .await
             .map_err(|e| e.to_string())?;
-        // Reply rule before set_default_route, so no reply from eth0 can
+        // Reply rule before set_default_route, so no reply from outer iface can
         // follow a wg0 default.
-        let eth0_addrs = crate::net::ipv4_addresses(h, gw.oif)
-            .await
-            .map_err(|e| e.to_string())?;
-        let &(src, prefix) = eth0_addrs
-            .iter()
-            .find(|&&(a, p)| crate::net::on_link(gw.addr, &[(a, p)]))
-            .or(eth0_addrs.first())
-            .ok_or_else(|| "no IPv4 address on eth0".to_string())?;
         crate::net::add_reply_rule(
             h,
-            src,
-            prefix,
-            &gw,
+            outer.src,
+            outer.prefix,
+            &outer.gw,
             crate::net::REPLY_TABLE,
             crate::net::REPLY_RULE_PRIORITY,
         )
         .await
         .map_err(|e| e.to_string())?;
-        crate::net::set_arp_base_reachable_ms(h, "eth0", crate::net::ARP_BASE_REACHABLE_MS)
+        crate::net::set_arp_base_reachable_ms(h, &outer.iface, crate::net::ARP_BASE_REACHABLE_MS)
             .await
             .map_err(|e| e.to_string())?;
         crate::net::add_addresses(h, "wg0", &cfg.interface.addresses)
@@ -233,15 +436,16 @@ mod tests {
     use super::*;
 
     const PRIV: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+    const PUB: &str = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=";
 
     fn config_text() -> String {
-        let pubk = format!("{}=", "A".repeat(43));
         [
             "[Interface]".to_string(),
             format!("PrivateKey = {PRIV}"),
             "Address = 10.0.0.2/32".to_string(),
+            "DNS = 10.0.0.10".to_string(),
             "[Peer]".to_string(),
-            format!("PublicKey = {pubk}"),
+            format!("PublicKey = {PUB}"),
             "Endpoint = 10.0.0.1:51820".to_string(),
             "AllowedIPs = 0.0.0.0/0".to_string(),
         ]
@@ -255,6 +459,7 @@ mod tests {
         calls: Vec<&'static str>,
         fail: Option<&'static str>,
         pub(super) text: String,
+        pub(super) env_pairs: Vec<(&'static str, &'static str)>,
     }
 
     impl Fake {
@@ -298,7 +503,15 @@ mod tests {
         assert!(res.is_ok(), "{res:?}");
         assert_eq!(
             steps.calls,
-            vec!["drop_all", "read", "firewall", "tunnel", "net"]
+            vec![
+                "drop_all",
+                "read",
+                "env",
+                "validate_net",
+                "firewall",
+                "tunnel",
+                "net",
+            ]
         );
         assert_eq!(
             logs,
@@ -306,6 +519,8 @@ mod tests {
                 "apply drop-all firewall",
                 "read config",
                 "parse config",
+                "validate environment",
+                "validate network",
                 "apply firewall",
                 "tunnel up",
                 "address, routes, reply rule, dns",
@@ -315,12 +530,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tunnel_failure_stops_before_net() {
+    async fn simulated_missing_wg_module_rolls_back_wg0_and_restores_drop_all() {
         let mut steps = Fake::failing("tunnel");
         let (res, logs) = run(&mut steps).await;
         assert_eq!(res.unwrap_err(), "tunnel failed");
-        assert_eq!(steps.calls, vec!["drop_all", "read", "firewall", "tunnel"]);
-        assert_eq!(logs.last().map(String::as_str), Some("tunnel failed"));
+        assert_eq!(
+            steps.calls,
+            vec![
+                "drop_all",
+                "read",
+                "env",
+                "validate_net",
+                "firewall",
+                "tunnel",
+                "tunnel_down",
+                "drop_all",
+            ]
+        );
+        assert!(!logs.iter().any(|l| l == "startup complete"));
+        assert!(logs.iter().any(|l| l.contains("rollback")));
+    }
+
+    #[tokio::test]
+    async fn partial_startup_net_failure_rolls_back_wg0_and_restores_drop_all() {
+        let mut steps = Fake::failing("net");
+        let (res, logs) = run(&mut steps).await;
+        assert_eq!(res.unwrap_err(), "net failed");
+        assert_eq!(
+            steps.calls,
+            vec![
+                "drop_all",
+                "read",
+                "env",
+                "validate_net",
+                "firewall",
+                "tunnel",
+                "net",
+                "tunnel_down",
+                "drop_all",
+            ]
+        );
+        assert!(logs.iter().any(|l| l.contains("rollback")));
         assert!(!logs.iter().any(|l| l == "startup complete"));
     }
 
@@ -340,6 +590,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_env_stops_before_firewall_and_keeps_drop_all() {
+        let mut steps = Fake {
+            env_pairs: vec![("RPC_ALLOW_CIDR", "not-a-cidr")],
+            ..Fake::good()
+        };
+        let (res, _logs) = run(&mut steps).await;
+        assert!(res.is_err());
+        assert_eq!(steps.calls, vec!["drop_all", "read", "env"]);
+    }
+
+    #[tokio::test]
+    async fn validate_net_failure_stops_before_firewall_and_keeps_drop_all() {
+        let mut steps = Fake::failing("validate_net");
+        let (res, _logs) = run(&mut steps).await;
+        assert_eq!(res.unwrap_err(), "validate_net failed");
+        assert_eq!(steps.calls, vec!["drop_all", "read", "env", "validate_net"]);
+    }
+
+    #[tokio::test]
     async fn unreadable_config_runs_drop_all_then_errors() {
         let mut steps = Fake::failing("read");
         let (res, _logs) = run(&mut steps).await;
@@ -354,5 +623,53 @@ mod tests {
         assert_eq!(res.unwrap_err(), "drop_all failed");
         assert_eq!(steps.calls, vec!["drop_all"]);
         assert_eq!(logs.last().map(String::as_str), Some("drop_all failed"));
+    }
+
+    fn tmp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("startup-test-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn read_config_accepts_regular_file() {
+        let dir = tmp_dir("regular");
+        let p = dir.join("wg0.conf");
+        std::fs::write(&p, config_text()).unwrap();
+        let text = read_config(&p).expect("regular config should read");
+        assert!(text.contains("[Interface]"));
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn read_config_rejects_symlink() {
+        let dir = tmp_dir("symlink");
+        let target = dir.join("real.conf");
+        let link = dir.join("wg0.conf");
+        std::fs::remove_file(&link).ok();
+        std::fs::write(&target, config_text()).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = read_config(&link).unwrap_err();
+        assert!(err.contains("regular file"), "{err}");
+        std::fs::remove_file(&link).ok();
+        std::fs::remove_file(&target).ok();
+    }
+
+    #[test]
+    fn read_config_rejects_oversized_file() {
+        let dir = tmp_dir("oversized");
+        let p = dir.join("wg0.conf");
+        let big = vec![b'a'; (MAX_CONFIG_BYTES as usize) + 1];
+        std::fs::write(&p, big).unwrap();
+        let err = read_config(&p).unwrap_err();
+        assert!(err.contains("limit"), "{err}");
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn read_config_rejects_directory() {
+        let dir = tmp_dir("dir");
+        let err = read_config(&dir).unwrap_err();
+        assert!(err.contains("regular file"), "{err}");
     }
 }

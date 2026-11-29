@@ -9,15 +9,16 @@ use wireguard_uapi::{DeviceInterface, WgSocket};
 
 use crate::config::WgConfig;
 use crate::net::{NetError, Nl};
-use crate::tunnel::TunnelError;
+use crate::tunnel::{HandshakeStatus, TunnelError};
 
 /// Maps the errno returned by a wireguard link-add request to a `TunnelError`.
-/// EOPNOTSUPP is what the kernel returns when no `wireguard` link kind is
-/// registered (module absent or not loadable); EAFNOSUPPORT is treated the
-/// same way.
+/// EOPNOTSUPP, EAFNOSUPPORT, and ENOENT are returned by kernels/containers when
+/// no `wireguard` link kind is registered (module absent or cannot be loaded).
 fn classify_link_add_errno(errno: i32) -> TunnelError {
     match errno {
-        libc::EOPNOTSUPP | libc::EAFNOSUPPORT => TunnelError::KernelWireGuardMissing,
+        libc::EOPNOTSUPP | libc::EAFNOSUPPORT | libc::ENOENT => {
+            TunnelError::KernelWireGuardMissing
+        }
         other => TunnelError::Netlink(format!(
             "link add wireguard failed: errno {other} ({})",
             std::io::Error::from_raw_os_error(other)
@@ -57,30 +58,12 @@ impl KernelTunnel {
     /// Applies the WireGuard device config (private key, single peer) over
     /// generic netlink. Only the WireGuard device is set; the link is neither
     /// deleted nor re-created, so routes and rules stay in place.
-    pub fn reapply(&self, cfg: &WgConfig) -> Result<(), TunnelError> {
-        let peer_pub = &cfg.peer.public_key.0;
-        let endpoint = cfg.peer.endpoint;
-        let allowed: Vec<AllowedIp> = cfg
-            .peer
-            .allowed_ips
-            .iter()
-            .map(|c| AllowedIp { ipaddr: &c.addr, cidr_mask: Some(c.prefix) })
-            .collect();
-        let mut peer = Peer::from_public_key(peer_pub)
-            .endpoint(&endpoint)
-            .allowed_ips(allowed);
-        if let Some(psk) = cfg.peer.preshared_key.as_ref() {
-            peer = peer.preshared_key(&psk.0);
-        }
-        if let Some(k) = cfg.peer.persistent_keepalive {
-            peer = peer.persistent_keepalive_interval(k);
-        }
-        let device = Device::from_ifname(self.ifname.as_str())
-            .flags(vec![WgDeviceF::ReplacePeers])
-            .private_key(&cfg.interface.private_key.0)
-            .peers(vec![peer]);
-        let mut wg = WgSocket::connect().map_err(wg_err)?;
-        wg.set_device(device).map_err(wg_err)
+    pub async fn reapply(&self, cfg: &WgConfig) -> Result<(), TunnelError> {
+        let ifname = self.ifname.clone();
+        let cfg = cfg.clone();
+        tokio::task::spawn_blocking(move || reapply_blocking(&ifname, &cfg))
+            .await
+            .map_err(|e| TunnelError::WireGuard(format!("wireguard task failed: {e}")))?
     }
 
     pub async fn up(&mut self, cfg: &WgConfig) -> Result<(), TunnelError> {
@@ -110,7 +93,7 @@ impl KernelTunnel {
                 .map_err(nl_err)?;
         }
 
-        self.reapply(cfg)?;
+        self.reapply(cfg).await?;
 
         h.link()
             .set(LinkUnspec::new_with_index(idx).up().build())
@@ -132,23 +115,77 @@ impl KernelTunnel {
         }
     }
 
-    pub async fn last_handshake(&self) -> Result<Option<SystemTime>, TunnelError> {
+    /// Returns whether the WireGuard interface exists and its latest handshake timestamp.
+    pub async fn handshake_status(&self) -> Result<HandshakeStatus, TunnelError> {
         let nl = Nl::connect().map_err(net_err)?;
         if nl.link_index(&self.ifname).await.map_err(net_err)?.is_none() {
-            return Ok(None);
+            return Ok(HandshakeStatus::Missing);
         }
-        let mut wg = WgSocket::connect().map_err(wg_err)?;
-        let dev = wg
-            .get_device(DeviceInterface::from_name(self.ifname.as_str()))
-            .map_err(wg_err)?;
-        let latest: Option<Duration> = dev
-            .peers
-            .iter()
-            .map(|p| p.last_handshake_time)
-            .filter(|d| !d.is_zero())
-            .max();
-        Ok(latest.map(|d| UNIX_EPOCH + d))
+        let ifname = self.ifname.clone();
+        let res = tokio::task::spawn_blocking(move || latest_handshake_blocking(&ifname))
+            .await
+            .map_err(|e| TunnelError::WireGuard(format!("wireguard task failed: {e}")))?;
+        match res {
+            Ok(Some(d)) => Ok(HandshakeStatus::At(UNIX_EPOCH + d)),
+            Ok(None) => Ok(HandshakeStatus::Never),
+            Err(e) => {
+                if nl.link_index(&self.ifname).await.map_err(net_err)?.is_none() {
+                    Ok(HandshakeStatus::Missing)
+                } else {
+                    Err(e)
+                }
+            }
+        }
     }
+
+    pub async fn last_handshake(&self) -> Result<Option<SystemTime>, TunnelError> {
+        match self.handshake_status().await? {
+            HandshakeStatus::Missing | HandshakeStatus::Never => Ok(None),
+            HandshakeStatus::At(t) => Ok(Some(t)),
+        }
+    }
+}
+
+fn reapply_blocking(ifname: &str, cfg: &WgConfig) -> Result<(), TunnelError> {
+    let peer_pub = &cfg.peer.public_key.0;
+    let endpoint = cfg.peer.endpoint;
+    let allowed: Vec<AllowedIp> = cfg
+        .peer
+        .allowed_ips
+        .iter()
+        .map(|c| AllowedIp {
+            ipaddr: &c.addr,
+            cidr_mask: Some(c.prefix),
+        })
+        .collect();
+    let mut peer = Peer::from_public_key(peer_pub)
+        .endpoint(&endpoint)
+        .allowed_ips(allowed);
+    if let Some(psk) = cfg.peer.preshared_key.as_ref() {
+        peer = peer.preshared_key(&psk.0);
+    }
+    if let Some(k) = cfg.peer.persistent_keepalive {
+        peer = peer.persistent_keepalive_interval(k);
+    }
+    let device = Device::from_ifname(ifname)
+        .flags(vec![WgDeviceF::ReplacePeers])
+        .private_key(&cfg.interface.private_key.0)
+        .peers(vec![peer]);
+    let mut wg = WgSocket::connect().map_err(wg_err)?;
+    wg.set_device(device).map_err(wg_err)
+}
+
+fn latest_handshake_blocking(ifname: &str) -> Result<Option<Duration>, TunnelError> {
+    let mut wg = WgSocket::connect().map_err(wg_err)?;
+    let dev = wg
+        .get_device(DeviceInterface::from_name(ifname))
+        .map_err(wg_err)?;
+    Ok(dev
+        .peers
+        .iter()
+        .map(|p| p.last_handshake_time)
+        .filter(|d| !d.is_zero())
+        .max())
 }
 
 #[cfg(test)]
@@ -167,6 +204,14 @@ mod tests {
     fn eafnosupport_means_kernel_wireguard_missing() {
         assert!(matches!(
             classify_link_add_errno(libc::EAFNOSUPPORT),
+            TunnelError::KernelWireGuardMissing
+        ));
+    }
+
+    #[test]
+    fn enoent_means_kernel_wireguard_missing() {
+        assert!(matches!(
+            classify_link_add_errno(libc::ENOENT),
             TunnelError::KernelWireGuardMissing
         ));
     }

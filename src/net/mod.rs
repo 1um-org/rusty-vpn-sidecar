@@ -39,6 +39,8 @@ pub enum NetError {
     NoInterface(String),
     /// The resolver list had no IPv4 entry.
     NoIpv4Dns,
+    /// An IPv4 prefix length was outside 1..=32.
+    InvalidPrefix(u8),
 }
 
 impl fmt::Display for NetError {
@@ -47,6 +49,7 @@ impl fmt::Display for NetError {
             NetError::Netlink { op, msg } => write!(f, "{op}: {msg}"),
             NetError::NoInterface(name) => write!(f, "interface {name} not found"),
             NetError::NoIpv4Dns => write!(f, "no IPv4 DNS server given"),
+            NetError::InvalidPrefix(p) => write!(f, "invalid IPv4 prefix length {p}: must be 1..=32"),
         }
     }
 }
@@ -380,6 +383,13 @@ pub const REPLY_RULE_PRIORITY: u32 = 100;
 ///
 /// `prefix` is the prefix length of `src` on eth0. Idempotent: routes are
 /// replaced, and EEXIST on the rule counts as success.
+fn validate_prefix_v4(prefix: u8) -> Result<(), NetError> {
+    if !(1..=32).contains(&prefix) {
+        return Err(NetError::InvalidPrefix(prefix));
+    }
+    Ok(())
+}
+
 pub async fn add_reply_rule(
     h: &Handle,
     src: Ipv4Addr,
@@ -388,6 +398,8 @@ pub async fn add_reply_rule(
     table: u32,
     priority: u32,
 ) -> Result<(), NetError> {
+    validate_prefix_v4(prefix)?;
+
     let subnet = RouteMessageBuilder::<Ipv4Addr>::new()
         .destination_prefix(network_v4(src, prefix), prefix)
         .output_interface(gw.oif)
@@ -442,11 +454,29 @@ pub fn write_resolver(path: &Path, dns: &[IpAddr]) -> std::io::Result<()> {
             NetError::NoIpv4Dns.to_string(),
         ));
     }
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(path)?;
-    f.write_all(body.as_bytes())
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "resolver path must be a regular file",
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = opts.open(path)?;
+    if !f.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "resolver path must be a regular file",
+        ));
+    }
+    f.write_all(body.as_bytes())?;
+    f.sync_all()
 }
 
 /// The IPv4 addresses (with prefix length) on an interface index.
@@ -638,6 +668,41 @@ mod tests {
         std::fs::remove_file(&p).ok();
         assert!(write_resolver(&p, &[IpAddr::V4(Ipv4Addr::LOCALHOST)]).is_err());
         assert!(!p.exists());
+    }
+
+    #[test]
+    fn write_resolver_rejects_symlink_and_leaves_target_untouched() {
+        let dir = std::env::temp_dir().join(format!("net-test-{}-symlink", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.conf");
+        let link = dir.join("resolv.conf");
+        std::fs::remove_file(&link).ok();
+        std::fs::write(&target, "untouched\n").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let err = write_resolver(&link, &[IpAddr::V4("10.232.0.10".parse().unwrap())]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched\n");
+
+        std::fs::remove_file(&link).ok();
+        std::fs::remove_file(&target).ok();
+    }
+
+    #[test]
+    fn write_resolver_rejects_directory() {
+        let dir = std::env::temp_dir().join(format!("net-test-{}-dir", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = write_resolver(&dir, &[IpAddr::V4("10.232.0.10".parse().unwrap())]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn validate_prefix_v4_accepts_1_to_32_and_rejects_0_or_33() {
+        assert!(validate_prefix_v4(1).is_ok());
+        assert!(validate_prefix_v4(24).is_ok());
+        assert!(validate_prefix_v4(32).is_ok());
+        assert!(matches!(validate_prefix_v4(0), Err(NetError::InvalidPrefix(0))));
+        assert!(matches!(validate_prefix_v4(33), Err(NetError::InvalidPrefix(33))));
     }
 
     #[test]

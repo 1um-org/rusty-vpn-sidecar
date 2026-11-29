@@ -2,18 +2,19 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 
 use base64::engine::general_purpose::STANDARD;
-use base64::Engine as _;
+use base64::{DecodeSliceError, Engine as _};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-/// A 32-byte WireGuard key. Debug never prints the bytes.
-#[derive(Clone, PartialEq, Eq)]
+/// A 32-byte WireGuard key. Debug never prints the bytes and memory is zeroized on drop.
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct Key(pub [u8; 32]);
 
 impl fmt::Debug for Key {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Key(..)")
+        f.write_str("Key(\"[REDACTED]\")")
     }
 }
 
@@ -23,27 +24,87 @@ pub struct IpCidr {
     pub prefix: u8,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct Interface {
     pub private_key: Key,
+    #[zeroize(skip)]
     pub addresses: Vec<IpCidr>,
+    #[zeroize(skip)]
     pub dns: Vec<IpAddr>,
+    #[zeroize(skip)]
     pub mtu: Option<u16>,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+impl fmt::Debug for Interface {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Interface")
+            .field("private_key", &"[REDACTED]")
+            .field("addresses", &self.addresses)
+            .field("dns", &self.dns)
+            .field("mtu", &self.mtu)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct Peer {
     pub public_key: Key,
     pub preshared_key: Option<Key>,
+    #[zeroize(skip)]
     pub endpoint: SocketAddr,
+    #[zeroize(skip)]
     pub allowed_ips: Vec<IpCidr>,
+    #[zeroize(skip)]
     pub persistent_keepalive: Option<u16>,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+impl fmt::Debug for Peer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Peer")
+            .field("public_key", &self.public_key)
+            .field(
+                "preshared_key",
+                &self.preshared_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("endpoint", &self.endpoint)
+            .field("allowed_ips", &self.allowed_ips)
+            .field("persistent_keepalive", &self.persistent_keepalive)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct WgConfig {
     pub interface: Interface,
     pub peer: Peer,
+}
+
+impl fmt::Debug for WgConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WgConfig")
+            .field("interface", &self.interface)
+            .field("peer", &self.peer)
+            .finish()
+    }
+}
+
+impl WgConfig {
+    /// Validates all semantic invariants of a WireGuard configuration.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        validate_non_zero_key(0, "PrivateKey", &self.interface.private_key)?;
+        validate_addresses(0, &self.interface.addresses)?;
+        validate_dns(0, &self.interface.dns)?;
+        if let Some(mtu) = self.interface.mtu {
+            validate_mtu(0, mtu)?;
+        }
+        validate_non_zero_key(0, "PublicKey", &self.peer.public_key)?;
+        if let Some(psk) = &self.peer.preshared_key {
+            validate_non_zero_key(0, "PresharedKey", psk)?;
+        }
+        validate_endpoint(0, self.peer.endpoint)?;
+        validate_allowed_ips(0, &self.peer.allowed_ips)?;
+        Ok(())
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -159,6 +220,7 @@ pub fn parse(text: &str) -> Result<WgConfig, ConfigError> {
                         for item in items {
                             out.push(parse_cidr(line_no, "Address", item)?);
                         }
+                        validate_addresses(line_no, &out)?;
                         iface.addresses = Some(out);
                     }
                     "dns" => {
@@ -166,16 +228,22 @@ pub fn parse(text: &str) -> Result<WgConfig, ConfigError> {
                         let mut out = Vec::with_capacity(items.len());
                         for item in items {
                             let ip = item.parse::<IpAddr>().map_err(|_| {
-                                err(line_no, format!("DNS entry '{item}' is not an IP address"))
+                                err(line_no, "DNS entry is not a valid IP address")
                             })?;
                             out.push(ip);
                         }
+                        validate_dns(line_no, &out)?;
                         iface.dns = Some(out);
                     }
                     "mtu" => {
-                        iface.mtu = Some(value.parse::<u16>().map_err(|_| {
-                            err(line_no, format!("MTU '{value}' is not a number 0..=65535"))
-                        })?)
+                        let mtu = if value.bytes().all(|b| b.is_ascii_digit()) {
+                            value.parse::<u16>().ok()
+                        } else {
+                            None
+                        }
+                        .ok_or_else(|| err(line_no, "MTU must be an integer 1280..=9000"))?;
+                        validate_mtu(line_no, mtu)?;
+                        iface.mtu = Some(mtu);
                     }
                     _ => return Err(err(line_no, format!("unknown key {key} in [Interface]"))),
                 }
@@ -194,21 +262,25 @@ pub fn parse(text: &str) -> Result<WgConfig, ConfigError> {
                         for item in items {
                             out.push(parse_cidr(line_no, "AllowedIPs", item)?);
                         }
+                        validate_allowed_ips(line_no, &out)?;
                         p.allowed_ips = Some(out);
                     }
                     "persistentkeepalive" => {
                         p.persistent_keepalive = if value.eq_ignore_ascii_case("off") {
                             None
                         } else {
-                            match value.parse::<u16>() {
-                                Ok(0) => None,
-                                Ok(n) => Some(n),
-                                Err(_) => {
+                            let parsed = if value.bytes().all(|b| b.is_ascii_digit()) {
+                                value.parse::<u16>().ok()
+                            } else {
+                                None
+                            };
+                            match parsed {
+                                Some(0) => None,
+                                Some(n) => Some(n),
+                                None => {
                                     return Err(err(
                                         line_no,
-                                        format!(
-                                            "PersistentKeepalive '{value}' must be 0..=65535 or off"
-                                        ),
+                                        "PersistentKeepalive must be 0..=65535 or off",
                                     ))
                                 }
                             }
@@ -233,7 +305,9 @@ pub fn parse(text: &str) -> Result<WgConfig, ConfigError> {
         addresses: iface
             .addresses
             .ok_or_else(|| missing("Interface", iface.header_line, "Address"))?,
-        dns: iface.dns.unwrap_or_default(),
+        dns: iface
+            .dns
+            .ok_or_else(|| missing("Interface", iface.header_line, "DNS"))?,
         mtu: iface.mtu,
     };
     let peer = Peer {
@@ -260,14 +334,97 @@ fn strip_comment(line: &str) -> &str {
     }
 }
 
+fn validate_non_zero_key(line: usize, name: &str, key: &Key) -> Result<(), ConfigError> {
+    if key.0 == [0u8; 32] {
+        return Err(err(line, format!("{name} must not be all zeros")));
+    }
+    Ok(())
+}
+
+fn validate_addresses(line: usize, addrs: &[IpCidr]) -> Result<(), ConfigError> {
+    let mut has_v4 = false;
+    for c in addrs {
+        if let IpAddr::V4(v4) = c.addr {
+            has_v4 = true;
+            if v4.is_unspecified() || !(1..=32).contains(&c.prefix) {
+                return Err(err(
+                    line,
+                    "Address IPv4 CIDR must have a non-unspecified address and prefix 1..=32",
+                ));
+            }
+        }
+    }
+    if !has_v4 {
+        return Err(err(line, "Address must contain at least one IPv4 address"));
+    }
+    Ok(())
+}
+
+fn validate_dns(line: usize, dns: &[IpAddr]) -> Result<(), ConfigError> {
+    let mut has_v4 = false;
+    for ip in dns {
+        if let IpAddr::V4(v4) = ip {
+            has_v4 = true;
+            if v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast() {
+                return Err(err(line, "DNS entry has a disallowed IPv4 address"));
+            }
+        }
+    }
+    if !has_v4 {
+        return Err(err(line, "DNS must contain at least one IPv4 address"));
+    }
+    Ok(())
+}
+
+fn validate_mtu(line: usize, mtu: u16) -> Result<(), ConfigError> {
+    if !(1280..=9000).contains(&mtu) {
+        return Err(err(line, "MTU must be 1280..=9000"));
+    }
+    Ok(())
+}
+
+fn validate_endpoint(line: usize, endpoint: SocketAddr) -> Result<(), ConfigError> {
+    let SocketAddr::V4(v4) = endpoint else {
+        return Err(err(line, "Endpoint must be an IPv4 ip:port"));
+    };
+    if v4.port() == 0 {
+        return Err(err(line, "Endpoint port must not be 0"));
+    }
+    let ip = *v4.ip();
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ip.is_broadcast() {
+        return Err(err(line, "Endpoint IPv4 address is disallowed"));
+    }
+    Ok(())
+}
+
+fn validate_allowed_ips(line: usize, allowed_ips: &[IpCidr]) -> Result<(), ConfigError> {
+    if !allowed_ips.iter().any(|c| c.addr.is_ipv4()) {
+        return Err(err(
+            line,
+            "AllowedIPs must contain at least one IPv4 CIDR",
+        ));
+    }
+    Ok(())
+}
+
 fn parse_key(line: usize, name: &str, value: &str) -> Result<Key, ConfigError> {
-    let bytes = STANDARD
-        .decode(value)
-        .map_err(|_| err(line, format!("{name} is not valid base64")))?;
-    let arr: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| err(line, format!("{name} must decode to exactly 32 bytes")))?;
-    Ok(Key(arr))
+    let mut buf = Zeroizing::new([0u8; 48]);
+    let n = match STANDARD.decode_slice(value, &mut *buf) {
+        Ok(n) => n,
+        Err(DecodeSliceError::OutputSliceTooSmall) => {
+            return Err(err(line, format!("{name} must decode to exactly 32 bytes")));
+        }
+        Err(DecodeSliceError::DecodeError(_)) => {
+            return Err(err(line, format!("{name} is not valid base64")));
+        }
+    };
+    if n != 32 {
+        return Err(err(line, format!("{name} must decode to exactly 32 bytes")));
+    }
+    let mut key = Key([0u8; 32]);
+    key.0.copy_from_slice(&buf[..32]);
+    validate_non_zero_key(line, name, &key)?;
+    Ok(key)
 }
 
 fn split_list<'a>(line: usize, name: &str, value: &'a str) -> Result<Vec<&'a str>, ConfigError> {
@@ -279,7 +436,7 @@ fn split_list<'a>(line: usize, name: &str, value: &'a str) -> Result<Vec<&'a str
 }
 
 fn parse_cidr(line: usize, name: &str, item: &str) -> Result<IpCidr, ConfigError> {
-    let bad = || err(line, format!("invalid CIDR '{item}' in {name}"));
+    let bad = || err(line, format!("invalid CIDR in {name}"));
     let (addr_s, prefix_s) = match item.split_once('/') {
         Some((a, p)) => (a, Some(p)),
         None => (item, None),
@@ -288,31 +445,40 @@ fn parse_cidr(line: usize, name: &str, item: &str) -> Result<IpCidr, ConfigError
     let max: u8 = if addr.is_ipv4() { 32 } else { 128 };
     let prefix = match prefix_s {
         None => max,
-        Some(p) => p.parse::<u8>().ok().filter(|&n| n <= max).ok_or_else(bad)?,
+        Some(p) => p
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| p.parse::<u8>().ok())
+            .flatten()
+            .filter(|&n| n <= max)
+            .ok_or_else(bad)?,
     };
     Ok(IpCidr { addr, prefix })
 }
 
 fn parse_endpoint(line: usize, value: &str) -> Result<SocketAddr, ConfigError> {
     if value.starts_with('[') {
-        return value.parse::<SocketAddr>().map_err(|_| {
-            err(line, format!("Endpoint '{value}' must be [ipv6]:port with a valid port"))
-        });
+        return Err(err(line, "Endpoint must be an IPv4 ip:port"));
     }
     let (host, port) = value
         .rsplit_once(':')
         .ok_or_else(|| err(line, "Endpoint must be ip:port"))?;
     if host.contains(':') {
-        return Err(err(line, "IPv6 Endpoint must be written as [ipv6]:port"));
+        return Err(err(line, "Endpoint must be an IPv4 ip:port"));
     }
-    let ip: IpAddr = host.parse().map_err(|_| {
+    let ip: Ipv4Addr = host.parse().map_err(|_| {
         err(
             line,
             "Endpoint must be an IP address, not a hostname: no DNS lookup is done outside the tunnel",
         )
     })?;
     let port: u16 = port
-        .parse()
-        .map_err(|_| err(line, format!("Endpoint port '{port}' is not a valid port")))?;
-    Ok(SocketAddr::new(ip, port))
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| port.parse().ok())
+        .flatten()
+        .ok_or_else(|| err(line, "Endpoint port is not a valid port"))?;
+    let sa = SocketAddr::V4(SocketAddrV4::new(ip, port));
+    validate_endpoint(line, sa)?;
+    Ok(sa)
 }

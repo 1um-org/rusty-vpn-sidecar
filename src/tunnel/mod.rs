@@ -1,9 +1,21 @@
 //! Kernel WireGuard tunnel lifecycle.
 
 use std::fmt;
+use std::time::SystemTime;
 
 pub mod kernel;
 pub use kernel::KernelTunnel;
+
+/// Current status of a WireGuard interface and its latest peer handshake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandshakeStatus {
+    /// The WireGuard link does not exist.
+    Missing,
+    /// The WireGuard link exists, but no handshake has completed yet.
+    Never,
+    /// Most recent handshake timestamp reported by the kernel.
+    At(SystemTime),
+}
 
 #[derive(Debug)]
 pub enum TunnelError {

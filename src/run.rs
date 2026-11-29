@@ -1,60 +1,217 @@
 //! Steady-state loop after startup. Every few seconds it checks the WireGuard
-//! handshake: while the tunnel is fresh it refreshes the endpoint next hop's
-//! neighbour entry on eth0 as NUD_REACHABLE (confirmed, so no ARP probe is
-//! sent, yet a gratuitous ARP with a new MAC can still update it), and when the
-//! handshake goes stale it re-applies the WireGuard device config. This loop only ever
-//! touches the WireGuard device and the neighbour entry; it never changes the
-//! kill-switch rules, deletes wg0 or deletes routes. The reply rule and its
-//! table do not depend on wg0, so they are left as startup set them. Errors are
-//! logged, never fatal.
+//! handshake and refreshes the endpoint next hop's neighbour entry on the
+//! outer interface as NUD_REACHABLE (even during tunnel outages so ARP does
+//! not expire). When the handshake goes stale (measured by both wall clock and
+//! monotonic progression), it re-applies the WireGuard device config. If `wg0`
+//! disappears, it attempts to recreate `wg0`, its addresses, and the default
+//! route; if recreation fails, it atomically re-applies `drop_all` and exits
+//! with an error.
 
+#[cfg(target_os = "linux")]
 use std::net::Ipv4Addr;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
+#[cfg(any(target_os = "linux", test))]
+use std::time::{Instant, SystemTime};
 
+#[cfg(any(target_os = "linux", test))]
 use crate::health::MAX_HANDSHAKE_AGE;
+#[cfg(any(target_os = "linux", test))]
+use crate::tunnel::HandshakeStatus;
 
 /// How often the loop checks the handshake.
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
-/// How long a stale handshake is tolerated before the device config is re-applied.
+/// How long to wait before re-applying config when no handshake has succeeded
+/// yet since startup or `wg0` recreation.
+pub const INITIAL_RECONNECT_AFTER: Duration = Duration::from_secs(15);
+
+/// How long a stale handshake is tolerated after at least one handshake succeeded.
 pub const RECONNECT_AFTER: Duration = Duration::from_secs(180);
 
-/// What the loop does on one tick.
+/// What the loop does for the tunnel on one tick.
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Action {
+enum TunnelAction {
     Nothing,
-    Refresh,
     Reestablish,
+    Recreate,
 }
 
-/// Decides the action for one tick. `since_last_reset` is the time since the
-/// last re-establish (or since the loop started).
-fn decide(
-    last_handshake: Option<SystemTime>,
-    now: SystemTime,
-    since_last_reset: Duration,
-) -> Action {
-    if crate::health::is_fresh(last_handshake, now, MAX_HANDSHAKE_AGE) {
-        Action::Refresh
-    } else if since_last_reset >= RECONNECT_AFTER {
-        Action::Reestablish
-    } else {
-        Action::Nothing
+/// Complete decision for one tick.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TickPlan {
+    tunnel: TunnelAction,
+    refresh_neighbour: bool,
+}
+
+/// Tracks both wall-clock and monotonic handshake progress to avoid NTP clock
+/// jump stalls and to enable fast initial reconnects.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone)]
+struct Watchdog {
+    seen_handshake: bool,
+    last_seen_sys: Option<SystemTime>,
+    last_progress_at: Option<Instant>,
+    last_reset: Instant,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Watchdog {
+    fn new(now: Instant) -> Self {
+        Self {
+            seen_handshake: false,
+            last_seen_sys: None,
+            last_progress_at: None,
+            last_reset: now,
+        }
+    }
+
+    fn mark_recreated(&mut self, now: Instant) {
+        self.seen_handshake = false;
+        self.last_seen_sys = None;
+        self.last_progress_at = None;
+        self.last_reset = now;
+    }
+
+    fn reconnect_threshold(&self) -> Duration {
+        if self.seen_handshake {
+            RECONNECT_AFTER
+        } else {
+            INITIAL_RECONNECT_AFTER
+        }
+    }
+
+    fn plan(
+        &mut self,
+        status: HandshakeStatus,
+        now_sys: SystemTime,
+        now_mono: Instant,
+    ) -> TickPlan {
+        let tunnel = match status {
+            HandshakeStatus::Missing => TunnelAction::Recreate,
+            HandshakeStatus::Never => {
+                if now_mono.saturating_duration_since(self.last_reset) >= self.reconnect_threshold()
+                {
+                    self.last_reset = now_mono;
+                    TunnelAction::Reestablish
+                } else {
+                    TunnelAction::Nothing
+                }
+            }
+            HandshakeStatus::At(hs_sys) => {
+                let sys_fresh =
+                    crate::health::is_fresh(Some(hs_sys), now_sys, MAX_HANDSHAKE_AGE);
+                if sys_fresh && self.last_seen_sys != Some(hs_sys) {
+                    self.seen_handshake = true;
+                    self.last_seen_sys = Some(hs_sys);
+                    let initial_age = now_sys.duration_since(hs_sys).unwrap_or(Duration::ZERO);
+                    self.last_progress_at =
+                        Some(now_mono.checked_sub(initial_age).unwrap_or(now_mono));
+                }
+                let mono_fresh = self.last_progress_at.is_some_and(|p| {
+                    now_mono.saturating_duration_since(p) <= MAX_HANDSHAKE_AGE
+                });
+                if sys_fresh && mono_fresh {
+                    TunnelAction::Nothing
+                } else if now_mono.saturating_duration_since(self.last_reset)
+                    >= self.reconnect_threshold()
+                {
+                    self.last_reset = now_mono;
+                    TunnelAction::Reestablish
+                } else {
+                    TunnelAction::Nothing
+                }
+            }
+        };
+        TickPlan {
+            tunnel,
+            refresh_neighbour: true,
+        }
     }
 }
 
-/// Refreshes the next hop's neighbour entry on eth0 using an open netlink handle.
+/// Refreshes the next hop's neighbour entry on `outer_iface` using an open netlink handle.
 #[cfg(target_os = "linux")]
-async fn refresh_next_hop(nl: &crate::net::Nl, next_hop: Ipv4Addr) -> Result<bool, String> {
-    crate::net::refresh_neighbour(nl.handle(), "eth0", next_hop)
+async fn refresh_next_hop(
+    nl: &crate::net::Nl,
+    outer_iface: &str,
+    next_hop: Ipv4Addr,
+) -> Result<bool, String> {
+    crate::net::refresh_neighbour(nl.handle(), outer_iface, next_hop)
         .await
         .map_err(|e| e.to_string())
 }
 
-/// Runs the loop until the process exits. `log` receives one line per event.
 #[cfg(target_os = "linux")]
-pub async fn run(cfg: &crate::config::WgConfig, next_hop: Ipv4Addr, log: &mut dyn FnMut(&str)) {
-    let tunnel = crate::tunnel::KernelTunnel::new("wg0");
+fn ensure_nl(nl: &mut Option<crate::net::Nl>) -> Result<&crate::net::Nl, String> {
+    if !nl.as_ref().is_some_and(|n| n.is_alive()) {
+        *nl = None;
+        let conn = crate::net::Nl::connect().map_err(|e| e.to_string())?;
+        *nl = Some(conn);
+    }
+    Ok(nl.as_ref().expect("netlink handle just initialized"))
+}
+
+#[cfg(target_os = "linux")]
+async fn do_refresh(
+    nl: &mut Option<crate::net::Nl>,
+    outer_iface: &str,
+    next_hop: Ipv4Addr,
+    refreshed_once: &mut bool,
+    log: &mut dyn FnMut(&str),
+) {
+    let res = match ensure_nl(nl) {
+        Ok(conn) => refresh_next_hop(conn, outer_iface, next_hop).await,
+        Err(e) => Err(e),
+    };
+    match res {
+        Ok(true) => {
+            if !*refreshed_once {
+                *refreshed_once = true;
+                log(&format!(
+                    "refreshed endpoint next hop {next_hop} on {outer_iface} (REACHABLE)"
+                ));
+            }
+        }
+        // No usable neighbour entry this tick; try again on the next one.
+        Ok(false) => {}
+        Err(e) => {
+            *nl = None;
+            log(&format!("refresh next hop failed: {e}"));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn recreate_tunnel(
+    tunnel: &mut crate::tunnel::KernelTunnel,
+    cfg: &crate::config::WgConfig,
+    nl: &mut Option<crate::net::Nl>,
+) -> Result<(), String> {
+    tunnel.up(cfg).await.map_err(|e| e.to_string())?;
+    let conn = ensure_nl(nl)?;
+    let h = conn.handle();
+    if let Err(e) = crate::net::add_addresses(h, "wg0", &cfg.interface.addresses).await {
+        *nl = None;
+        return Err(e.to_string());
+    }
+    if let Err(e) = crate::net::set_default_route(h, "wg0").await {
+        *nl = None;
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
+/// Runs the watchdog loop until recreation fails closed or the task is cancelled.
+#[cfg(target_os = "linux")]
+pub async fn run(
+    cfg: &crate::config::WgConfig,
+    next_hop: Ipv4Addr,
+    outer_iface: &str,
+    log: &mut dyn FnMut(&str),
+) -> Result<(), String> {
+    let mut tunnel = crate::tunnel::KernelTunnel::new("wg0");
     let mut nl = match crate::net::Nl::connect() {
         Ok(nl) => Some(nl),
         Err(e) => {
@@ -63,61 +220,47 @@ pub async fn run(cfg: &crate::config::WgConfig, next_hop: Ipv4Addr, log: &mut dy
         }
     };
     let mut refreshed_once = false;
-    let mut last_reset = std::time::Instant::now();
+    let mut watchdog = Watchdog::new(Instant::now());
     let mut ticker = tokio::time::interval(CHECK_INTERVAL);
 
     loop {
         ticker.tick().await;
 
-        let last = match tunnel.last_handshake().await {
-            Ok(t) => t,
+        let status = match tunnel.handshake_status().await {
+            Ok(s) => s,
             Err(e) => {
                 log(&format!("handshake check failed: {e}"));
+                do_refresh(&mut nl, outer_iface, next_hop, &mut refreshed_once, log).await;
                 continue;
             }
         };
 
-        match decide(last, SystemTime::now(), last_reset.elapsed()) {
-            Action::Nothing => {}
-            Action::Refresh => {
-                let conn = match nl.as_ref().filter(|n| n.is_alive()) {
-                    Some(n) => Ok(n),
-                    None => match crate::net::Nl::connect() {
-                        Ok(n) => Ok(&*nl.insert(n)),
-                        Err(e) => {
-                            nl = None;
-                            Err(e.to_string())
-                        }
-                    },
-                };
-                let res = match conn {
-                    Ok(n) => refresh_next_hop(n, next_hop).await,
-                    Err(e) => Err(e),
-                };
-                match res {
-                    Ok(true) => {
-                        if !refreshed_once {
-                            refreshed_once = true;
-                            log(&format!(
-                                "refreshed endpoint next hop {next_hop} (REACHABLE)"
-                            ));
-                        }
-                    }
-                    // No usable neighbour entry this tick; try again on the next one.
-                    Ok(false) => {}
-                    Err(e) => {
-                        nl = None;
-                        log(&format!("refresh next hop failed: {e}"));
-                    }
-                }
-            }
-            Action::Reestablish => {
+        let plan = watchdog.plan(status, SystemTime::now(), Instant::now());
+        match plan.tunnel {
+            TunnelAction::Nothing => {}
+            TunnelAction::Reestablish => {
                 log("handshake stale, re-establishing tunnel");
-                if let Err(e) = tunnel.reapply(cfg) {
+                if let Err(e) = tunnel.reapply(cfg).await {
                     log(&format!("re-establish failed: {e}"));
                 }
-                last_reset = std::time::Instant::now();
             }
+            TunnelAction::Recreate => {
+                log("wg0 missing, recreating tunnel");
+                if let Err(e) = recreate_tunnel(&mut tunnel, cfg, &mut nl).await {
+                    log(&format!("wg0 recreation failed: {e}"));
+                    let _ = tunnel.down().await;
+                    if let Err(fe) = crate::firewall::apply_drop_all() {
+                        log(&format!("drop-all fallback failed: {fe}"));
+                    }
+                    return Err(format!("wg0 recreation failed: {e}"));
+                }
+                watchdog.mark_recreated(Instant::now());
+                log("wg0 recreated");
+            }
+        }
+
+        if plan.refresh_neighbour {
+            do_refresh(&mut nl, outer_iface, next_hop, &mut refreshed_once, log).await;
         }
     }
 }
@@ -125,34 +268,214 @@ pub async fn run(cfg: &crate::config::WgConfig, next_hop: Ipv4Addr, log: &mut dy
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::health::MAX_HANDSHAKE_AGE;
 
-    fn now() -> SystemTime {
-        SystemTime::now()
+    #[test]
+    fn initial_never_handshake_triggers_fast_reconnect_at_15s() {
+        let m0 = Instant::now();
+        let s0 = SystemTime::now();
+        let mut wd = Watchdog::new(m0);
+
+        let before = wd.plan(
+            HandshakeStatus::Never,
+            s0 + Duration::from_secs(10),
+            m0 + Duration::from_secs(10),
+        );
+        assert_eq!(before.tunnel, TunnelAction::Nothing);
+        assert!(before.refresh_neighbour);
+
+        let at_limit = wd.plan(
+            HandshakeStatus::Never,
+            s0 + INITIAL_RECONNECT_AFTER,
+            m0 + INITIAL_RECONNECT_AFTER,
+        );
+        assert_eq!(at_limit.tunnel, TunnelAction::Reestablish);
+        assert!(at_limit.refresh_neighbour);
+
+        // Still no handshake after initial re-establish: waits another 15s, not 180s.
+        let right_after = wd.plan(
+            HandshakeStatus::Never,
+            s0 + INITIAL_RECONNECT_AFTER + Duration::from_secs(5),
+            m0 + INITIAL_RECONNECT_AFTER + Duration::from_secs(5),
+        );
+        assert_eq!(right_after.tunnel, TunnelAction::Nothing);
+
+        let second = wd.plan(
+            HandshakeStatus::Never,
+            s0 + INITIAL_RECONNECT_AFTER * 2,
+            m0 + INITIAL_RECONNECT_AFTER * 2,
+        );
+        assert_eq!(second.tunnel, TunnelAction::Reestablish);
     }
 
     #[test]
-    fn fresh_handshake_refreshes_every_tick() {
-        let n = now();
-        let last = Some(n - Duration::from_secs(10));
-        assert_eq!(decide(last, n, Duration::ZERO), Action::Refresh);
-        assert_eq!(decide(last, n, RECONNECT_AFTER), Action::Refresh);
+    fn post_handshake_stale_waits_180s_before_reestablish() {
+        let m0 = Instant::now();
+        let s0 = SystemTime::now();
+        let mut wd = Watchdog::new(m0);
+
+        let hs = s0 + Duration::from_secs(5);
+        let healthy = wd.plan(HandshakeStatus::At(hs), hs, m0 + Duration::from_secs(5));
+        assert_eq!(healthy.tunnel, TunnelAction::Nothing);
+        assert!(healthy.refresh_neighbour);
+
+        // Stale at +186s relative to handshake, but < 180s since reset?Wait: m0 + 186s >= 180s!
+        // Check 179s since m0 with handshake expired (say handshake was at s0 - 10s?):
+        let mut wd2 = Watchdog::new(m0);
+        let old_hs = s0;
+        assert_eq!(
+            wd2.plan(
+                HandshakeStatus::At(old_hs),
+                s0 + Duration::from_secs(10),
+                m0 + Duration::from_secs(10),
+            )
+            .tunnel,
+            TunnelAction::Nothing
+        );
+        // At m0 + 179s (wall clock s0 + 190s -> stale), still < 180s since m0 reset.
+        let wait = wd2.plan(
+            HandshakeStatus::At(old_hs),
+            s0 + Duration::from_secs(190),
+            m0 + Duration::from_secs(179),
+        );
+        assert_eq!(wait.tunnel, TunnelAction::Nothing);
+        assert!(wait.refresh_neighbour);
+
+        // At m0 + 180s, triggers Reestablish.
+        let reest = wd2.plan(
+            HandshakeStatus::At(old_hs),
+            s0 + Duration::from_secs(191),
+            m0 + RECONNECT_AFTER,
+        );
+        assert_eq!(reest.tunnel, TunnelAction::Reestablish);
+        assert!(reest.refresh_neighbour);
     }
 
     #[test]
-    fn stale_after_reset_interval_reestablishes() {
-        let n = now();
-        let last = Some(n - MAX_HANDSHAKE_AGE - Duration::from_secs(1));
-        assert_eq!(decide(last, n, RECONNECT_AFTER), Action::Reestablish);
-        assert_eq!(decide(None, n, RECONNECT_AFTER), Action::Reestablish);
+    fn backward_clock_skew_beyond_5s_is_not_healthy_and_recovers() {
+        let m0 = Instant::now();
+        let s0 = SystemTime::now();
+        let mut wd = Watchdog::new(m0);
+
+        // Handshake completes at s0 + 10s.
+        let hs = s0 + Duration::from_secs(10);
+        assert_eq!(
+            wd.plan(HandshakeStatus::At(hs), hs, m0 + Duration::from_secs(10))
+                .tunnel,
+            TunnelAction::Nothing
+        );
+
+        // Wall clock steps backward 30s (`now_sys = s0 - 20s`, `hs > now_sys + 5s`).
+        // Before 180s: wait (still refreshes neighbour).
+        let skewed_early = wd.plan(
+            HandshakeStatus::At(hs),
+            s0 - Duration::from_secs(20),
+            m0 + Duration::from_secs(60),
+        );
+        assert_eq!(skewed_early.tunnel, TunnelAction::Nothing);
+        assert!(skewed_early.refresh_neighbour);
+
+        // At 180s monotonic: triggers Reestablish despite hs > now_sys.
+        let skewed_reest = wd.plan(
+            HandshakeStatus::At(hs),
+            s0 - Duration::from_secs(10),
+            m0 + RECONNECT_AFTER,
+        );
+        assert_eq!(skewed_reest.tunnel, TunnelAction::Reestablish);
+        assert!(skewed_reest.refresh_neighbour);
     }
 
     #[test]
-    fn stale_before_reset_interval_does_nothing() {
-        let n = now();
-        let last = Some(n - MAX_HANDSHAKE_AGE - Duration::from_secs(1));
-        let just_under = RECONNECT_AFTER - Duration::from_secs(1);
-        assert_eq!(decide(last, n, just_under), Action::Nothing);
-        assert_eq!(decide(None, n, Duration::ZERO), Action::Nothing);
+    fn monotonic_tracking_catches_stale_handshake_when_wall_clock_stalls_or_creeps_back() {
+        let m0 = Instant::now();
+        let s0 = SystemTime::now();
+        let mut wd = Watchdog::new(m0);
+
+        let hs = s0 + Duration::from_secs(5);
+        assert_eq!(
+            wd.plan(HandshakeStatus::At(hs), hs, m0 + Duration::from_secs(5))
+                .tunnel,
+            TunnelAction::Nothing
+        );
+
+        // Wall clock stays within 2s of `hs` (e.g. NTP slewing/stepping backward repeatedly),
+        // so `is_fresh` alone would return true forever. Monotonic elapsed reaches 181s -> stale!
+        let mono_at_limit = m0 + Duration::from_secs(5) + MAX_HANDSHAKE_AGE + Duration::from_secs(1);
+        let plan = wd.plan(
+            HandshakeStatus::At(hs),
+            hs + Duration::from_secs(2),
+            mono_at_limit,
+        );
+        assert_eq!(plan.tunnel, TunnelAction::Reestablish);
+        assert!(plan.refresh_neighbour);
+    }
+
+    #[test]
+    fn backward_clock_jump_with_new_handshake_updates_monotonic_progress() {
+        let m0 = Instant::now();
+        let s0 = SystemTime::now();
+        let mut wd = Watchdog::new(m0);
+
+        let hs1 = s0 + Duration::from_secs(100);
+        assert_eq!(
+            wd.plan(HandshakeStatus::At(hs1), hs1, m0 + Duration::from_secs(10))
+                .tunnel,
+            TunnelAction::Nothing
+        );
+
+        // Clock jumped backward 60s and peer completed a new handshake at `s0 + 45s` (`!= hs1`).
+        let hs2 = s0 + Duration::from_secs(45);
+        let m2 = m0 + Duration::from_secs(180);
+        assert_eq!(
+            wd.plan(HandshakeStatus::At(hs2), hs2 + Duration::from_secs(1), m2)
+                .tunnel,
+            TunnelAction::Nothing
+        );
+
+        // Because `hs2` updated `last_progress_at` at `m2 - 1s`, 10s later it is still healthy.
+        assert_eq!(
+            wd.plan(
+                HandshakeStatus::At(hs2),
+                hs2 + Duration::from_secs(11),
+                m2 + Duration::from_secs(10),
+            )
+            .tunnel,
+            TunnelAction::Nothing
+        );
+    }
+
+    #[test]
+    fn missing_wg0_triggers_recreate_and_resets_initial_reconnect_window() {
+        let m0 = Instant::now();
+        let s0 = SystemTime::now();
+        let mut wd = Watchdog::new(m0);
+
+        // Seen a handshake earlier.
+        assert_eq!(
+            wd.plan(HandshakeStatus::At(s0), s0, m0 + Duration::from_secs(1))
+                .tunnel,
+            TunnelAction::Nothing
+        );
+
+        // Interface disappears -> immediate Recreate + neighbour refresh.
+        let plan = wd.plan(
+            HandshakeStatus::Missing,
+            s0 + Duration::from_secs(5),
+            m0 + Duration::from_secs(5),
+        );
+        assert_eq!(plan.tunnel, TunnelAction::Recreate);
+        assert!(plan.refresh_neighbour);
+
+        // After recreation succeeds, initial handshake failure uses 15s fast reconnect again.
+        let m_rec = m0 + Duration::from_secs(6);
+        wd.mark_recreated(m_rec);
+        assert_eq!(
+            wd.plan(
+                HandshakeStatus::Never,
+                s0 + Duration::from_secs(21),
+                m_rec + INITIAL_RECONNECT_AFTER,
+            )
+            .tunnel,
+            TunnelAction::Reestablish
+        );
     }
 }

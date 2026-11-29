@@ -284,3 +284,36 @@ async fn a_gateway_neighbour_is_pinned_permanent_with_same_mac() {
     assert_eq!(again.header.state, NeighbourState::Reachable);
     assert_eq!(lladdr(&again), Some(mac));
 }
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "needs a privileged Linux container: cargo run -p priv-runner --locked -- net"]
+async fn z_add_reply_rule_rejects_invalid_prefix() {
+    let nl = Nl::connect().expect("netlink");
+    let gw = Gateway {
+        addr: Ipv4Addr::new(10, 241, 0, 1),
+        oif: 1,
+    };
+    let err0 = net::add_reply_rule(
+        nl.handle(),
+        Ipv4Addr::new(10, 241, 0, 3),
+        0,
+        &gw,
+        REPLY_TABLE,
+        REPLY_RULE_PRIORITY,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err0, net::NetError::InvalidPrefix(0)), "{err0}");
+
+    let err33 = net::add_reply_rule(
+        nl.handle(),
+        Ipv4Addr::new(10, 241, 0, 3),
+        33,
+        &gw,
+        REPLY_TABLE,
+        REPLY_RULE_PRIORITY,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err33, net::NetError::InvalidPrefix(33)), "{err33}");
+}

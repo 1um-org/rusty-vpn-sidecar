@@ -3,24 +3,28 @@
 
 #[cfg(target_os = "linux")]
 #[tokio::main(flavor = "current_thread")]
-async fn main() {
+async fn main() -> std::process::ExitCode {
+    use std::process::ExitCode;
+
     use tokio::signal::unix::{signal, SignalKind};
     use vpn_sidecar::tunnel::KernelTunnel;
-    use vpn_sidecar::{health, run, startup};
+    use vpn_sidecar::{firewall, health, run, startup};
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [] => {}
-        [arg] if arg == "health" => match health::check().await {
-            Ok(()) => std::process::exit(0),
-            Err(e) => {
-                eprintln!("vpn-sidecar: unhealthy: {e}");
-                std::process::exit(1);
-            }
-        },
+        [arg] if arg == "health" => {
+            return match health::check().await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("vpn-sidecar: unhealthy: {e}");
+                    ExitCode::from(1)
+                }
+            };
+        }
         _ => {
             eprintln!("usage: vpn-sidecar [health]");
-            std::process::exit(2);
+            return ExitCode::from(2);
         }
     }
 
@@ -31,47 +35,53 @@ async fn main() {
         (Ok(t), Ok(i)) => (t, i),
         _ => {
             eprintln!("vpn-sidecar: error: install handler for SIGTERM/SIGINT failed");
-            std::process::exit(1);
+            return ExitCode::from(1);
         }
     };
 
     let session = async {
         let mut steps = startup::LinuxSteps::new("/config/wg0.conf");
         let mut log = |line: &str| eprintln!("vpn-sidecar: {line}");
-        let cfg = match startup::startup(&mut steps, &mut log).await {
-            Ok(cfg) => cfg,
-            Err(e) => {
-                eprintln!("vpn-sidecar: error: {e}");
-                std::process::exit(1);
-            }
-        };
-        let Some(next_hop) = steps.next_hop() else {
-            eprintln!("vpn-sidecar: error: no endpoint next hop recorded");
-            std::process::exit(1);
-        };
-        run::run(&cfg, next_hop, &mut log).await
+        let cfg = startup::startup(&mut steps, &mut log).await?;
+        let next_hop = steps
+            .next_hop()
+            .ok_or_else(|| "no endpoint next hop recorded".to_string())?;
+        let outer_iface = steps
+            .outer_iface()
+            .ok_or_else(|| "no outer interface recorded".to_string())?
+            .to_string();
+        run::run(&cfg, next_hop, &outer_iface, &mut log).await
     };
 
-    let signalled = tokio::select! {
-        _ = session => false,
-        _ = term.recv() => true,
-        _ = int.recv() => true,
+    let outcome = tokio::select! {
+        res = session => Some(res),
+        _ = term.recv() => None,
+        _ = int.recv() => None,
     };
-    if signalled {
-        // Delete only the wg0 link. The firewall table is never touched
-        // (SPEC 4: never remove the firewall rules, including on shutdown).
-        // Routes via wg0 go with the link.
-        let mut tunnel = KernelTunnel::new("wg0");
-        match tunnel.down().await {
-            Ok(()) => eprintln!("vpn-sidecar: signal: wg0 deleted"),
-            Err(e) => eprintln!("vpn-sidecar: signal: wg0 delete failed: {e}"),
+
+    match outcome {
+        Some(Ok(())) => ExitCode::SUCCESS,
+        Some(Err(e)) => {
+            eprintln!("vpn-sidecar: error: {e}");
+            ExitCode::from(1)
         }
-        std::process::exit(0);
+        None => {
+            let mut tunnel = KernelTunnel::new("wg0");
+            match tunnel.down().await {
+                Ok(()) => eprintln!("vpn-sidecar: signal: wg0 deleted"),
+                Err(e) => eprintln!("vpn-sidecar: signal: wg0 delete failed: {e}"),
+            }
+            match firewall::apply_drop_all() {
+                Ok(()) => eprintln!("vpn-sidecar: signal: drop-all firewall applied"),
+                Err(e) => eprintln!("vpn-sidecar: signal: drop-all firewall failed: {e}"),
+            }
+            ExitCode::from(1)
+        }
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-fn main() {
+fn main() -> std::process::ExitCode {
     eprintln!("vpn-sidecar: Linux only");
-    std::process::exit(1);
+    std::process::ExitCode::from(1)
 }

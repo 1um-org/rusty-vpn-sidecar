@@ -8,7 +8,7 @@ use base64::Engine;
 use rtnetlink::RouteMessageBuilder;
 use vpn_sidecar::config::{IpCidr, Interface, Key, Peer, WgConfig};
 use vpn_sidecar::net::Nl;
-use vpn_sidecar::tunnel::KernelTunnel;
+use vpn_sidecar::tunnel::{HandshakeStatus, KernelTunnel};
 
 const IFACE: &str = "sbwg-test";
 
@@ -91,6 +91,10 @@ async fn kernel_tunnel_handshakes_and_tears_down() {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     let handshake = handshake.expect("no handshake within 20s");
+    assert_eq!(
+        tunnel.handshake_status().await.expect("handshake_status after handshake"),
+        HandshakeStatus::At(handshake)
+    );
     let age = SystemTime::now()
         .duration_since(handshake)
         .expect("handshake time is in the future");
@@ -100,4 +104,8 @@ async fn kernel_tunnel_handshakes_and_tears_down() {
     assert!(!link_exists().await, "link {IFACE} should be gone after down");
     tunnel.down().await.expect("second down must be Ok");
     assert_eq!(tunnel.last_handshake().await.expect("last_handshake after down"), None);
+    assert_eq!(
+        tunnel.handshake_status().await.expect("handshake_status after down"),
+        HandshakeStatus::Missing
+    );
 }
