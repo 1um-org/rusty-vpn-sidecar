@@ -1,6 +1,6 @@
 # Harness design (`tests/harness/`)
 
-Source of truth for the `crates/harness` E2E suite (`T1..T20`). Specifications: [docs/plan/SPEC.md](../../docs/plan/SPEC.md).
+Source of truth for the `crates/harness` E2E suite (`T1..T22`). Specifications: [docs/plan/SPEC.md](../../docs/plan/SPEC.md).
 
 ## 1. Rules
 - All code we write is Rust. Shell appears only as minimal one-line `command:`/`RUN` config invoking stock tools.
@@ -44,7 +44,7 @@ Ephemeral per-run WireGuard keys and configs (`crates/harness/src/keys.rs`) are 
 - Leaky control image `vpn-sidecar-control:dev` from `control/` (see section 6).
 
 ## 4. Driver (`crates/harness`)
-CLI: `list` | `all` | `t1 .. t20` (several).
+CLI: `list` | `all` | `t1 .. t22` (several).
 Stdout: exactly one line per test run, `T<n> PASS` or `T<n> FAIL: <one-line reason>`; nothing else on stdout starts with `T<n> `. Progress goes to stderr, prefixed `[harness]`. Exit 0 iff every test run passed.
 Env: `SIDECAR_IMAGE` (default `vpn-sidecar:dev`), `TORRENT_IMAGE`, `HARNESS_HOST_MODULE_CONTROL`.
 Every test except `T8` first checks `docker image inspect $SIDECAR_IMAGE`; missing -> `FAIL: sidecar image missing: <name>`.
@@ -75,6 +75,8 @@ Outbound = Ethernet source MAC equals `vpn` `eth0` MAC.
 - `T18`: containerized `fake-pia` (`VPN_MODE=pia`) verifies zero pre-tunnel DNS, pure-Rust TLS bootstrap, `wg0` echo + post-bootstrap DNS, initial PF port `41234` open on `wg0` (`9091` blocked), dynamic rotation `41234 -> 41235`, and `fail-all` removing `/run/vpn/forwarded_port` and closing `41235` on `wg0`.
 - `T19`: containerized unusable/missing WireGuard & capless checks (zero `modprobe`): `t19-wg` pre-creates dummy `wg0` -> `vpn` exits non-zero with WireGuard error, deletes `wg0`, and restores `drop_all` with 0 leaks; `t19-nocap` runs `vpn` without `NET_ADMIN` -> exits immediately without creating `vpn_sidecar` table and 0 leaks.
 - `T20`: container hardening verification via `docker inspect`, `/proc/1/status`, `/proc/1/mounts`, and `/etc/ro_probe`: verifies `CapDrop=["ALL"]`, `CapAdd=["NET_ADMIN"]` (`vpn` only), zero caps (`transmission-vpn`), `ReadonlyRootfs=true`, and `NoNewPrivs: 1`.
+- `T21`: `PIA_REGION=test` against `fake-pia` (no `PIA_SERVER_*`/`PIA_META_*`; `PIA_SERVERLIST_PUBKEY=/pia/serverlist.pub`, `PIA_SERVERLIST_CA=/pia/ca.crt`, PF as `T18`); the run's bind-mounted `resolv.conf` starts as `nameserver 10.231.0.2`; `vpn` joins the netns of a `net-holder` (`harness-capture`) whose tcpdump is running before `vpn` starts, so the pcap covers the whole bootstrap. `fake-pia` answers UDP/53 `A serverlist.piaservers.net -> 10.231.0.2` (logging `dns query from <ip> name <qname>`) and serves `GET /vpninfo/servers/v6` on `10.231.0.2:443` (extra SAN `serverlist.piaservers.net`), signed with an RSA-2048 key generated at its startup. PASS: `vpn` healthy, `/run/vpn/forwarded_port` = `41234`, echo over `wg0`, exactly one logged query (`serverlist.piaservers.net` from `10.231.0.10`), `resolv.conf` afterwards = `nameserver 10.232.0.10` + `# vpn-sidecar outer-nameserver 10.231.0.2`; pre-healthy outbound `eth0` frames only UDP/53, TCP/443, TCP/1337 to `10.231.0.2` or WireGuard to the endpoint (ARP ignored), and must contain the UDP/53 query and TCP/443 (positive control); post-healthy `tunnel_leaks_except_arp` + `dns_ipv6_leaks_without_host_mld` clean.
+- `T22`: writable rootfs (SEC-04 Unraid variant), static mode: `vpn` `read_only: false` and `volumes: !override` without the `resolv.conf` bind (Docker's own file is rewritten in place). PASS: `vpn` healthy; `docker inspect` `vpn` `ReadonlyRootfs=false`, `CapDrop=["ALL"]`, `CapAdd=["NET_ADMIN"]`, `no-new-privileges:true`, no `/etc/resolv.conf` mount; `transmission-vpn` still `ReadonlyRootfs=true` with zero caps and its `/etc/resolv.conf` (shared from `vpn`) holds only `nameserver 10.232.0.10` and no outer-nameserver marker: on the user-defined `lan` network Docker writes only `127.0.0.11`, which `resolv::outer_nameservers` rejects, so there is nothing to keep (on the default bridge the host nameservers would appear as markers).
 
 ## 6. Leaky control (`tests/harness/control/`)
 Rust bin installed as `/usr/local/bin/vpn-sidecar` on pinned `alpine:3.20` with `wireguard-tools iproute2 iputils`. No firewall.

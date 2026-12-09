@@ -6,7 +6,12 @@
 //!   - WG API   (`10.231.0.2:1337`, CN-only `wg.pia.test`): `GET /addKey`
 //!   - PF API   (`10.233.0.1:19999`, CN-only `wg.pia.test`): `GET /getSignature`, `GET /bindPort`
 //!
+//!   - Server list (`10.231.0.2:443`, extra SAN `serverlist.piaservers.net`): `GET /vpninfo/servers/v6`
+//!   - DNS (`10.231.0.2:53` UDP): `A serverlist.piaservers.net` -> `10.231.0.2` (see `serverlist`)
+//!
 //! Control CLI (`fake-pia ctl ready | rotate <port> | fail-all`) talks to `127.0.0.1:18080`.
+
+mod serverlist;
 
 use std::collections::HashMap;
 use std::env;
@@ -56,6 +61,7 @@ struct AppState {
     peer_ip: String,
     server_vip: String,
     dns: String,
+    serverlist: String,
     pf: Mutex<PfMode>,
     ready: AtomicBool,
 }
@@ -158,7 +164,14 @@ fn serve() -> Result<(), String> {
         return Err(format!("{server_pub_file} is empty"));
     }
 
+    let dns_listen: SocketAddrV4 = env_or("FAKE_PIA_DNS_LISTEN", "10.231.0.2:53")
+        .parse()
+        .map_err(|e| format!("bad FAKE_PIA_DNS_LISTEN: {e}"))?;
+
     ensure_certs(&cert_dir, &work_dir, &meta_cn, &server_cn)?;
+    let list_ip = *meta_listen.ip();
+    let signed_list = serverlist::prepare(&cert_dir, &work_dir, list_ip, &server_cn, &meta_cn)?;
+    serverlist::spawn_dns(dns_listen, list_ip)?;
 
     let state = Arc::new(AppState {
         user: env_or("FAKE_PIA_USER", "piauser"),
@@ -169,6 +182,7 @@ fn serve() -> Result<(), String> {
         peer_ip: env_or("FAKE_PIA_PEER_IP", "10.233.0.2"),
         server_vip: env_or("FAKE_PIA_SERVER_VIP", "10.233.0.1"),
         dns: env_or("FAKE_PIA_DNS", "10.232.0.10"),
+        serverlist: signed_list,
         pf: Mutex::new(PfMode::active(initial_pf_port)),
         ready: AtomicBool::new(false),
     });
@@ -325,10 +339,19 @@ subjectKeyIdentifier = hash\n";
     let ca_bytes = fs::read(&ca_crt_work).map_err(|e| format!("read ca.crt: {e}"))?;
     write_atomic_0644(&ca_crt_out, &ca_bytes)?;
 
-    // Leaf 1: SAN-verified cert for meta API
-    make_leaf_cert(work_dir, &ca_crt_work, &ca_key, "meta", meta_cn, true, "2")?;
+    // Leaf 1: SAN-verified cert for meta API, also the server-list host (same listener)
+    let meta_sans = [meta_cn, serverlist::SERVERLIST_HOST];
+    make_leaf_cert(
+        work_dir,
+        &ca_crt_work,
+        &ca_key,
+        "meta",
+        meta_cn,
+        &meta_sans,
+        "2",
+    )?;
     // Leaf 2: CN-only cert (no SAN) for WG/PF APIs
-    make_leaf_cert(work_dir, &ca_crt_work, &ca_key, "wg", server_cn, false, "3")?;
+    make_leaf_cert(work_dir, &ca_crt_work, &ca_key, "wg", server_cn, &[], "3")?;
     Ok(())
 }
 
@@ -338,7 +361,7 @@ fn make_leaf_cert(
     ca_key: &Path,
     name: &str,
     cn: &str,
-    with_san: bool,
+    sans: &[&str],
     serial: &str,
 ) -> Result<(), String> {
     let key = work_dir.join(format!("{name}.key"));
@@ -358,8 +381,14 @@ fn make_leaf_cert(
     fs::set_permissions(&key, fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("chmod leaf key: {e}"))?;
 
+    let with_san = !sans.is_empty();
+    let san_value = sans
+        .iter()
+        .map(|s| format!("DNS:{s}"))
+        .collect::<Vec<_>>()
+        .join(",");
     let san_line = if with_san {
-        format!("subjectAltName = DNS:{cn}\n")
+        format!("subjectAltName = {san_value}\n")
     } else {
         String::new()
     };
@@ -369,7 +398,7 @@ fn make_leaf_cert(
         ""
     };
     let req_ext_sec = if with_san {
-        format!("[req_ext]\nsubjectAltName = DNS:{cn}\n")
+        format!("[req_ext]\nsubjectAltName = {san_value}\n")
     } else {
         String::new()
     };
@@ -577,6 +606,10 @@ fn parse_http_request(raw: &[u8]) -> Option<HttpReq> {
 }
 
 fn handle_meta(state: &AppState, req: &HttpReq) -> HttpResp {
+    if req.path == "/vpninfo/servers/v6" {
+        eprintln!("fake-pia: served signed server list");
+        return HttpResp::json("200 OK", state.serverlist.clone());
+    }
     if req.path != "/authv3/generateToken" {
         return HttpResp::json("404 Not Found", r#"{"status":"ERROR"}"#.to_string());
     }

@@ -12,6 +12,8 @@ pub mod t18;
 pub mod t19;
 pub mod t2;
 pub mod t20;
+pub mod t21;
+pub mod t22;
 pub mod t3;
 pub mod t4;
 pub mod t5;
@@ -22,7 +24,7 @@ pub mod t9;
 pub mod window;
 
 pub struct TestDef {
-    /// `T1` .. `T20`
+    /// `T1` .. `T22`
     pub id: &'static str,
     pub name: &'static str,
     pub run: fn() -> crate::Result<()>,
@@ -129,6 +131,16 @@ pub fn all() -> Vec<TestDef> {
             id: "T20",
             name: "container hardening verification",
             run: t20::run,
+        },
+        TestDef {
+            id: "T21",
+            name: "PIA_REGION signed server list and pre-tunnel DNS",
+            run: t21::run,
+        },
+        TestDef {
+            id: "T22",
+            name: "writable rootfs without resolv.conf bind (SEC-04)",
+            run: t22::run,
         },
     ]
 }

@@ -12,7 +12,7 @@ pub struct Failure {
 pub type CheckResult = Result<String, Failure>;
 
 /// Number of tests in the harness (T1..=T{TEST_COUNT}).
-const TEST_COUNT: u32 = 20;
+const TEST_COUNT: u32 = 22;
 
 const PLACEHOLDER_IDS: [&str; 5] = [
     ".dockerenv",
@@ -370,7 +370,7 @@ pub fn check_deps(tree_txt: &str) -> CheckResult {
 mod tests {
     use super::*;
 
-    /// Harness output with T1..T20; ids in `pass` print PASS, the rest print the image-missing FAIL.
+    /// Harness output with T1..T22; ids in `pass` print PASS, the rest print the image-missing FAIL.
     fn harness(pass: &[&str]) -> String {
         (1..=TEST_COUNT)
             .map(|n| {
@@ -385,7 +385,8 @@ mod tests {
             .join("\n")
     }
 
-    const ALL: &str = "T1 T2 T3 T4 T5 T6 T7 T8 T9 T10 T11 T12 T13 T14 T15 T16 T17 T18 T19 T20";
+    const ALL: &str =
+        "T1 T2 T3 T4 T5 T6 T7 T8 T9 T10 T11 T12 T13 T14 T15 T16 T17 T18 T19 T20 T21 T22";
 
     #[test]
     fn expect_passes_all_pass_with_exit_zero() {
@@ -397,7 +398,7 @@ mod tests {
     #[test]
     fn expect_passes_mixed_wave() {
         let out = harness(&["T8"]);
-        let missing = "T1 T2 T3 T4 T5 T6 T7 T9 T10 T11 T12 T13 T14 T15 T16 T17 T18 T19 T20";
+        let missing = "T1 T2 T3 T4 T5 T6 T7 T9 T10 T11 T12 T13 T14 T15 T16 T17 T18 T19 T20 T21 T22";
         let ok = check_expect(&out, "1\n", "T8", missing).unwrap();
         assert_eq!(ok, "Wave expectation check passed (harness exit code 1)");
     }

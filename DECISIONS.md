@@ -13,3 +13,8 @@ One line per decision. Newest at the bottom.
 - 2026-12-09 — The server-list download is capped at 1 MiB (live list 184 KB); the existing 64 KiB cap for PIA API replies is unchanged.
 - 2026-12-09 — CI publishes multi-arch (`linux/amd64`, `linux/arm64`) `ghcr.io/1um-org/rusty-vpn-sidecar` on main (`latest`, `sha-<short>`) and `v*` tags (`vX.Y.Z`); packages public, repo private (Adriano, plan decision 1).
 - 2026-12-09 — The Unraid template leaves `<WebUI/>` empty because transmission-daemon serves no web UI; remote clients use `http://[IP]:9091/transmission/rpc` (agy, from W2).
+- 2026-12-09 — The pre-tunnel DNS client accepts every A record in the answer section (no CNAME owner-name chasing); a spoofed answer can only make startup fail, because the PIA signature is the root of trust.
+- 2026-12-09 — Pre-tunnel DNS replies are accepted with `ct state established,related`, matching the existing bootstrap rules.
+- 2026-12-09 — New modules keep their own error enums and convert to `String` at the startup boundary, following the existing `startup.rs` pattern (pre-existing debt against "one error type per crate").
+- 2026-12-09 — `tests/common/mod.rs` keeps `#[allow(dead_code)]` on shared test helpers like the existing ones: each integration-test binary uses a different subset, so `#[expect]` would be unfulfilled in some of them.
+- 2026-12-09 — Files already over 500 lines (`startup.rs`, `firewall/mod.rs`, `pia/config.rs`, `pia/mod.rs`, `pia/http.rs`) grew slightly; all new logic is in new files under 500 lines. Splitting them is a follow-up.

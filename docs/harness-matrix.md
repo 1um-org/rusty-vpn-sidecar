@@ -3,7 +3,7 @@
 Source: local Wave 5B verification on `hardening-pia-refactor` (`3a0decf`, OrbStack Docker `arm64`, plus `T11` multi-arch `amd64` + `arm64`, 2026-11-29). See [handover/wave5b-harness.log](handover/wave5b-harness.log).
 
 Commands:
-- Product suite (non-host-module): `SIDECAR_IMAGE=vpn-sidecar:dev cargo run -p harness --locked -- t1 t2 t3 t4 t5 t6 t7 t8 t10 t11 t12 t13 t14 t15 t16 t17 t18 t19 t20`
+- Product suite (non-host-module): `SIDECAR_IMAGE=vpn-sidecar:dev cargo run -p harness --locked -- t1 t2 t3 t4 t5 t6 t7 t8 t10 t11 t12 t13 t14 t15 t16 t17 t18 t19 t20 t21 t22`
 - Multi-arch `T11`: `SIDECAR_IMAGE=vpn-sidecar:dev-amd64 cargo run -p harness --locked -- t11` and `SIDECAR_IMAGE=vpn-sidecar:dev-arm64 cargo run -p harness --locked -- t11`
 - Leaky control: `SIDECAR_IMAGE=vpn-sidecar-control:dev cargo run -p harness --locked -- t1 t2 t6 t12`
 
@@ -29,6 +29,8 @@ Commands:
 | `T18` | `PASS` | not run | Containerized `fake-pia` zero-DNS TLS bootstrap + PF (`41234` open on `wg0`, `9091` blocked -> rotate `41235` -> `FailAll` closes `41235` & removes `/run/vpn/forwarded_port`). |
 | `T19` | `PASS` | not run | Dummy `wg0` (`t19-wg`) rolls back `wg0` and restores `drop_all`; capless `vpn` (`t19-nocap`) exits immediately with 0 leaked frames. |
 | `T20` | `PASS` | not run | Verifies `CapDrop=["ALL"]`, `CapAdd=["NET_ADMIN"]` (`vpn` only), zero caps (`transmission-vpn`), `ReadonlyRootfs=true`, `no-new-privileges:true`, `/proc/1/status`, `/proc/1/mounts`. |
+| `T21` | `PASS` (`feat/unraid-pia-region`, 2026-12-09) | not run | `PIA_REGION=test`: one UDP/53 query `serverlist.piaservers.net` from `10.231.0.10` to `fake-pia`, RSA-signed list over TLS (`PIA_SERVERLIST_PUBKEY`/`_CA`), PF port file `41234`, echo over `wg0`, `resolv.conf` = VPN DNS + `# vpn-sidecar outer-nameserver 10.231.0.2`; pre-tunnel `eth0` only UDP/53, TCP/443, TCP/1337 to `10.231.0.2` + WireGuard. |
+| `T22` | `PASS` (`feat/unraid-pia-region`, 2026-12-09) | not run | SEC-04 Unraid variant: `vpn` `ReadonlyRootfs=false`, no `resolv.conf` bind, caps/`no-new-privileges` unchanged; read-only `transmission-vpn` sees only `nameserver 10.232.0.10` (no marker: Docker's `127.0.0.11` on the user-defined network is not an outer nameserver). |
 
 Summary on `3a0decf`:
 - Local harness: `19/19 PASS` (`T1..T8`, `T10..T20`), plus `T11 PASS` on `dev-amd64` and `dev-arm64`.
