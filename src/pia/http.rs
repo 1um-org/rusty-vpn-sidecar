@@ -46,9 +46,7 @@ impl fmt::Display for HttpError {
             HttpError::Connect(kind) => write!(f, "TCP connect failed ({kind:?})"),
             HttpError::TlsHandshake(msg) => write!(f, "TLS handshake failed: {msg}"),
             HttpError::Io(kind) => write!(f, "TLS/HTTP I/O failed ({kind:?})"),
-            HttpError::ResponseTooLarge => {
-                write!(f, "HTTP response exceeded {MAX_RESPONSE_BYTES} byte limit")
-            }
+            HttpError::ResponseTooLarge => f.write_str("HTTP response exceeded the byte limit"),
             HttpError::MalformedResponse(msg) => write!(f, "malformed HTTP response: {msg}"),
             HttpError::UnexpectedStatus(code) => write!(f, "unexpected HTTP status {code}"),
         }
@@ -102,6 +100,46 @@ pub async fn get_with_timeout(
     basic_auth: Option<(&str, &str)>,
     timeout: Duration,
 ) -> Result<Zeroizing<Vec<u8>>, HttpError> {
+    let target = HttpsTarget {
+        ip,
+        port,
+        host: expected_cn,
+        tls_config,
+    };
+    get_limited(
+        target,
+        path_and_query,
+        basic_auth,
+        timeout,
+        MAX_RESPONSE_BYTES,
+    )
+    .await
+}
+
+/// Where a direct-IP HTTPS request goes: `(ip, port)`, Host/SNI, TLS config.
+#[derive(Debug)]
+pub struct HttpsTarget<'a> {
+    pub ip: Ipv4Addr,
+    pub port: u16,
+    pub host: &'a str,
+    pub tls_config: Arc<rustls::ClientConfig>,
+}
+
+/// Performs an HTTP/1.1 `GET` to `target`, bounded by `timeout`, with raw
+/// response bytes and decoded body capped at `max_bytes`.
+pub async fn get_limited(
+    target: HttpsTarget<'_>,
+    path_and_query: &str,
+    basic_auth: Option<(&str, &str)>,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<Zeroizing<Vec<u8>>, HttpError> {
+    let HttpsTarget {
+        ip,
+        port,
+        host: expected_cn,
+        tls_config,
+    } = target;
     let dns_name = DnsName::try_from(expected_cn.to_owned())
         .map_err(|_| HttpError::InvalidRequest("invalid Host/SNI name"))?;
     let req = build_get_request(expected_cn, path_and_query, basic_auth)?;
@@ -124,7 +162,7 @@ pub async fn get_with_timeout(
         tls.flush().await.map_err(|e| HttpError::Io(e.kind()))?;
         drop(req);
 
-        let mut raw = Zeroizing::new(Vec::with_capacity(MAX_RESPONSE_BYTES));
+        let mut raw = Zeroizing::new(Vec::with_capacity(max_bytes));
         let mut chunk = Zeroizing::new([0u8; 4096]);
         loop {
             let n = tls
@@ -134,13 +172,13 @@ pub async fn get_with_timeout(
             if n == 0 {
                 break;
             }
-            if raw.len().saturating_add(n) > MAX_RESPONSE_BYTES {
+            if raw.len().saturating_add(n) > max_bytes {
                 return Err(HttpError::ResponseTooLarge);
             }
             raw.extend_from_slice(&chunk[..n]);
         }
 
-        parse_http_response(&raw)
+        parse_http_response_limited(&raw, max_bytes)
     };
 
     tokio::time::timeout(timeout, work)
@@ -247,8 +285,16 @@ fn is_http_token_byte(b: u8) -> bool {
         )
 }
 
-pub(crate) fn parse_http_response(raw: &[u8]) -> Result<Zeroizing<Vec<u8>>, HttpError> {
-    if raw.len() > MAX_RESPONSE_BYTES {
+#[cfg(test)]
+fn parse_http_response(raw: &[u8]) -> Result<Zeroizing<Vec<u8>>, HttpError> {
+    parse_http_response_limited(raw, MAX_RESPONSE_BYTES)
+}
+
+fn parse_http_response_limited(
+    raw: &[u8],
+    max_bytes: usize,
+) -> Result<Zeroizing<Vec<u8>>, HttpError> {
+    if raw.len() > max_bytes {
         return Err(HttpError::ResponseTooLarge);
     }
     let sep = raw
@@ -298,7 +344,7 @@ pub(crate) fn parse_http_response(raw: &[u8]) -> Result<Zeroizing<Vec<u8>>, Http
             let cl = val
                 .parse::<usize>()
                 .map_err(|_| HttpError::MalformedResponse("Content-Length overflow"))?;
-            if cl > MAX_RESPONSE_BYTES {
+            if cl > max_bytes {
                 return Err(HttpError::ResponseTooLarge);
             }
             content_length = Some(cl);
@@ -326,7 +372,7 @@ pub(crate) fn parse_http_response(raw: &[u8]) -> Result<Zeroizing<Vec<u8>>, Http
     }
 
     if is_chunked {
-        decode_chunked(body_raw)
+        decode_chunked(body_raw, max_bytes)
     } else if let Some(cl) = content_length {
         if body_raw.len() != cl {
             return Err(HttpError::MalformedResponse(
@@ -337,7 +383,7 @@ pub(crate) fn parse_http_response(raw: &[u8]) -> Result<Zeroizing<Vec<u8>>, Http
         out.extend_from_slice(body_raw);
         Ok(out)
     } else {
-        if body_raw.len() > MAX_RESPONSE_BYTES {
+        if body_raw.len() > max_bytes {
             return Err(HttpError::ResponseTooLarge);
         }
         let mut out = Zeroizing::new(Vec::with_capacity(body_raw.len()));
@@ -373,7 +419,7 @@ fn parse_status_line(line: &str) -> Result<u16, HttpError> {
         .map_err(|_| HttpError::MalformedResponse("invalid HTTP status code"))
 }
 
-fn decode_chunked(mut rest: &[u8]) -> Result<Zeroizing<Vec<u8>>, HttpError> {
+fn decode_chunked(mut rest: &[u8], max_bytes: usize) -> Result<Zeroizing<Vec<u8>>, HttpError> {
     let mut out = Zeroizing::new(Vec::new());
     loop {
         let Some(crlf) = rest.windows(2).position(|w| w == b"\r\n") else {
@@ -417,7 +463,7 @@ fn decode_chunked(mut rest: &[u8]) -> Result<Zeroizing<Vec<u8>>, HttpError> {
             return Ok(out);
         }
 
-        if chunk_len > MAX_RESPONSE_BYTES.saturating_sub(out.len()) {
+        if chunk_len > max_bytes.saturating_sub(out.len()) {
             return Err(HttpError::ResponseTooLarge);
         }
         if rest.len() < chunk_len + 2 {

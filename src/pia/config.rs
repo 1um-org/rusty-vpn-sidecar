@@ -13,6 +13,7 @@ use rustls_pki_types::ServerName;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::env::{env_err, parse_nonzero_u16, validate_file_path, EnvError, PathPolicy};
+use crate::pia::region::PiaRegionId;
 
 /// Default PIA authentication API port.
 pub const DEFAULT_PIA_AUTH_PORT: u16 = 443;
@@ -36,6 +37,9 @@ pub const MAX_PIA_PF_KEEPALIVE_SECS: u64 = 3600;
 pub const MAX_PIA_DNS: usize = 8;
 
 const KNOWN_PIA_KEYS: &[&str] = &[
+    "PIA_REGION",
+    "PIA_SERVERLIST_PUBKEY",
+    "PIA_SERVERLIST_CA",
     "PIA_SERVER_IP",
     "PIA_SERVER_CN",
     "PIA_USER",
@@ -91,13 +95,36 @@ pub enum PiaAuth {
     Token(RedactedString),
 }
 
-/// Validated PIA configuration loaded from `PIA_*` environment variables.
+/// The PIA WireGuard (`/addKey`) and meta (`/authv3/generateToken`) servers.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct PiaEnv {
+pub struct PiaServers {
     pub server_ip: Ipv4Addr,
     pub server_cn: String,
     pub meta_ip: Ipv4Addr,
     pub meta_cn: String,
+}
+
+/// `PIA_REGION` settings: the region id and optional overrides for the
+/// server-list signing key and the server-list TLS roots (test harness only).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PiaRegionSource {
+    pub region: PiaRegionId,
+    pub pubkey_path: Option<PathBuf>,
+    pub ca_path: Option<PathBuf>,
+}
+
+/// Where the PIA servers come from: pinned by `PIA_SERVER_IP`/`PIA_SERVER_CN`,
+/// or picked from PIA's signed server list by `PIA_REGION` at startup.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum PiaServerSource {
+    Pinned(PiaServers),
+    Region(PiaRegionSource),
+}
+
+/// Validated PIA configuration loaded from `PIA_*` environment variables.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PiaEnv {
+    pub servers: PiaServerSource,
     pub auth_port: u16,
     pub wg_api_port: u16,
     pub auth: PiaAuth,
@@ -134,25 +161,9 @@ impl PiaEnv {
             }
         }
 
-        let server_ip = match map.get("PIA_SERVER_IP") {
-            Some(v) => parse_pia_ipv4("PIA_SERVER_IP", v.as_str())?,
-            None => return Err(env_err("PIA_SERVER_IP is required in PIA mode")),
-        };
-        let server_cn = match map.get("PIA_SERVER_CN") {
-            Some(v) => parse_pia_hostname("PIA_SERVER_CN", v.as_str())?,
-            None => return Err(env_err("PIA_SERVER_CN is required in PIA mode")),
-        };
-
+        let servers = parse_server_source(map)?;
         let auth = parse_pia_auth(map)?;
 
-        let meta_ip = match map.get("PIA_META_IP") {
-            Some(v) => parse_pia_ipv4("PIA_META_IP", v.as_str())?,
-            None => server_ip,
-        };
-        let meta_cn = match map.get("PIA_META_CN") {
-            Some(v) => parse_pia_hostname("PIA_META_CN", v.as_str())?,
-            None => server_cn.clone(),
-        };
         let auth_port = match map.get("PIA_AUTH_PORT") {
             Some(v) => parse_nonzero_u16("PIA_AUTH_PORT", v.as_str())?,
             None => DEFAULT_PIA_AUTH_PORT,
@@ -195,10 +206,7 @@ impl PiaEnv {
         };
 
         Ok(Self {
-            server_ip,
-            server_cn,
-            meta_ip,
-            meta_cn,
+            servers,
             auth_port,
             wg_api_port,
             auth,
@@ -210,6 +218,68 @@ impl PiaEnv {
             dns,
         })
     }
+}
+
+fn parse_server_source(
+    map: &BTreeMap<String, Zeroizing<String>>,
+) -> Result<PiaServerSource, EnvError> {
+    const PINNED_KEYS: [&str; 4] = [
+        "PIA_SERVER_IP",
+        "PIA_SERVER_CN",
+        "PIA_META_IP",
+        "PIA_META_CN",
+    ];
+    const REGION_ONLY_KEYS: [&str; 2] = ["PIA_SERVERLIST_PUBKEY", "PIA_SERVERLIST_CA"];
+    let optional_path = |key: &str| -> Result<Option<PathBuf>, EnvError> {
+        map.get(key)
+            .map(|v| validate_file_path(key, v.as_str(), PathPolicy::AnyRelativeOrAbsolute))
+            .transpose()
+    };
+
+    if let Some(raw) = map.get("PIA_REGION") {
+        if let Some(key) = PINNED_KEYS.iter().find(|k| map.contains_key(**k)) {
+            return Err(env_err(format!(
+                "PIA_REGION and {key} are mutually exclusive"
+            )));
+        }
+        let region = PiaRegionId::parse(raw.as_str())
+            .map_err(|_| env_err("PIA_REGION must be a PIA region id such as br or us_florida"))?;
+        return Ok(PiaServerSource::Region(PiaRegionSource {
+            region,
+            pubkey_path: optional_path("PIA_SERVERLIST_PUBKEY")?,
+            ca_path: optional_path("PIA_SERVERLIST_CA")?,
+        }));
+    }
+    if let Some(key) = REGION_ONLY_KEYS.iter().find(|k| map.contains_key(**k)) {
+        return Err(env_err(format!("{key} requires PIA_REGION")));
+    }
+
+    let server_ip = match map.get("PIA_SERVER_IP") {
+        Some(v) => parse_pia_ipv4("PIA_SERVER_IP", v.as_str())?,
+        None => {
+            return Err(env_err(
+                "PIA_REGION or PIA_SERVER_IP is required in PIA mode",
+            ))
+        }
+    };
+    let server_cn = match map.get("PIA_SERVER_CN") {
+        Some(v) => parse_pia_hostname("PIA_SERVER_CN", v.as_str())?,
+        None => return Err(env_err("PIA_SERVER_CN is required with PIA_SERVER_IP")),
+    };
+    let meta_ip = match map.get("PIA_META_IP") {
+        Some(v) => parse_pia_ipv4("PIA_META_IP", v.as_str())?,
+        None => server_ip,
+    };
+    let meta_cn = match map.get("PIA_META_CN") {
+        Some(v) => parse_pia_hostname("PIA_META_CN", v.as_str())?,
+        None => server_cn.clone(),
+    };
+    Ok(PiaServerSource::Pinned(PiaServers {
+        server_ip,
+        server_cn,
+        meta_ip,
+        meta_cn,
+    }))
 }
 
 fn validate_secret_field(key: &str, value: &str, reject_colon: bool) -> Result<(), EnvError> {
@@ -281,6 +351,14 @@ fn parse_pia_ipv4(key: &str, raw: &str) -> Result<Ipv4Addr, EnvError> {
 }
 
 fn parse_pia_hostname(key: &str, raw: &str) -> Result<String, EnvError> {
+    if !is_valid_pia_hostname(raw) {
+        return Err(env_err(format!("{key} must be a valid DNS hostname")));
+    }
+    Ok(raw.to_string())
+}
+
+/// True when `raw` is an ASCII DNS hostname usable as a TLS server name.
+pub fn is_valid_pia_hostname(raw: &str) -> bool {
     if raw.is_empty()
         || raw.len() > 253
         || raw.starts_with('.')
@@ -290,13 +368,9 @@ fn parse_pia_hostname(key: &str, raw: &str) -> Result<String, EnvError> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
     {
-        return Err(env_err(format!("{key} must be a valid ASCII hostname")));
+        return false;
     }
-    let valid_dns = matches!(ServerName::try_from(raw), Ok(ServerName::DnsName(_)));
-    if !valid_dns {
-        return Err(env_err(format!("{key} must be a valid DNS hostname")));
-    }
-    Ok(raw.to_string())
+    matches!(ServerName::try_from(raw), Ok(ServerName::DnsName(_)))
 }
 
 fn parse_strict_bool(key: &str, raw: &str) -> Result<bool, EnvError> {
@@ -353,6 +427,13 @@ fn parse_pia_dns(raw: &str) -> Result<Vec<Ipv4Addr>, EnvError> {
 mod tests {
     use super::*;
 
+    fn pinned(env: &PiaEnv) -> &PiaServers {
+        match &env.servers {
+            PiaServerSource::Pinned(s) => s,
+            PiaServerSource::Region(_) => panic!("expected pinned servers"),
+        }
+    }
+
     fn base_user_pass() -> Vec<(&'static str, &'static str)> {
         vec![
             ("PIA_SERVER_IP", "198.51.100.10"),
@@ -365,10 +446,11 @@ mod tests {
     #[test]
     fn valid_defaults_and_debug_redacts_secrets() {
         let env = PiaEnv::from_pairs(base_user_pass()).unwrap();
-        assert_eq!(env.server_ip, Ipv4Addr::new(198, 51, 100, 10));
-        assert_eq!(env.server_cn, "lon401.privacy.network");
-        assert_eq!(env.meta_ip, env.server_ip);
-        assert_eq!(env.meta_cn, env.server_cn);
+        let s = pinned(&env);
+        assert_eq!(s.server_ip, Ipv4Addr::new(198, 51, 100, 10));
+        assert_eq!(s.server_cn, "lon401.privacy.network");
+        assert_eq!(s.meta_ip, s.server_ip);
+        assert_eq!(s.meta_cn, s.server_cn);
         assert_eq!(env.auth_port, 443);
         assert_eq!(env.wg_api_port, 1337);
         assert!(env.pf_enabled);
@@ -402,8 +484,8 @@ mod tests {
             ("PIA_DNS", "10.0.0.242, 10.0.0.243"),
         ])
         .unwrap();
-        assert_eq!(env.meta_ip, Ipv4Addr::new(203, 0, 113, 5));
-        assert_eq!(env.meta_cn, "www.privateinternetaccess.com");
+        assert_eq!(pinned(&env).meta_ip, Ipv4Addr::new(203, 0, 113, 5));
+        assert_eq!(pinned(&env).meta_cn, "www.privateinternetaccess.com");
         assert_eq!(env.auth_port, 8443);
         assert_eq!(env.wg_api_port, 2337);
         assert!(!env.pf_enabled);

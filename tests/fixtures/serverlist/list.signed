@@ -1,0 +1,8 @@
+{"groups":{"wg":[{"name":"wireguard","ports":[1337]}],"meta":[{"name":"meta","ports":[443,8080]}]},"regions":[{"id":"br","name":"Brazil","country":"BR","auto_region":true,"dns":"brazil.pvt.site","port_forward":true,"geo":false,"offline":false,"servers":{"wg":[{"ip":"198.51.100.10","cn":"saopaulo401"},{"ip":"198.51.100.11","cn":"saopaulo402"}],"meta":[{"ip":"198.51.100.20","cn":"saopaulo401"}]}},{"id":"us_florida","name":"US Florida","country":"US","auto_region":true,"dns":"us-florida.privacy.network","port_forward":false,"geo":false,"offline":false,"servers":{"wg":[{"ip":"203.0.113.10","cn":"miami401"}],"meta":[{"ip":"203.0.113.20","cn":"miami401"}]}},{"id":"gone","name":"Gone","country":"XX","auto_region":false,"dns":"gone.privacy.network","port_forward":true,"geo":false,"offline":true,"servers":{"wg":[{"ip":"192.0.2.10","cn":"gone401"}],"meta":[{"ip":"192.0.2.20","cn":"gone401"}]}},{"id":"nowg","name":"No WG","country":"XX","auto_region":false,"dns":"nowg.privacy.network","port_forward":true,"geo":false,"offline":false,"servers":{"meta":[{"ip":"192.0.2.30","cn":"nowg401"}]}}]}
+
+IYEF1VATlwKIeWadnUNTWHYtPSQXVGeYqgJAyb6Z1T28fTU2zSHdf6ZVx2VMhJdq
+uf2AiB0RlPgW0zmAdQfAy9aXK5/c3sw7rbUuOEVmDrNHiuu+/JGKf8Rbcd2y17ju
+gjDRfej9tSD7Zj+gACWwZGS6s0NDiYREn9Jqcy4shSTffOwYMQneGlgamCR2hf8U
+/oMpVBXf+OFXXSuPlA2nbgTXRtM8N7cwbfP1g51pJNUYJWfulyHduGMe0emBvmKK
+wQEHfeZ5uUElWR6BxIBQCbM5eLv7mkdD5Vr/6+syfn7SfmPFn5+FAV7xtuTWLA2y
+dN9cx7WXiG17T1A28HX82Q==

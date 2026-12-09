@@ -31,6 +31,8 @@ use rtnetlink::{Handle, IpVersion, RouteMessageBuilder};
 
 use crate::config::IpCidr;
 
+pub mod resolv;
+
 /// Main routing table id.
 const RT_TABLE_MAIN: u32 = 254;
 
@@ -755,29 +757,22 @@ pub async fn add_reply_rule(
 
 /// Writes `nameserver <ip>` lines for the IPv4 entries of `dns`, in place:
 /// /etc/resolv.conf is a bind mount, so rename is not possible. The file must
-/// already exist.
+/// already exist. The outer nameservers found in the current file (see
+/// [`resolv::outer_nameservers`]) are kept as marker comments, so a restarted
+/// container can still resolve the PIA server list before the tunnel is up.
 pub fn write_resolver(path: &Path, dns: &[IpAddr]) -> std::io::Result<()> {
-    let mut body = String::new();
-    for ip in dns {
-        if let IpAddr::V4(v4) = ip {
-            body.push_str(&format!("nameserver {v4}\n"));
-        }
-    }
-    if body.is_empty() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            NetError::NoIpv4Dns.to_string(),
-        ));
+    use std::io::{Read as _, Seek as _};
+
+    let invalid = |msg: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg.to_owned());
+    if !dns.iter().any(IpAddr::is_ipv4) {
+        return Err(invalid(&NetError::NoIpv4Dns.to_string()));
     }
     let meta = std::fs::symlink_metadata(path)?;
     if !meta.file_type().is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "resolver path must be a regular file",
-        ));
+        return Err(invalid("resolver path must be a regular file"));
     }
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).truncate(true);
+    opts.read(true).write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -785,14 +780,24 @@ pub fn write_resolver(path: &Path, dns: &[IpAddr]) -> std::io::Result<()> {
     }
     let mut f = opts.open(path)?;
     if !f.metadata()?.file_type().is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "resolver path must be a regular file",
-        ));
+        return Err(invalid("resolver path must be a regular file"));
     }
+    let mut current = String::new();
+    (&mut f)
+        .take(MAX_RESOLV_BYTES)
+        .read_to_string(&mut current)?;
+    // A file without usable outer nameservers has nothing to keep.
+    let outer = resolv::outer_nameservers(&current).unwrap_or_default();
+    let body =
+        resolv::render(dns, &outer).ok_or_else(|| invalid(&NetError::NoIpv4Dns.to_string()))?;
+    f.set_len(0)?;
+    f.rewind()?;
     f.write_all(body.as_bytes())?;
     f.sync_all()
 }
+
+/// Most bytes of the current resolver file read by [`write_resolver`].
+const MAX_RESOLV_BYTES: u64 = 65_536;
 
 /// The IPv4 addresses (with prefix length) on an interface index.
 pub async fn ipv4_addresses(h: &Handle, index: u32) -> Result<Vec<(Ipv4Addr, u8)>, NetError> {
@@ -945,9 +950,10 @@ mod tests {
         std::fs::write(&p, "search old\nnameserver 1.1.1.1\n").unwrap();
         let ino = std::fs::metadata(&p).unwrap().ino();
         write_resolver(&p, &[IpAddr::V4("10.232.0.10".parse().unwrap())]).unwrap();
+        // The outer nameserver survives as a marker comment (PIA_REGION restarts).
         assert_eq!(
             std::fs::read_to_string(&p).unwrap(),
-            "nameserver 10.232.0.10\n"
+            "nameserver 10.232.0.10\n# vpn-sidecar outer-nameserver 1.1.1.1\n"
         );
         assert_eq!(std::fs::metadata(&p).unwrap().ino(), ino);
     }

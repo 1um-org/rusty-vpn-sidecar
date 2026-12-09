@@ -170,7 +170,7 @@ impl ChainHook {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum L4Proto {
     Tcp,
     Udp,

@@ -20,7 +20,7 @@ use crate::config::{parse, WgConfig};
 #[cfg(any(target_os = "linux", test))]
 use crate::env::{ResolvedEnv, SidecarEnv, VpnMode};
 #[cfg(any(target_os = "linux", test))]
-use crate::pia::config::PiaEnv;
+use crate::pia::config::{PiaEnv, PiaRegionSource, PiaServerSource, PiaServers};
 #[cfg(any(target_os = "linux", test))]
 use crate::pia::PiaRegistration;
 
@@ -153,13 +153,30 @@ impl Backend<'_> {
         }
     }
 
-    async fn bootstrap_fw(&mut self, pia: &PiaEnv) -> Result<(), String> {
+    async fn resolve_region(
+        &mut self,
+        pia: &PiaEnv,
+        src: &PiaRegionSource,
+    ) -> Result<PiaServers, String> {
         match self {
             #[cfg(target_os = "linux")]
-            Backend::Real(s) => s.bootstrap_fw(pia).await,
+            Backend::Real(s) => s.resolve_region(pia, src).await,
             #[cfg(test)]
             Backend::Fake(s) => {
-                s.bootstrap_targets = Some(crate::pia::bootstrap_targets(pia));
+                let _ = (pia, src);
+                s.step("resolve_region")?;
+                Ok(tests::region_servers())
+            }
+        }
+    }
+
+    async fn bootstrap_fw(&mut self, pia: &PiaEnv, servers: &PiaServers) -> Result<(), String> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Backend::Real(s) => s.bootstrap_fw(pia, servers).await,
+            #[cfg(test)]
+            Backend::Fake(s) => {
+                s.bootstrap_targets = Some(crate::pia::bootstrap_targets(pia, servers));
                 s.step("bootstrap_fw")
             }
         }
@@ -168,14 +185,15 @@ impl Backend<'_> {
     async fn pia_register(
         &mut self,
         pia: &PiaEnv,
+        servers: &PiaServers,
         anchor: &TrustAnchor<'static>,
     ) -> Result<PiaRegistration, String> {
         match self {
             #[cfg(target_os = "linux")]
-            Backend::Real(s) => s.pia_register(pia, anchor).await,
+            Backend::Real(s) => s.pia_register(pia, servers, anchor).await,
             #[cfg(test)]
             Backend::Fake(s) => {
-                let _ = (pia, anchor);
+                let _ = (pia, servers, anchor);
                 s.step("pia_register")?;
                 let cfg = parse(&s.text).map_err(|e| format!("fake pia config: {e}"))?;
                 Ok(PiaRegistration {
@@ -253,6 +271,7 @@ impl Backend<'_> {
     fn save_pf_context(
         &mut self,
         pia: &PiaEnv,
+        servers: &PiaServers,
         anchor: &TrustAnchor<'static>,
         reg: &PiaRegistration,
         cfg: &WgConfig,
@@ -260,10 +279,10 @@ impl Backend<'_> {
     ) -> Result<(), String> {
         match self {
             #[cfg(target_os = "linux")]
-            Backend::Real(s) => s.save_pf_context(pia, anchor, reg, cfg, env),
+            Backend::Real(s) => s.save_pf_context(pia, servers, anchor, reg, cfg, env),
             #[cfg(test)]
             Backend::Fake(s) => {
-                let _ = (anchor, reg, cfg, env);
+                let _ = (servers, anchor, reg, cfg, env);
                 s.pf_enabled = Some(pia.pf_enabled);
                 Ok(())
             }
@@ -338,11 +357,19 @@ async fn apply_pia(
     log("clear stale tunnel routing");
     steps.clear_tunnel_routing().await?;
 
+    let servers = match &pia.servers {
+        PiaServerSource::Pinned(servers) => servers.clone(),
+        PiaServerSource::Region(src) => {
+            log("resolve PIA region");
+            steps.resolve_region(pia, src).await?
+        }
+    };
+
     log("apply bootstrap firewall");
-    steps.bootstrap_fw(pia).await?;
+    steps.bootstrap_fw(pia, &servers).await?;
 
     log("register PIA WireGuard key");
-    let reg = steps.pia_register(pia, anchor).await?;
+    let reg = steps.pia_register(pia, &servers, anchor).await?;
     let cfg = reg.wg_config.clone();
 
     log("tunnel up");
@@ -354,7 +381,7 @@ async fn apply_pia(
     log("apply firewall");
     steps.runtime_fw(&cfg, env, "runtime_fw").await?;
 
-    steps.save_pf_context(pia, anchor, &reg, &cfg, env)?;
+    steps.save_pf_context(pia, &servers, anchor, &reg, &cfg, env)?;
 
     Ok(cfg)
 }
@@ -582,18 +609,33 @@ impl LinuxSteps {
         Ok(())
     }
 
-    async fn bootstrap_fw(&mut self, pia: &PiaEnv) -> Result<(), String> {
+    async fn resolve_region(
+        &mut self,
+        pia: &PiaEnv,
+        src: &PiaRegionSource,
+    ) -> Result<PiaServers, String> {
         let outer = self
             .outer
             .as_ref()
             .ok_or_else(|| "outer network not validated".to_string())?;
-        let targets = crate::pia::bootstrap_targets(pia);
+        crate::pia::serverlist::fetch_region_servers(&outer.iface, src, pia.pf_enabled)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn bootstrap_fw(&mut self, pia: &PiaEnv, servers: &PiaServers) -> Result<(), String> {
+        let outer = self
+            .outer
+            .as_ref()
+            .ok_or_else(|| "outer network not validated".to_string())?;
+        let targets = crate::pia::bootstrap_targets(pia, servers);
         crate::firewall::apply_bootstrap(&outer.iface, &targets).map_err(|e| e.to_string())
     }
 
     async fn pia_register(
         &mut self,
         pia: &PiaEnv,
+        servers: &PiaServers,
         anchor: &TrustAnchor<'static>,
     ) -> Result<PiaRegistration, String> {
         let outer = self
@@ -602,18 +644,18 @@ impl LinuxSteps {
             .ok_or_else(|| "outer network not validated".to_string())?;
         let nl = crate::net::Nl::connect().map_err(|e| e.to_string())?;
         let h = nl.handle();
-        crate::net::add_endpoint_route(h, pia.server_ip, &outer.gw)
+        crate::net::add_endpoint_route(h, servers.server_ip, &outer.gw)
             .await
             .map_err(|e| e.to_string())?;
         if matches!(pia.auth, crate::pia::config::PiaAuth::UserPass { .. })
-            && pia.meta_ip != pia.server_ip
+            && servers.meta_ip != servers.server_ip
         {
-            crate::net::add_endpoint_route(h, pia.meta_ip, &outer.gw)
+            crate::net::add_endpoint_route(h, servers.meta_ip, &outer.gw)
                 .await
                 .map_err(|e| e.to_string())?;
         }
 
-        crate::pia::bootstrap(pia, anchor)
+        crate::pia::bootstrap(pia, servers, anchor)
             .await
             .map_err(|e| e.to_string())
     }
@@ -644,6 +686,7 @@ impl LinuxSteps {
     fn save_pf_context(
         &mut self,
         pia: &PiaEnv,
+        servers: &PiaServers,
         anchor: &TrustAnchor<'static>,
         reg: &PiaRegistration,
         cfg: &WgConfig,
@@ -658,7 +701,7 @@ impl LinuxSteps {
         self.port_file = Some(pia.port_file.clone());
         self.pf_config = Some(crate::pia::pf::PfConfig {
             server_vip: reg.server_vip,
-            server_cn: pia.server_cn.clone(),
+            server_cn: servers.server_cn.clone(),
             pf_port: pia.pf_port,
             port_file: pia.port_file.clone(),
             keepalive_interval: std::time::Duration::from_secs(pia.pf_keepalive_secs),
@@ -767,7 +810,7 @@ mod tests {
         ]
     }
 
-    fn pia_token_env() -> Vec<(&'static str, &'static str)> {
+    pub(super) fn pia_token_env() -> Vec<(&'static str, &'static str)> {
         vec![
             ("PIA_SERVER_IP", "198.51.100.10"),
             ("PIA_SERVER_CN", "lon401.privacy.network"),
@@ -776,12 +819,22 @@ mod tests {
         ]
     }
 
+    /// The servers the fake `resolve_region` step picks.
+    pub(super) fn region_servers() -> PiaServers {
+        PiaServers {
+            server_ip: Ipv4Addr::new(198, 51, 100, 77),
+            server_cn: "region401".to_string(),
+            meta_ip: Ipv4Addr::new(198, 51, 100, 78),
+            meta_cn: "region401".to_string(),
+        }
+    }
+
     /// Records every step call; `fail` names the step that returns an error.
     /// `text` is what the `read` / `pia_register` step parses.
     #[derive(Default)]
     pub(super) struct Fake {
-        calls: Vec<&'static str>,
-        fail: Option<&'static str>,
+        pub(super) calls: Vec<&'static str>,
+        pub(super) fail: Option<&'static str>,
         pub(super) text: String,
         pub(super) env_pairs: Vec<(&'static str, &'static str)>,
         pub(super) read_path: Option<PathBuf>,
@@ -792,7 +845,7 @@ mod tests {
     }
 
     impl Fake {
-        fn good() -> Self {
+        pub(super) fn good() -> Self {
             Fake {
                 text: config_text(),
                 ..Default::default()
@@ -830,7 +883,7 @@ mod tests {
     }
 
     /// Runs startup and returns the result and every logged line.
-    async fn run(steps: &mut Fake) -> (Result<WgConfig, String>, Vec<String>) {
+    pub(super) async fn run(steps: &mut Fake) -> (Result<WgConfig, String>, Vec<String>) {
         let mut logs = Vec::new();
         let mut log = |l: &str| logs.push(l.to_string());
         let res = run_startup(Backend::Fake(steps), &mut log).await;
@@ -1212,3 +1265,7 @@ mod tests {
         assert!(err.contains("regular file"), "{err}");
     }
 }
+
+#[cfg(test)]
+#[path = "startup_region_tests.rs"]
+mod region_tests;

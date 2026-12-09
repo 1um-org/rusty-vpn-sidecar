@@ -65,6 +65,37 @@ pub fn expected_bootstrap_ruleset(
     outer_iface: &str,
     targets: &[(std::net::Ipv4Addr, u16)],
 ) -> String {
+    let pinned: Vec<_> = targets
+        .iter()
+        .map(|&(ip, port)| ("tcp", ip, port))
+        .collect();
+    expected_pinned_ruleset(outer_iface, &pinned)
+}
+
+/// The ruleset `nft list table inet vpn_sidecar` prints after
+/// `apply_serverlist_bootstrap(...)`: UDP/53 to `dns`, TCP/443 to `https`.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+pub fn expected_serverlist_bootstrap_ruleset(
+    outer_iface: &str,
+    dns: &[std::net::Ipv4Addr],
+    https: &[std::net::Ipv4Addr],
+) -> String {
+    let pinned: Vec<_> = dns
+        .iter()
+        .map(|&ip| ("udp", ip, 53))
+        .chain(https.iter().map(|&ip| ("tcp", ip, 443)))
+        .collect();
+    expected_pinned_ruleset(outer_iface, &pinned)
+}
+
+/// Baseline plus, per unique `(proto, ip, port)`, an established/related
+/// input rule from `ip` and an output rule to `ip` on `outer_iface`.
+#[cfg(target_os = "linux")]
+fn expected_pinned_ruleset(
+    outer_iface: &str,
+    targets: &[(&str, std::net::Ipv4Addr, u16)],
+) -> String {
     use std::collections::HashSet;
     use std::fmt::Write as _;
 
@@ -79,14 +110,14 @@ pub fn expected_bootstrap_ruleset(
 
     let mut input_extra = String::new();
     let mut output_extra = String::new();
-    for (ip, port) in unique {
+    for (proto, ip, port) in unique {
         let _ = writeln!(
             input_extra,
-            "\t\tiifname \"{outer_iface}\" ip saddr {ip} tcp sport {port} ct state established,related accept"
+            "\t\tiifname \"{outer_iface}\" ip saddr {ip} {proto} sport {port} ct state established,related accept"
         );
         let _ = writeln!(
             output_extra,
-            "\t\toifname \"{outer_iface}\" ip daddr {ip} tcp dport {port} accept"
+            "\t\toifname \"{outer_iface}\" ip daddr {ip} {proto} dport {port} accept"
         );
     }
 

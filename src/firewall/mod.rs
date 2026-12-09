@@ -24,6 +24,12 @@ pub const TABLE: &str = "vpn_sidecar";
 /// Maximum number of bootstrap HTTPS targets permitted in [`apply_bootstrap`].
 pub const MAX_BOOTSTRAP_TARGETS: usize = 32;
 
+/// DNS port opened to the outer nameservers by [`apply_serverlist_bootstrap`].
+const DNS_PORT: u16 = 53;
+
+/// HTTPS port opened to the server-list IPs by [`apply_serverlist_bootstrap`].
+const HTTPS_PORT: u16 = 443;
+
 /// Docker embedded DNS loopback address, explicitly dropped in all rulesets.
 const DOCKER_DNS_IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 11);
 
@@ -137,6 +143,33 @@ fn build_bootstrap_rules(
     outer_iface: &str,
     targets: &[(Ipv4Addr, u16)],
 ) -> Result<Vec<RuleSpec>, FirewallError> {
+    let pinned: Vec<_> = targets
+        .iter()
+        .map(|&(ip, port)| (L4Proto::Tcp, ip, port))
+        .collect();
+    build_pinned_rules(outer_iface, &pinned)
+}
+
+fn build_serverlist_bootstrap_rules(
+    outer_iface: &str,
+    dns: &[Ipv4Addr],
+    https: &[Ipv4Addr],
+) -> Result<Vec<RuleSpec>, FirewallError> {
+    let pinned: Vec<_> = dns
+        .iter()
+        .map(|&ip| (L4Proto::Udp, ip, DNS_PORT))
+        .chain(https.iter().map(|&ip| (L4Proto::Tcp, ip, HTTPS_PORT)))
+        .collect();
+    build_pinned_rules(outer_iface, &pinned)
+}
+
+/// Baseline plus, for each unique `(proto, ip, port)` target on `outer_iface`:
+/// input from `ip` source port `port` (established/related only) and output
+/// to `ip` destination port `port`.
+fn build_pinned_rules(
+    outer_iface: &str,
+    targets: &[(L4Proto, Ipv4Addr, u16)],
+) -> Result<Vec<RuleSpec>, FirewallError> {
     validate_outer_iface(outer_iface)?;
     if targets.is_empty() || targets.len() > MAX_BOOTSTRAP_TARGETS {
         return Err(FirewallError::Build(format!(
@@ -146,35 +179,35 @@ fn build_bootstrap_rules(
 
     let mut unique = Vec::with_capacity(targets.len());
     let mut seen = HashSet::with_capacity(targets.len());
-    for &(ip, port) in targets {
+    for &(proto, ip, port) in targets {
         validate_ipv4_peer(ip, "bootstrap target")?;
         if port == 0 {
             return Err(FirewallError::Build(
                 "bootstrap target port must not be 0".into(),
             ));
         }
-        if seen.insert((ip, port)) {
-            unique.push((ip, port));
+        if seen.insert((proto, ip, port)) {
+            unique.push((proto, ip, port));
         }
     }
 
     let mut rules = baseline_rules()?;
-    for &(ip, port) in &unique {
+    for &(proto, ip, port) in &unique {
         rules.push(
             RuleBuilder::new(ChainHook::Input)
                 .iifname(outer_iface)?
                 .saddr_v4(ip)
-                .sport(L4Proto::Tcp, port)
+                .sport(proto, port)
                 .ct_state(CT_STATE_ESTABLISHED | CT_STATE_RELATED)
                 .accept(),
         );
     }
-    for &(ip, port) in &unique {
+    for &(proto, ip, port) in &unique {
         rules.push(
             RuleBuilder::new(ChainHook::Output)
                 .oifname(outer_iface)?
                 .daddr_v4(ip)
-                .dport(L4Proto::Tcp, port)
+                .dport(proto, port)
                 .accept(),
         );
     }
@@ -333,6 +366,19 @@ pub fn apply_bootstrap(
     nft::apply_table(TABLE, &rules)
 }
 
+/// Replaces `vpn_sidecar` atomically with the `PIA_REGION` server-list
+/// bootstrap rules: only UDP/53 to the `dns` nameservers and TCP/443 to the
+/// `https` server-list IPs on `outer_iface` (replies established/related
+/// only), alongside the fail-closed baseline. At least one target in total.
+pub fn apply_serverlist_bootstrap(
+    outer_iface: &str,
+    dns: &[Ipv4Addr],
+    https: &[Ipv4Addr],
+) -> Result<(), FirewallError> {
+    let rules = build_serverlist_bootstrap_rules(outer_iface, dns, https)?;
+    nft::apply_table(TABLE, &rules)
+}
+
 /// Replaces `vpn_sidecar` atomically with hardened runtime rules: `wg_fwmark`
 /// required for endpoint UDP output on `outer_iface`, restricted `wg0` inbound
 /// (`established,related` plus optional `forwarded_port`), and CIDR-restricted
@@ -411,6 +457,60 @@ mod tests {
         .unwrap();
         // 12 baseline + 2 unique input + 2 unique output = 16
         assert_eq!(rules.len(), 16);
+    }
+
+    fn matches_l4proto(rule: &RuleSpec, proto: libc::c_int) -> bool {
+        let wire = u8::try_from(proto).unwrap();
+        rule.exprs
+            .iter()
+            .any(|e| matches!(e, Expr::Cmp { data, .. } if data == &[wire]))
+    }
+
+    #[test]
+    fn serverlist_bootstrap_allows_only_udp53_to_dns_and_tcp443_to_list() {
+        let dns = [Ipv4Addr::new(192, 168, 1, 1), Ipv4Addr::new(192, 168, 1, 1)];
+        let https = [Ipv4Addr::new(198, 51, 100, 7)];
+        let rules = build_serverlist_bootstrap_rules("ens3", &dns, &https).unwrap();
+        // Same builder as `apply_bootstrap`: 12 baseline + 2 input + 2 output.
+        let pinned = build_pinned_rules(
+            "ens3",
+            &[(L4Proto::Udp, dns[0], 53), (L4Proto::Tcp, https[0], 443)],
+        )
+        .unwrap();
+        assert_eq!(rules, pinned);
+        assert_eq!(rules.len(), 16);
+        let input = &rules[12..14];
+        let output = &rules[14..];
+        assert!(input.iter().all(|r| r.chain == ChainHook::Input));
+        assert!(output.iter().all(|r| r.chain == ChainHook::Output));
+        for r in [&input[0], &output[0]] {
+            assert!(matches_l4proto(r, libc::IPPROTO_UDP), "{r:?}");
+        }
+        for r in [&input[1], &output[1]] {
+            assert!(matches_l4proto(r, libc::IPPROTO_TCP), "{r:?}");
+        }
+        assert!(input.iter().all(|r| r.exprs.contains(&Expr::CtState)));
+
+        let dns_only = build_serverlist_bootstrap_rules("ens3", &dns[..1], &[]).unwrap();
+        assert_eq!(dns_only.len(), 14);
+        assert!(dns_only[12..]
+            .iter()
+            .all(|r| matches_l4proto(r, libc::IPPROTO_UDP)));
+        let https_only = build_serverlist_bootstrap_rules("ens3", &[], &https).unwrap();
+        assert!(https_only[12..]
+            .iter()
+            .all(|r| matches_l4proto(r, libc::IPPROTO_TCP)));
+    }
+
+    #[test]
+    fn serverlist_bootstrap_fails_closed_on_invalid_inputs() {
+        let ok = [Ipv4Addr::new(192, 168, 1, 1)];
+        assert!(build_serverlist_bootstrap_rules("ens3", &[], &[]).is_err());
+        assert!(build_serverlist_bootstrap_rules("lo", &ok, &ok).is_err());
+        assert!(build_serverlist_bootstrap_rules("ens3", &[Ipv4Addr::UNSPECIFIED], &ok).is_err());
+        assert!(build_serverlist_bootstrap_rules("ens3", &ok, &[Ipv4Addr::BROADCAST]).is_err());
+        let many: Vec<_> = (1..=33).map(|i| Ipv4Addr::new(198, 51, 100, i)).collect();
+        assert!(build_serverlist_bootstrap_rules("ens3", &ok, &many).is_err());
     }
 
     #[test]

@@ -5,8 +5,11 @@
 //! ephemeral X25519 WireGuard keypair, and registers it via `/addKey`.
 
 pub mod config;
+pub mod dns;
 pub mod http;
 pub mod pf;
+pub mod region;
+pub mod serverlist;
 pub mod tls;
 
 use std::fmt;
@@ -21,7 +24,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::config::{ConfigError, Interface, IpCidr, Key, Peer, WgConfig};
 use crate::pia::config::{
-    is_disallowed_dns_ipv4, is_disallowed_peer_ipv4, PiaAuth, PiaEnv, RedactedString, MAX_PIA_DNS,
+    is_disallowed_dns_ipv4, is_disallowed_peer_ipv4, PiaAuth, PiaEnv, PiaServers, RedactedString,
+    MAX_PIA_DNS,
 };
 
 /// Embedded PIA 4096-bit RSA root CA certificate.
@@ -126,29 +130,30 @@ pub fn load_pia_ca_anchor(pia_env: &PiaEnv) -> Result<TrustAnchor<'static>, Stri
 
 /// Returns the pinned `(ipv4, tcp_port)` targets required during PIA bootstrap.
 /// `(meta_ip, auth_port)` is included only when `PIA_TOKEN` is unset.
-pub fn bootstrap_targets(pia_env: &PiaEnv) -> Vec<(Ipv4Addr, u16)> {
+pub fn bootstrap_targets(pia_env: &PiaEnv, servers: &PiaServers) -> Vec<(Ipv4Addr, u16)> {
     let mut targets = Vec::with_capacity(2);
     if matches!(pia_env.auth, PiaAuth::UserPass { .. }) {
-        targets.push((pia_env.meta_ip, pia_env.auth_port));
+        targets.push((servers.meta_ip, pia_env.auth_port));
     }
-    targets.push((pia_env.server_ip, pia_env.wg_api_port));
+    targets.push((servers.server_ip, pia_env.wg_api_port));
     targets
 }
 
 /// Acquires a PIA token via `GET /authv3/generateToken` or returns the configured `PIA_TOKEN`.
 pub async fn acquire_token(
     pia_env: &PiaEnv,
+    servers: &PiaServers,
     anchor: &TrustAnchor<'static>,
     timeout: Duration,
 ) -> Result<RedactedString, PiaError> {
     match &pia_env.auth {
         PiaAuth::Token(tok) => Ok(tok.clone()),
         PiaAuth::UserPass { user, pass } => {
-            let tls_cfg = tls::build_client_config(anchor.clone(), &pia_env.meta_cn)?;
+            let tls_cfg = tls::build_client_config(anchor.clone(), &servers.meta_cn)?;
             let body = http::get_with_timeout(
-                pia_env.meta_ip,
+                servers.meta_ip,
                 pia_env.auth_port,
-                &pia_env.meta_cn,
+                &servers.meta_cn,
                 tls_cfg,
                 "/authv3/generateToken",
                 Some((user.as_str(), pass.as_str())),
@@ -163,6 +168,7 @@ pub async fn acquire_token(
 /// Generates an ephemeral X25519 keypair and registers it with PIA `/addKey`.
 pub async fn register_wg_key(
     pia_env: &PiaEnv,
+    servers: &PiaServers,
     anchor: &TrustAnchor<'static>,
     token: &RedactedString,
     timeout: Duration,
@@ -170,11 +176,11 @@ pub async fn register_wg_key(
     let (private_key, pubkey_b64) = generate_ephemeral_keypair()?;
     let path_and_query = build_add_key_path(token.as_str(), &pubkey_b64);
 
-    let tls_cfg = tls::build_client_config(anchor.clone(), &pia_env.server_cn)?;
+    let tls_cfg = tls::build_client_config(anchor.clone(), &servers.server_cn)?;
     let body = http::get_with_timeout(
-        pia_env.server_ip,
+        servers.server_ip,
         pia_env.wg_api_port,
-        &pia_env.server_cn,
+        &servers.server_cn,
         tls_cfg,
         &path_and_query,
         None,
@@ -182,7 +188,7 @@ pub async fn register_wg_key(
     )
     .await?;
 
-    let (wg_config, server_vip) = parse_add_key_response(pia_env, private_key, &body)?;
+    let (wg_config, server_vip) = parse_add_key_response(pia_env, servers, private_key, &body)?;
     Ok(PiaRegistration {
         wg_config,
         server_vip,
@@ -193,10 +199,11 @@ pub async fn register_wg_key(
 /// Runs the full PIA bootstrap sequence (token acquisition + ephemeral WG key registration).
 pub async fn bootstrap(
     pia_env: &PiaEnv,
+    servers: &PiaServers,
     anchor: &TrustAnchor<'static>,
 ) -> Result<PiaRegistration, PiaError> {
-    let token = acquire_token(pia_env, anchor, http::DEFAULT_TIMEOUT).await?;
-    register_wg_key(pia_env, anchor, &token, http::DEFAULT_TIMEOUT).await
+    let token = acquire_token(pia_env, servers, anchor, http::DEFAULT_TIMEOUT).await?;
+    register_wg_key(pia_env, servers, anchor, &token, http::DEFAULT_TIMEOUT).await
 }
 
 fn build_add_key_path(token: &str, pubkey_b64: &str) -> Zeroizing<String> {
@@ -251,6 +258,7 @@ fn parse_api_ipv4(raw: &str, msg: &'static str) -> Result<Ipv4Addr, PiaError> {
 
 fn parse_add_key_response(
     pia_env: &PiaEnv,
+    servers: &PiaServers,
     private_key: Key,
     body: &[u8],
 ) -> Result<(WgConfig, Ipv4Addr), PiaError> {
@@ -291,7 +299,7 @@ fn parse_add_key_response(
     };
 
     // Always pin WireGuard peer endpoint to configured PIA_SERVER_IP (never trust response server_ip).
-    let endpoint = SocketAddr::V4(SocketAddrV4::new(pia_env.server_ip, parsed.server_port));
+    let endpoint = SocketAddr::V4(SocketAddrV4::new(servers.server_ip, parsed.server_port));
     let wg_config = WgConfig {
         interface: Interface {
             private_key,
@@ -331,12 +339,18 @@ mod tests {
         encode_pem_cert, key_from_seed, make_ca_cert, make_leaf_cert, pkcs8_key_der, SanEntry,
     };
 
-    fn sample_pia_env(auth: PiaAuth, dns: Option<Vec<Ipv4Addr>>) -> PiaEnv {
-        PiaEnv {
+    fn sample_servers() -> PiaServers {
+        PiaServers {
             server_ip: Ipv4Addr::new(198, 51, 100, 10),
             server_cn: "lon401.privacy.network".to_string(),
             meta_ip: Ipv4Addr::new(203, 0, 113, 5),
             meta_cn: "www.privateinternetaccess.com".to_string(),
+        }
+    }
+
+    fn sample_pia_env(auth: PiaAuth, dns: Option<Vec<Ipv4Addr>>) -> PiaEnv {
+        PiaEnv {
+            servers: crate::pia::config::PiaServerSource::Pinned(sample_servers()),
             auth_port: 443,
             wg_api_port: 1337,
             auth,
@@ -359,7 +373,7 @@ mod tests {
             None,
         );
         assert_eq!(
-            bootstrap_targets(&up),
+            bootstrap_targets(&up, &sample_servers()),
             vec![
                 (Ipv4Addr::new(203, 0, 113, 5), 443),
                 (Ipv4Addr::new(198, 51, 100, 10), 1337),
@@ -368,7 +382,7 @@ mod tests {
 
         let tok = sample_pia_env(PiaAuth::Token(RedactedString::new("t".into())), None);
         assert_eq!(
-            bootstrap_targets(&tok),
+            bootstrap_targets(&tok, &sample_servers()),
             vec![(Ipv4Addr::new(198, 51, 100, 10), 1337)]
         );
     }
@@ -419,7 +433,9 @@ mod tests {
                 "dns_servers":["10.0.0.242","10.0.0.243"]
             }}"#
         );
-        let (cfg, vip) = parse_add_key_response(&env, priv_k.clone(), json.as_bytes()).unwrap();
+        let (cfg, vip) =
+            parse_add_key_response(&env, &sample_servers(), priv_k.clone(), json.as_bytes())
+                .unwrap();
         assert_eq!(
             cfg.peer.endpoint,
             SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 10), 1337))
@@ -449,8 +465,13 @@ mod tests {
         let json_no_dns = format!(
             r#"{{"status":"OK","server_key":"{server_pub}","server_port":51820,"peer_ip":"10.1.2.3","server_vip":"10.1.2.1"}}"#
         );
-        let (cfg_dns, _) =
-            parse_add_key_response(&env_dns, priv_k.clone(), json_no_dns.as_bytes()).unwrap();
+        let (cfg_dns, _) = parse_add_key_response(
+            &env_dns,
+            &sample_servers(),
+            priv_k.clone(),
+            json_no_dns.as_bytes(),
+        )
+        .unwrap();
         assert_eq!(
             cfg_dns.interface.dns,
             vec![IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9))]
@@ -471,7 +492,7 @@ mod tests {
             format!(r#"{{"status":"OK","server_key":"{server_pub}","server_port":1337,"peer_ip":"10.1.1.2","server_vip":"10.1.1.1","dns_servers":["0.0.0.0"]}}"#),
         ] {
             assert!(
-                parse_add_key_response(&env, priv_k.clone(), bad.as_bytes()).is_err(),
+                parse_add_key_response(&env, &sample_servers(), priv_k.clone(), bad.as_bytes()).is_err(),
                 "{bad}"
             );
         }
@@ -572,11 +593,14 @@ mod tests {
             tls.shutdown().await.unwrap();
         });
 
-        let pia_env = PiaEnv {
+        let servers = PiaServers {
             server_ip: Ipv4Addr::LOCALHOST,
             server_cn: "lon401".to_string(),
             meta_ip: Ipv4Addr::LOCALHOST,
             meta_cn: "meta.pia.local".to_string(),
+        };
+        let pia_env = PiaEnv {
+            servers: crate::pia::config::PiaServerSource::Pinned(servers.clone()),
             auth_port: meta_port,
             wg_api_port: wg_port,
             auth: PiaAuth::UserPass {
@@ -591,14 +615,14 @@ mod tests {
             dns: None,
         };
 
-        let token = acquire_token(&pia_env, &anchor, Duration::from_secs(5))
+        let token = acquire_token(&pia_env, &servers, &anchor, Duration::from_secs(5))
             .await
             .unwrap();
         assert_eq!(token.as_str(), "tok+1/2=");
 
         // register_wg_key performs the live TLS /addKey exchange and then enforces
         // WgConfig::validate(), which rejects 127.0.0.1 loopback endpoints.
-        let err = register_wg_key(&pia_env, &anchor, &token, Duration::from_secs(5))
+        let err = register_wg_key(&pia_env, &servers, &anchor, &token, Duration::from_secs(5))
             .await
             .unwrap_err();
         assert!(matches!(err, PiaError::Config(_)), "{err:?}");
@@ -607,14 +631,16 @@ mod tests {
         wg_task.await.unwrap();
 
         // With a routable PIA_SERVER_IP, the exact same /addKey payload yields a pinned WgConfig.
-        let mut routable_env = pia_env;
-        routable_env.server_ip = Ipv4Addr::new(198, 51, 100, 10);
+        let routable = PiaServers {
+            server_ip: Ipv4Addr::new(198, 51, 100, 10),
+            ..servers
+        };
         let (priv_key, _) = generate_ephemeral_keypair().unwrap();
         let body = format!(
             r#"{{"status":"OK","server_ip":"203.0.113.99","server_key":"{server_pub_b64}","server_port":1337,"peer_ip":"10.20.30.40","server_vip":"10.20.30.1","dns_servers":["10.0.0.242"]}}"#
         );
         let (wg_config, server_vip) =
-            parse_add_key_response(&routable_env, priv_key, body.as_bytes()).unwrap();
+            parse_add_key_response(&pia_env, &routable, priv_key, body.as_bytes()).unwrap();
         assert_eq!(server_vip, Ipv4Addr::new(10, 20, 30, 1));
         assert_eq!(
             wg_config.peer.endpoint,
