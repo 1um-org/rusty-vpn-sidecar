@@ -44,8 +44,9 @@ Selected when `VPN_MODE=pia` or auto-detected whenever **any** `PIA_*` environme
 
 | Environment variable | Required / Default | Description |
 |---|---|---|
-| `PIA_SERVER_IP` | **Required** | PIA WireGuard server IPv4 address (non-unspecified/loopback/multicast/broadcast). |
-| `PIA_SERVER_CN` | **Required** | Expected TLS DNS hostname / Subject CN for `/addKey` and port-forwarding verification. |
+| `PIA_REGION` | **Required** (unless `PIA_SERVER_IP`+`PIA_SERVER_CN` set) | PIA region id (e.g. `br`, `us_florida`; `[a-z0-9_-]`, `1..=64`), picked from PIA's signed server list at startup. Mutually exclusive with `PIA_SERVER_IP`, `PIA_SERVER_CN`, `PIA_META_IP`, `PIA_META_CN`. See *Region by name* below. |
+| `PIA_SERVER_IP` | **Required** (unless `PIA_REGION` set) | PIA WireGuard server IPv4 address (non-unspecified/loopback/multicast/broadcast). |
+| `PIA_SERVER_CN` | **Required** (unless `PIA_REGION` set) | Expected TLS DNS hostname / Subject CN for `/addKey` and port-forwarding verification. |
 | `PIA_USER` + `PIA_PASS` | **Required** (unless `PIA_TOKEN` set) | PIA credentials for `/authv3/generateToken` (non-empty, no CR/LF/NUL; `PIA_USER` rejects `:`). |
 | `PIA_TOKEN` | **Required** (unless `PIA_USER`+`PIA_PASS` set) | Pre-acquired PIA auth token (skips `/authv3/generateToken`). |
 | `PIA_META_IP` | Default: `PIA_SERVER_IP` | IPv4 address for `/authv3/generateToken` when `PIA_USER`/`PIA_PASS` are used. |
@@ -58,9 +59,11 @@ Selected when `VPN_MODE=pia` or auto-detected whenever **any** `PIA_*` environme
 | `PIA_PF_KEEPALIVE_SECS` | Default: `900` | Port-forwarding `bindPort` keepalive interval in seconds (`1..=3600`). |
 | `PIA_CA_CERT` | Default: embedded `src/pia/ca.rsa.4096.crt` | Optional path to a single-cert PEM CA override (`O_NOFOLLOW`, regular file `<= 64 KiB`). |
 | `PIA_DNS` | Default: unset (uses `dns_servers` from `/addKey`) | Optional comma-separated override of `1..=8` IPv4 DNS servers. |
+| `PIA_SERVERLIST_PUBKEY` / `PIA_SERVERLIST_CA` | Test only; valid only with `PIA_REGION` | PEM paths overriding the embedded server-list RSA key and the `webpki-roots` trust anchors (harness `fake-pia`). Never set in production. |
 
 PIA bootstrap and port-forwarding lifecycle (`src/pia/`, `src/startup.rs`, `src/run.rs`):
 
+- **Region by name (`PIA_REGION`):** Needs the default Docker **bridge** network: on a user-defined network `/etc/resolv.conf` only lists `127.0.0.11`, which stays blocked (`SEC-05`), so startup fails closed. Before the tunnel, under a dedicated bootstrap firewall, the sidecar sends one DNS lookup of `serverlist.piaservers.net` (UDP/53 only, only to the outer nameservers) and one HTTPS GET of `/vpninfo/servers/v6` to the resolved IPs (TLS verified against embedded `webpki-roots`, body `<= 1 MiB`). The list's RSA signature is verified fail closed against PIA's public key embedded from `pia-foss/desktop` before parsing; the region's first `wg` and `meta` servers are used, and the region must support port forwarding when `PIA_PF_ENABLED=true`. This reveals only "uses PIA", which the WireGuard endpoint already reveals (`DECISIONS.md`). When the sidecar writes VPN DNS to `/etc/resolv.conf`, it keeps the outer nameservers as `# vpn-sidecar outer-nameserver <ip>` comments, so a restarted container (Docker does not regenerate a modified resolv.conf) can still reach the list.
 - **Zero-DNS direct-IP TLS:** Connects directly to `SocketAddrV4` over pure-Rust `rustls 0.23` (`rustls-rustcrypto`) with a custom `PiaCertVerifier` pinned exclusively to the single PIA CA (enforces SAN when present, falling back to exact non-wildcard Subject CN only when SAN is absent).
 - **Atomic bootstrap transition:** Under `drop_all`, clears any stale `wg0` and `table 51820` rules/routes, switches atomically to `apply_bootstrap` (allowing only TCP to the pinned bootstrap `(ip, port)` targets on the outer interface), acquires a token (if needed), generates an ephemeral X25519 keypair, calls `/addKey` (always pinning the WG peer endpoint IP to `PIA_SERVER_IP` with `PersistentKeepalive = 25`), brings up `wg0` + routes + `/etc/resolv.conf` while bootstrap isolation holds, and atomically switches to `apply_runtime`.
 - **Port forwarding (`server_vip:PIA_PF_PORT`, default `19999`):** Calls `getSignature` and `bindPort` over `wg0`, rejects `port == 0`, payloads `> 16 KiB`, expired RFC 3339 timestamps, or collisions with `RPC_PORTS`, atomically opens `wg0` TCP+UDP for the active forwarded port via `apply_runtime`, and atomically writes `PIA_PORT_FILE` (mode `0644` via unique sibling temp file + `sync_all` + `rename`, refusing symlinks/non-regular files). Renews within 24 hours of expiration or on `bindPort` rejection; fails closed (`apply_runtime(None)` + removes `PIA_PORT_FILE`, escalating to `wg0` down + `apply_drop_all()` if firewall rollback fails).
@@ -86,6 +89,7 @@ PIA bootstrap and port-forwarding lifecycle (`src/pia/`, `src/startup.rs`, `src/
 Recommended container security settings (verified by `T20` in `tests/harness/compose.yaml`):
 
 - **Sidecar (`vpn`):** `cap_drop: [ALL]`, `cap_add: [NET_ADMIN]` (only capability needed), `read_only: true`, `security_opt: ["no-new-privileges:true"]`, `tmpfs: ["/run/vpn:rw,noexec,nosuid,nodev,mode=0755"]`, writable bind mount for `/etc/resolv.conf` (updated in-place with `O_TRUNC` + `O_NOFOLLOW`), and IPv6 disabled (`net.ipv6.conf.all.disable_ipv6=1`, `net.ipv6.conf.default.disable_ipv6=1`).
+- **Unraid exception (`SEC-04`):** the Unraid template runs the sidecar **without `--read-only`** and without a resolv.conf bind mount, so it writes VPN DNS into Docker's own `/etc/resolv.conf`, which the companion shares. Compensating controls: `FROM scratch` rootfs with one static binary, `cap_drop` ALL + `NET_ADMIN` only, `no-new-privileges`, and a `--read-only` zero-cap companion. `T20` still tests the `--read-only` + bind-mount variant; a separate harness case tests the writable-rootfs variant. See [docs/security-audit.md](docs/security-audit.md) and `DECISIONS.md`.
 - **Companion torrent container (`transmission-vpn`):** `network_mode: "service:vpn"`, `cap_drop: [ALL]` (zero capabilities, preventing `AF_PACKET` raw sockets), `read_only: true`, `security_opt: ["no-new-privileges:true"]`, `depends_on: vpn: { condition: service_healthy, restart: true }`.
 - **RPC & Transmission safety:**
   - Enable Transmission RPC authentication (`rpc-authentication-required: true` with strong credentials) in production and narrow `RPC_ALLOW_CIDR` to the smallest trusted LAN CIDR(s) rather than leaving all RFC1918 space open.
@@ -98,6 +102,12 @@ Build the product image:
 ```sh
 docker build -f docker/Dockerfile -t vpn-sidecar:dev .
 ```
+
+### Published image and Unraid
+
+CI (`publish` job in `.github/workflows/ci.yml`) pushes multi-arch (`linux/amd64`, `linux/arm64`) `ghcr.io/1um-org/rusty-vpn-sidecar` after all gates pass: `latest` + `sha-<short>` on `main`, `vX.Y.Z` on `v*` tags. The repo is private, so make the package public once in GitHub package settings (Package settings -> Change visibility), or Unraid cannot pull it without `docker login`.
+
+`unraid/rusty-vpn-sidecar.xml` is the Unraid Docker template (bridge network, `PIA_REGION`, `PIA_USER`/`PIA_PASS`, port `9091` for the companion Transmission, `/run/vpn` for `forwarded_port`). Transmission joins with Network Type `Container: rusty-vpn-sidecar` and must be restarted whenever the sidecar is recreated.
 
 ## Verification & Tests
 

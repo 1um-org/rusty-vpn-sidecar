@@ -33,6 +33,12 @@ allow = [
     "Unlicense",
 ]
 confidence-threshold = 0.8
+# webpki-roots: Mozilla CA root data in a pure-Rust data crate, needed only to
+# verify the public TLS cert of serverlist.piaservers.net (PIA_REGION). Defense
+# in depth: PIA's RSA signature over the server list is the root of trust.
+exceptions = [
+    { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+]
 
 [licenses.private]
 ignore = true

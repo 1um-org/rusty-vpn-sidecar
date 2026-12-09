@@ -1,0 +1,35 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>rusty-vpn-sidecar</Name>
+  <Repository>ghcr.io/1um-org/rusty-vpn-sidecar:latest</Repository>
+  <Network>bridge</Network>
+  <MyIP/>
+  <Shell/>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/1um-org/rusty-vpn-sidecar</Support>
+  <Project>https://github.com/1um-org/rusty-vpn-sidecar</Project>
+  <Overview>PIA WireGuard VPN sidecar with a kill switch for a torrent client (rusty-transmission). The kill switch blocks all traffic outside the tunnel; if the tunnel is down, nothing gets out.&#xD;
+&#xD;
+Network Type must stay Bridge: PIA_REGION looks up PIA's signed server list once at startup through the Docker bridge DNS (custom networks only offer 127.0.0.11, which the sidecar refuses).&#xD;
+&#xD;
+Transmission joins this container's network (Network Type: Container, rusty-vpn-sidecar), so its RPC port 9091 is published here. Transmission remote clients reach http://[IP]:9091/transmission/rpc. Restart Transmission whenever this container is recreated (Docker does not reattach it).&#xD;
+&#xD;
+The forwarded PIA port is written to /run/vpn/forwarded_port; map the same host folder into Transmission.</Overview>
+  <Category>Network:VPN Downloaders:</Category>
+  <WebUI/>
+  <TemplateURL/>
+  <Icon/>
+  <ExtraParams>--cap-drop=ALL --cap-add=NET_ADMIN --security-opt=no-new-privileges:true --sysctl=net.ipv6.conf.all.disable_ipv6=1 --sysctl=net.ipv6.conf.default.disable_ipv6=1</ExtraParams>
+  <PostArgs/>
+  <CPUset/>
+  <DonateText/>
+  <DonateLink/>
+  <Requires>Kernel WireGuard module (wireguard) on the host.</Requires>
+  <Config Name="Transmission RPC" Target="9091" Default="9091" Mode="tcp" Description="Transmission RPC, published here because Transmission has no network of its own." Type="Port" Display="always" Required="true" Mask="false">9091</Config>
+  <Config Name="VPN run folder" Target="/run/vpn" Default="/mnt/user/appdata/rusty-vpn-sidecar/run" Mode="rw" Description="Holds forwarded_port (the PIA forwarded port) for Transmission." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/rusty-vpn-sidecar/run</Config>
+  <Config Name="PIA region" Target="PIA_REGION" Default="br" Mode="" Description="PIA region id, e.g. br, us_florida, de_berlin. Ids are the &quot;id&quot; fields in https://serverlist.piaservers.net/vpninfo/servers/v6. With PIA_PF_ENABLED=true the region must support port forwarding." Type="Variable" Display="always" Required="true" Mask="false">br</Config>
+  <Config Name="PIA username" Target="PIA_USER" Default="" Mode="" Description="PIA account username." Type="Variable" Display="always" Required="true" Mask="false"/>
+  <Config Name="PIA password" Target="PIA_PASS" Default="" Mode="" Description="PIA account password." Type="Variable" Display="always" Required="true" Mask="true"/>
+  <Config Name="PIA port forwarding" Target="PIA_PF_ENABLED" Default="true" Mode="" Description="true or false. Enables PIA port forwarding for inbound peers." Type="Variable" Display="always" Required="false" Mask="false">true</Config>
+  <Config Name="RPC allowed networks" Target="RPC_ALLOW_CIDR" Default="10.0.0.0/8,172.16.0.0/12,192.168.0.0/16" Mode="" Description="Comma-separated IPv4 CIDRs allowed to reach port 9091. Narrow it to your LAN, e.g. 192.168.1.0/24." Type="Variable" Display="always" Required="false" Mask="false">10.0.0.0/8,172.16.0.0/12,192.168.0.0/16</Config>
+</Container>

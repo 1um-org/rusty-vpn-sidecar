@@ -99,6 +99,7 @@ All `27` findings (`SEC-01..13`, `FC-01..05`, `SECRET-01..02`, `SC-01..03`, `KIS
   - `docs/plan/SPEC.md` and `README.md`: hardened Compose specification and `cap_drop`/`read_only`/`no-new-privileges` requirements documented.
 - **Status:** `FIXED` — commits `336810e`, `cbbdb8f`, plus Wave 5B `docs/plan/SPEC.md`/`README.md` reconciliation.
 - **Verification Evidence:** Harness `T20 PASS` (`crates/harness/src/tests/t20.rs:23-196` checks `docker inspect`, `/proc/1/status` `CapEff`/`NoNewPrivs`, `/proc/1/mounts` `/` `ro`, and `touch /etc/ro_probe` failure) and `T15 PASS` (unprivileged `cap_drop: [ALL]` probe).
+- **Accepted exception (Unraid template, 2026-12-09, see `DECISIONS.md`):** `unraid/rusty-vpn-sidecar.xml` runs the sidecar **without `--read-only`**. Unraid has no Compose and no host bind file for `/etc/resolv.conf`, so the sidecar writes VPN DNS into Docker's own `/etc/resolv.conf`, which the companion shares via `--network container:rusty-vpn-sidecar`. Compensating controls: `FROM scratch` rootfs holding one static binary (no shell, no tools), `--cap-drop=ALL --cap-add=NET_ADMIN`, `no-new-privileges:true`, IPv6 sysctls; the companion keeps `--read-only` and zero capabilities. `T20` keeps testing the `--read-only` + bind-mounted resolv.conf variant; a separate harness case covers the writable-rootfs variant (companion sees VPN DNS through the shared Docker resolv.conf).
 
 #### `SEC-05` — Docker Embedded DNS `127.0.0.11` Loopback Exfiltration Channel
 - **ID:** `SEC-05`
