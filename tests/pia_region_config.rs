@@ -19,20 +19,51 @@ fn region_parses_with_optional_overrides() {
         panic!("expected region mode");
     };
     assert_eq!(src.region.as_str(), "us_florida");
-    assert_eq!((src.pubkey_path, src.ca_path), (None, None));
+    assert_eq!(src.pubkey_path, None);
+    assert_eq!(env.outer_ca, None);
 
     let env = PiaEnv::from_pairs([
         ("PIA_REGION", "br"),
         ("PIA_SERVERLIST_PUBKEY", "/pia/list.pub"),
-        ("PIA_SERVERLIST_CA", "/pia/list-ca.crt"),
+        ("PIA_OUTER_CA", "/pia/outer-ca.crt"),
         TOKEN,
     ])
     .unwrap();
+    assert_eq!(env.outer_ca, Some(PathBuf::from("/pia/outer-ca.crt")));
     let PiaServerSource::Region(src) = env.servers else {
         panic!("expected region mode");
     };
     assert_eq!(src.pubkey_path, Some(PathBuf::from("/pia/list.pub")));
-    assert_eq!(src.ca_path, Some(PathBuf::from("/pia/list-ca.crt")));
+}
+
+#[test]
+fn outer_ca_needs_region_or_user_pass() {
+    let pinned = [
+        ("PIA_SERVER_IP", "198.51.100.10"),
+        ("PIA_SERVER_CN", "lon401"),
+        ("PIA_OUTER_CA", "/pia/outer-ca.crt"),
+    ];
+    let msg = err_text(&[pinned[0], pinned[1], pinned[2], TOKEN]);
+    assert!(msg.contains("PIA_OUTER_CA requires"), "{msg}");
+    let env = PiaEnv::from_pairs([
+        pinned[0],
+        pinned[1],
+        pinned[2],
+        ("PIA_USER", "u1"),
+        ("PIA_PASS", "p1"),
+    ])
+    .unwrap();
+    assert_eq!(env.outer_ca, Some(PathBuf::from("/pia/outer-ca.crt")));
+}
+
+#[test]
+fn removed_authv3_settings_fail_with_a_clear_message() {
+    for key in ["PIA_META_IP", "PIA_META_CN", "PIA_AUTH_PORT"] {
+        let msg = err_text(&[("PIA_REGION", "br"), (key, "x"), TOKEN]);
+        assert!(msg.contains(key) && msg.contains("no longer used"), "{msg}");
+    }
+    let msg = err_text(&[("PIA_REGION", "br"), ("PIA_SERVERLIST_CA", "/x"), TOKEN]);
+    assert!(msg.contains("unknown PIA environment variable"), "{msg}");
 }
 
 #[test]
@@ -40,8 +71,6 @@ fn region_is_mutually_exclusive_with_each_pinned_key() {
     for (key, value) in [
         ("PIA_SERVER_IP", "198.51.100.10"),
         ("PIA_SERVER_CN", "lon401"),
-        ("PIA_META_IP", "203.0.113.5"),
-        ("PIA_META_CN", "meta.example"),
     ] {
         let msg = err_text(&[("PIA_REGION", "br"), (key, value), TOKEN]);
         assert!(
@@ -52,19 +81,17 @@ fn region_is_mutually_exclusive_with_each_pinned_key() {
 }
 
 #[test]
-fn serverlist_overrides_require_region() {
-    for key in ["PIA_SERVERLIST_PUBKEY", "PIA_SERVERLIST_CA"] {
-        let msg = err_text(&[
-            ("PIA_SERVER_IP", "198.51.100.10"),
-            ("PIA_SERVER_CN", "lon401"),
-            (key, "/pia/file"),
-            TOKEN,
-        ]);
-        assert!(
-            msg.contains(key) && msg.contains("requires PIA_REGION"),
-            "{msg}"
-        );
-    }
+fn serverlist_pubkey_requires_region() {
+    let msg = err_text(&[
+        ("PIA_SERVER_IP", "198.51.100.10"),
+        ("PIA_SERVER_CN", "lon401"),
+        ("PIA_SERVERLIST_PUBKEY", "/pia/file"),
+        TOKEN,
+    ]);
+    assert!(
+        msg.contains("PIA_SERVERLIST_PUBKEY") && msg.contains("requires PIA_REGION"),
+        "{msg}"
+    );
 }
 
 #[test]

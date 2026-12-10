@@ -15,13 +15,13 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use common::{
-    expected_bootstrap_ruleset, expected_drop_all_ruleset, expected_runtime_ruleset,
-    expected_serverlist_bootstrap_ruleset,
+    expected_bootstrap_ruleset, expected_drop_all_ruleset, expected_outer_bootstrap_ruleset,
+    expected_runtime_ruleset,
 };
 use vpn_sidecar::env::{Ipv4Cidr, MAX_RPC_CIDRS, MAX_RPC_PORTS};
 use vpn_sidecar::firewall::{
-    apply_bootstrap, apply_drop_all, apply_runtime, apply_serverlist_bootstrap,
-    RuntimeFirewallConfig, TABLE,
+    apply_bootstrap, apply_drop_all, apply_outer_bootstrap, apply_runtime, RuntimeFirewallConfig,
+    TABLE,
 };
 use vpn_sidecar::net::{self, Nl};
 use vpn_sidecar::startup::{startup, LinuxSteps};
@@ -125,20 +125,17 @@ fn atomic_transitions_drop_all_bootstrap_and_runtime() {
 
     // PIA_REGION: DNS-only, then HTTPS-only to the server list, then bootstrap
     let dns = [Ipv4Addr::new(192, 0, 2, 53), Ipv4Addr::new(192, 0, 2, 53)];
-    apply_serverlist_bootstrap("ens3", &dns, &[]).expect("serverlist dns");
+    apply_outer_bootstrap("ens3", &dns, &[]).expect("serverlist dns");
     let dns_out = table_listing();
-    assert_eq!(
-        dns_out,
-        expected_serverlist_bootstrap_ruleset("ens3", &dns, &[])
-    );
+    assert_eq!(dns_out, expected_outer_bootstrap_ruleset("ens3", &dns, &[]));
     assert!(dns_out.contains("udp dport 53 accept"));
     assert!(!dns_out.contains("tcp"), "DNS step must not allow TCP");
     let list = [Ipv4Addr::new(198, 51, 100, 20)];
-    apply_serverlist_bootstrap("ens3", &[], &list).expect("serverlist https");
+    apply_outer_bootstrap("ens3", &[], &list).expect("serverlist https");
     let list_out = table_listing();
     assert_eq!(
         list_out,
-        expected_serverlist_bootstrap_ruleset("ens3", &[], &list)
+        expected_outer_bootstrap_ruleset("ens3", &[], &list)
     );
     assert!(!list_out.contains("udp"), "HTTPS step must not allow UDP");
     apply_bootstrap("ens3", &targets).expect("bootstrap after serverlist");
@@ -412,8 +409,8 @@ fn expected_bootstrap_ruleset_dedups_targets() {
 }
 
 #[test]
-fn expected_serverlist_bootstrap_ruleset_has_udp53_and_tcp443_only() {
-    let s = expected_serverlist_bootstrap_ruleset(
+fn expected_outer_bootstrap_ruleset_has_udp53_and_tcp443_only() {
+    let s = expected_outer_bootstrap_ruleset(
         "ens3",
         &[Ipv4Addr::new(192, 0, 2, 53)],
         &[Ipv4Addr::new(198, 51, 100, 20)],

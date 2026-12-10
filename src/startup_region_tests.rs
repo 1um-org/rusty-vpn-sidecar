@@ -24,7 +24,7 @@ async fn region_mode_resolves_servers_before_bootstrap_and_uses_them() {
             "validate_net",
             "tunnel_down",
             "clear_tunnel_routing",
-            "resolve_region",
+            "outer_bootstrap",
             "bootstrap_fw",
             "pia_register",
             "tunnel",
@@ -34,15 +34,15 @@ async fn region_mode_resolves_servers_before_bootstrap_and_uses_them() {
     );
     assert_eq!(
         steps.bootstrap_targets,
-        Some(vec![
-            (Ipv4Addr::new(198, 51, 100, 78), 443),
-            (Ipv4Addr::new(198, 51, 100, 77), 1337),
-        ])
+        Some(vec![(Ipv4Addr::new(198, 51, 100, 77), 1337)])
     );
-    assert!(logs.iter().any(|l| l == "resolve PIA region"));
+    assert!(logs
+        .iter()
+        .any(|l| l == "outer bootstrap (PIA server list / token)"));
+    assert!(logs.iter().any(|l| l == "PIA token acquired"));
     assert!(
-        logs.iter().any(|l| l
-            == "PIA region br: wg region401 198.51.100.77, meta region401 198.51.100.78"),
+        logs.iter()
+            .any(|l| l == "PIA region br: wg region401 198.51.100.77"),
         "{logs:?}"
     );
     assert_eq!(logs.last().map(String::as_str), Some("startup complete"));
@@ -52,14 +52,14 @@ async fn region_mode_resolves_servers_before_bootstrap_and_uses_them() {
 async fn region_resolve_error_rolls_back_to_drop_all() {
     let mut steps = Fake {
         env_pairs: region_env(),
-        fail: Some("resolve_region"),
+        fail: Some("outer_bootstrap"),
         ..Fake::good()
     };
     let (res, logs) = run(&mut steps).await;
-    assert_eq!(res.unwrap_err(), "resolve_region failed");
+    assert_eq!(res.unwrap_err(), "outer_bootstrap failed");
     assert_eq!(
         steps.calls[5..],
-        ["resolve_region", "tunnel_down", "drop_all"]
+        ["outer_bootstrap", "tunnel_down", "drop_all"]
     );
     assert_eq!(steps.bootstrap_targets, None);
     assert_eq!(steps.pf_enabled, None);
@@ -74,6 +74,6 @@ async fn pinned_mode_never_resolves_a_region() {
     };
     let (res, logs) = run(&mut steps).await;
     assert!(res.is_ok(), "{res:?}");
-    assert!(!steps.calls.contains(&"resolve_region"));
-    assert!(!logs.iter().any(|l| l == "resolve PIA region"));
+    assert!(!steps.calls.contains(&"outer_bootstrap"));
+    assert!(!logs.iter().any(|l| l.starts_with("outer bootstrap")));
 }

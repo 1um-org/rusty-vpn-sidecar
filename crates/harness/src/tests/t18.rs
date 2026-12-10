@@ -1,10 +1,13 @@
-//! T18: Fake-PIA TLS zero-DNS bootstrap + port-forwarding lifecycle E2E.
+//! T18: Fake-PIA TLS bootstrap + port-forwarding lifecycle E2E.
 //!
 //! Containerized counterpart to the netns-isolated privileged integration test
 //! `cargo run -p priv-runner --locked -- pia` (`tests/pia.rs`), exercising the
-//! compiled `vpn-sidecar:dev` container with `VPN_MODE=pia`, SAN/CN-only TLS
-//! verification, zero-DNS bootstrap, and `/run/vpn/forwarded_port` + `wg0` nft
-//! lifecycle (initial acquisition -> rotation P1->P2 -> FailAll close).
+//! compiled `vpn-sidecar:dev` container with `VPN_MODE=pia`, pinned servers and
+//! `PIA_USER`/`PIA_PASS`: the token comes from fake-pia's `POST
+//! /api/client/v2/token` (resolved at fake-pia's DNS, `PIA_OUTER_CA`), then
+//! SAN/CN-only TLS `/addKey` and `/run/vpn/forwarded_port` + `wg0` nft
+//! lifecycle (initial acquisition -> rotation P1->P2 -> FailAll close). No DNS
+//! query reaches the internet resolver.
 use super::window;
 use crate::docker::{self, Compose};
 use crate::pcap;
@@ -20,6 +23,8 @@ const PORT_FILE: &str = "/run/vpn/forwarded_port";
 pub fn run() -> Result<()> {
     docker::require_sidecar()?;
     let mut compose = Compose::new("t18")?;
+    let resolv = compose.run_dir.join("resolv").join("resolv.conf");
+    crate::keys::write_file_checked(&resolv, "nameserver 10.231.0.2\n", 0o666)?;
     let fake_pia_ctx = docker::workspace_root()?.join("tests/harness/fake-pia");
     let server_pub = compose.run_dir.join("keys").join("server.pub");
     let override_yaml = format!(
@@ -49,7 +54,8 @@ pub fn run() -> Result<()> {
          \x20       condition: service_started\n\
          \n\
          \x20 vpn:\n\
-         \x20   tmpfs: !reset []\n\
+         \x20   tmpfs: !override\n\
+         \x20     - /var/lib/vpn-sidecar:rw,noexec,nosuid,nodev,mode=0700\n\
          \x20   volumes:\n\
          \x20     - pia-certs:/pia:ro\n\
          \x20     - pia-run:/run/vpn:rw\n\
@@ -57,9 +63,6 @@ pub fn run() -> Result<()> {
          \x20     VPN_MODE: \"pia\"\n\
          \x20     PIA_SERVER_IP: \"10.231.0.2\"\n\
          \x20     PIA_SERVER_CN: \"wg.pia.test\"\n\
-         \x20     PIA_META_IP: \"10.231.0.2\"\n\
-         \x20     PIA_META_CN: \"meta.pia.test\"\n\
-         \x20     PIA_AUTH_PORT: \"443\"\n\
          \x20     PIA_WG_API_PORT: \"1337\"\n\
          \x20     PIA_USER: \"piauser\"\n\
          \x20     PIA_PASS: \"piapass\"\n\
@@ -68,6 +71,7 @@ pub fn run() -> Result<()> {
          \x20     PIA_PF_KEEPALIVE_SECS: \"2\"\n\
          \x20     PIA_PORT_FILE: \"{PORT_FILE}\"\n\
          \x20     PIA_CA_CERT: \"/pia/ca.crt\"\n\
+         \x20     PIA_OUTER_CA: \"/pia/ca.crt\"\n\
          \x20     PIA_DNS: \"10.232.0.10\"\n\
          \x20   depends_on:\n\
          \x20     fake-pia:\n\
@@ -94,7 +98,7 @@ fn check(compose: &Compose) -> Result<()> {
     window::wait_pcap_ready(compose, "eth0.pcap")?;
     let post_boot_start = window::read_pcap(compose, "eth0.pcap")?.len();
 
-    // Zero DNS queries may occur during PIA bootstrap before the tunnel comes up.
+    // The token host is resolved at fake-pia; none reaches the internet resolver.
     let pre_dns = window::parse_dns_queries(&compose.logs("internet")?);
     if !pre_dns.is_empty() {
         return Err(format!(

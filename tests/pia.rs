@@ -21,9 +21,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use common::pki::{
-    encode_pem_cert, key_from_seed, make_ca_cert, make_leaf_cert, pkcs8_key_der, SanEntry,
-};
+use common::pki::{encode_pem_cert, key_from_seed, make_ca_cert, make_leaf_cert, pkcs8_key_der};
 use common::{expected_bootstrap_ruleset, expected_drop_all_ruleset, expected_runtime_ruleset};
 use futures::channel::{mpsc, oneshot};
 use futures::{SinkExt as _, StreamExt as _, TryStreamExt as _};
@@ -74,10 +72,8 @@ const WG_SRV_IFACE: &str = "wg-srv";
 
 const CLIENT_OUTER_IP: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 2);
 const GW_OUTER_IP: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 1);
-const META_IP: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 10);
 const SERVER_IP: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 20);
 
-const META_PORT: u16 = 443;
 const WG_API_PORT: u16 = 1337;
 const WG_LISTEN_PORT: u16 = 51820;
 const PF_PORT: u16 = 19999;
@@ -86,11 +82,8 @@ const SERVER_VIP: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 1);
 const PEER_TUN_IP: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 2);
 const DNS_IP: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 53);
 
-const META_CN: &str = "meta.pia.test";
 const SERVER_CN: &str = "wg.pia.test";
 
-const TEST_USER: &str = "piauser";
-const TEST_PASS: &str = "piapass";
 const TEST_TOKEN: &str = "tok+e2e/1=";
 
 const PF_PORT_1: u16 = 41234;
@@ -105,9 +98,6 @@ const ENV_KEYS: &[&str] = &[
     "RPC_ALLOW_CIDR",
     "PIA_SERVER_IP",
     "PIA_SERVER_CN",
-    "PIA_META_IP",
-    "PIA_META_CN",
-    "PIA_AUTH_PORT",
     "PIA_WG_API_PORT",
     "PIA_PF_ENABLED",
     "PIA_PF_PORT",
@@ -444,10 +434,6 @@ async fn spawn_peer_netns(
                             addr: IpAddr::V4(GW_OUTER_IP),
                             prefix: 24,
                         },
-                        IpCidr {
-                            addr: IpAddr::V4(META_IP),
-                            prefix: 32,
-                        },
                     ],
                 )
                 .await
@@ -485,17 +471,6 @@ async fn spawn_peer_netns(
                 .expect("wg-srv add 10.200.0.1/24");
 
                 // Ephemeral leaf certs + TLS acceptors
-                let meta_key = key_from_seed(51);
-                let meta_cert = make_leaf_cert(
-                    &ca_cn,
-                    &ca_key,
-                    &[META_CN],
-                    &meta_key,
-                    Some(&[SanEntry::Dns(META_CN)]),
-                    b"400101000000Z",
-                );
-                let meta_acc = build_tls_acceptor(meta_cert, &meta_key);
-
                 let wg_cert_key = key_from_seed(52);
                 // CN-only cert (no SAN) matching real PIA WireGuard API servers
                 let wg_cert = make_leaf_cert(
@@ -508,11 +483,6 @@ async fn spawn_peer_netns(
                 );
                 let wg_acc = build_tls_acceptor(wg_cert, &wg_cert_key);
 
-                let meta_listener = TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(
-                    META_IP, META_PORT,
-                )))
-                .await
-                .expect("bind meta 443");
                 let wg_listener = TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(
                     SERVER_IP,
                     WG_API_PORT,
@@ -525,37 +495,7 @@ async fn spawn_peer_netns(
                 .await
                 .expect("bind pf 19999");
 
-                // 1) Meta auth server (/authv3/generateToken)
-                let expected_basic =
-                    format!("Authorization: Basic {}", STANDARD.encode(format!("{TEST_USER}:{TEST_PASS}")));
-                let meta_task = tokio::spawn(async move {
-                    loop {
-                        let Ok((sock, _)) = meta_listener.accept().await else {
-                            break;
-                        };
-                        let acc = meta_acc.clone();
-                        let auth_hdr = expected_basic.clone();
-                        tokio::spawn(async move {
-                            let Ok(mut tls) = acc.accept(sock).await else {
-                                return;
-                            };
-                            let Ok(req) = read_http_head(&mut tls).await else {
-                                return;
-                            };
-                            let first = req.lines().next().unwrap_or("");
-                            if first.starts_with("GET /authv3/generateToken ")
-                                && req.lines().any(|l| l == auth_hdr)
-                            {
-                                let body = format!(r#"{{"token":"{TEST_TOKEN}"}}"#);
-                                let _ = write_http_json(&mut tls, 200, &body).await;
-                            } else {
-                                let _ = write_http_json(&mut tls, 401, r#"{"status":"ERR"}"#).await;
-                            }
-                        });
-                    }
-                });
-
-                // 2) WG registration server (/addKey)
+                // 1) WG registration server (/addKey)
                 let wg_acc_api = wg_acc.clone();
                 let wg_task = tokio::spawn(async move {
                     loop {
@@ -620,7 +560,7 @@ async fn spawn_peer_netns(
                     }
                 });
 
-                // 3) PF server over tunnel (10.200.0.1:19999)
+                // 2) PF server over tunnel (10.200.0.1:19999)
                 let pf_task = tokio::spawn(async move {
                     loop {
                         let Ok((sock, _)) = pf_listener.accept().await else {
@@ -698,7 +638,7 @@ async fn spawn_peer_netns(
                     }
                 });
 
-                // 4) Probe worker running inside peer netns
+                // 3) Probe worker running inside peer netns
                 let probe_task = tokio::spawn(async move {
                     let mut used_udp_sports: HashSet<u16> = HashSet::new();
                     while let Some(cmd) = probe_rx.next().await {
@@ -765,7 +705,6 @@ async fn spawn_peer_netns(
                 srv_up_tx.send(()).expect("signal servers up");
                 let _ = shutdown_rx.await;
 
-                meta_task.abort();
                 wg_task.abort();
                 pf_task.abort();
                 probe_task.abort();
@@ -1040,18 +979,17 @@ fn set_common_pia_env(ca_path: &Path, port_file: &Path, server_cn: &str) {
     std::env::set_var("RPC_ALLOW_CIDR", "198.51.100.0/24");
     std::env::set_var("PIA_SERVER_IP", SERVER_IP.to_string());
     std::env::set_var("PIA_SERVER_CN", server_cn);
-    std::env::set_var("PIA_META_IP", META_IP.to_string());
-    std::env::set_var("PIA_META_CN", META_CN);
-    std::env::set_var("PIA_AUTH_PORT", META_PORT.to_string());
     std::env::set_var("PIA_WG_API_PORT", WG_API_PORT.to_string());
     std::env::set_var("PIA_PF_ENABLED", "true");
     std::env::set_var("PIA_PF_PORT", PF_PORT.to_string());
     std::env::set_var("PIA_PORT_FILE", port_file.as_os_str());
     std::env::set_var("PIA_PF_KEEPALIVE_SECS", "1");
     std::env::set_var("PIA_CA_CERT", ca_path.as_os_str());
-    std::env::set_var("PIA_USER", TEST_USER);
-    std::env::set_var("PIA_PASS", TEST_PASS);
-    std::env::remove_var("PIA_TOKEN");
+    // PIA_TOKEN: the v2 token POST needs DNS and WebPKI; it is covered by
+    // the loopback unit tests (pia::token) and harness T18/T21.
+    std::env::remove_var("PIA_USER");
+    std::env::remove_var("PIA_PASS");
+    std::env::set_var("PIA_TOKEN", TEST_TOKEN);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1138,10 +1076,7 @@ async fn fake_pia_tls_bootstrap_pf_lifecycle_and_fail_closed_e2e() {
             let boot_tbl = table_listing();
             assert_eq!(
                 boot_tbl,
-                expected_bootstrap_ruleset(
-                    OUTER_IFACE,
-                    &[(META_IP, META_PORT), (SERVER_IP, WG_API_PORT)],
-                )
+                expected_bootstrap_ruleset(OUTER_IFACE, &[(SERVER_IP, WG_API_PORT)],)
             );
             assert!(!boot_tbl.contains("wg0"));
             assert!(!boot_tbl.contains(&RPC_PORT.to_string()));
@@ -1167,8 +1102,8 @@ async fn fake_pia_tls_bootstrap_pf_lifecycle_and_fail_closed_e2e() {
     let rt_tbl = table_listing();
     assert_eq!(rt_tbl, expected_runtime_ruleset(&base_fw_cfg));
     assert!(
-        !rt_tbl.contains(&META_IP.to_string()),
-        "bootstrap IP leaked into runtime"
+        !rt_tbl.contains(&WG_API_PORT.to_string()),
+        "bootstrap port leaked into runtime"
     );
 
     let tunnel = KernelTunnel::new("wg0");

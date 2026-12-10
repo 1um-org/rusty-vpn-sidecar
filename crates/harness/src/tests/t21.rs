@@ -1,7 +1,8 @@
-//! T21: `PIA_REGION` E2E. The sidecar resolves `serverlist.piaservers.net`
-//! over UDP/53 at the nameserver in its bind-mounted resolv.conf (fake-pia),
-//! downloads the RSA-signed server list over TLS (fake-pia CA via
-//! `PIA_SERVERLIST_CA`, fake-pia key via `PIA_SERVERLIST_PUBKEY`), picks region
+//! T21: `PIA_REGION` + `PIA_USER`/`PIA_PASS` E2E. The sidecar resolves
+//! `serverlist.piaservers.net` and `www.privateinternetaccess.com` over UDP/53
+//! at the nameserver in its bind-mounted resolv.conf (fake-pia), downloads the
+//! RSA-signed server list and POSTs for the token over TLS (fake-pia CA via
+//! `PIA_OUTER_CA`, fake-pia key via `PIA_SERVERLIST_PUBKEY`), picks region
 //! `test`, then runs the T18 PIA bootstrap + port forwarding against it.
 //! `net-holder` owns the sidecar's netns and runs tcpdump before `vpn`
 //! starts, so the pcap covers the whole pre-tunnel bootstrap.
@@ -17,6 +18,7 @@ use std::time::Duration;
 /// fake-pia: nameserver, server-list host, meta and WireGuard API address.
 const FAKE_PIA: Ipv4Addr = Ipv4Addr::new(10, 231, 0, 2);
 const LIST_HOST: &str = "serverlist.piaservers.net";
+const TOKEN_HOST: &str = "www.privateinternetaccess.com";
 const VPN_DNS: &str = "10.232.0.10";
 const HOLDER: &str = "net-holder";
 const PF_PORT: u16 = 41234;
@@ -118,8 +120,7 @@ fn vpn_yaml() -> String {
          \x20     VPN_MODE: \"pia\"\n\
          \x20     PIA_REGION: \"test\"\n\
          \x20     PIA_SERVERLIST_PUBKEY: \"/pia/serverlist.pub\"\n\
-         \x20     PIA_SERVERLIST_CA: \"/pia/ca.crt\"\n\
-         \x20     PIA_AUTH_PORT: \"443\"\n\
+         \x20     PIA_OUTER_CA: \"/pia/ca.crt\"\n\
          \x20     PIA_WG_API_PORT: \"1337\"\n\
          \x20     PIA_USER: \"piauser\"\n\
          \x20     PIA_PASS: \"piapass\"\n\
@@ -228,14 +229,31 @@ fn check_bootstrap_seen(pre: &[Packet], mac: [u8; 6]) -> Result<()> {
 }
 
 /// fake-pia logged exactly one query, `serverlist.piaservers.net` from the sidecar.
+/// Exactly one query each for the list host and the token host (in that
+/// order) from the sidecar, and exactly one token POST.
 fn check_list_queries(log: &str) -> Result<()> {
     let queries = window::parse_dns_queries(log);
-    match queries.as_slice() {
-        [(ip, name)] if ip == SIDECAR_LAN && name == LIST_HOST => Ok(()),
-        _ => Err(format!(
-            "fake-pia DNS log: expected exactly one {LIST_HOST} query from {SIDECAR_LAN}, got {queries:?}"
-        )),
+    let ok = matches!(
+        queries.as_slice(),
+        [(ip1, n1), (ip2, n2)]
+            if ip1 == SIDECAR_LAN && n1 == LIST_HOST && ip2 == SIDECAR_LAN && n2 == TOKEN_HOST
+    );
+    if !ok {
+        return Err(format!(
+            "fake-pia DNS log: expected one {LIST_HOST} then one {TOKEN_HOST} query from \
+             {SIDECAR_LAN}, got {queries:?}"
+        ));
     }
+    let posts = log
+        .lines()
+        .filter(|l| l.contains("fake-pia: token request"))
+        .count();
+    if posts != 1 {
+        return Err(format!(
+            "fake-pia log: expected one token request, got {posts}"
+        ));
+    }
+    Ok(())
 }
 
 /// After startup the shared resolver file holds only the sidecar's header and
@@ -324,14 +342,19 @@ mod tests {
 
     #[test]
     fn list_queries_and_resolv_checks() {
-        let one = "dns query from 10.231.0.10 name serverlist.piaservers.net\n";
-        assert!(check_list_queries(one).is_ok());
+        let list = "dns query from 10.231.0.10 name serverlist.piaservers.net\n";
+        let tok = "dns query from 10.231.0.10 name www.privateinternetaccess.com\n";
+        let post = "fake-pia: token request\n";
+        assert!(check_list_queries(&format!("{list}{tok}{post}")).is_ok());
+        assert!(check_list_queries(&format!("{list}{tok}")).is_err());
+        assert!(check_list_queries(&format!("{list}{tok}{post}{post}")).is_err());
+        assert!(check_list_queries(&format!("{tok}{list}{post}")).is_err());
+        assert!(check_list_queries(&format!("{list}{post}")).is_err());
         assert!(check_list_queries("").is_err());
-        assert!(check_list_queries(&format!("{one}{one}")).is_err());
-        assert!(
-            check_list_queries("dns query from 10.231.0.9 name serverlist.piaservers.net\n")
-                .is_err()
-        );
+        assert!(check_list_queries(&format!(
+            "dns query from 10.231.0.9 name serverlist.piaservers.net\n{tok}{post}"
+        ))
+        .is_err());
         let good = format!("{MANAGED_HEADER}\nnameserver 10.232.0.10\n");
         assert!(check_resolv(&good).is_ok());
         assert!(check_resolv("nameserver 10.232.0.10\n").is_err());

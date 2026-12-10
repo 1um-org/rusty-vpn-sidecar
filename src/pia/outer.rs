@@ -1,4 +1,8 @@
-//! `PIA_REGION` startup fetch: outer DNS, then PIA's signed server list over WebPKI TLS, each behind its own bootstrap firewall.
+//! The outer bootstrap: the HTTPS calls made before the tunnel, over the
+//! outer interface, by hostname. PIA's signed server list (`PIA_REGION`) and
+//! the token API (`PIA_USER`/`PIA_PASS`) share one firewall phase: UDP/53 to
+//! the outer nameservers only, then TCP/443 to the resolved addresses only.
+//! TLS verifies against the WebPKI roots (or `PIA_OUTER_CA` in the harness).
 
 use std::fmt;
 use std::net::Ipv4Addr;
@@ -6,7 +10,7 @@ use std::sync::Arc;
 
 use rustls_pki_types::TrustAnchor;
 
-use crate::pia::config::{PiaRegionSource, PiaServers};
+use crate::pia::config::{PiaRegionSource, PiaServers, RedactedString};
 use crate::pia::dns::DnsError;
 use crate::pia::http::{self, HttpError, HttpsTarget};
 use crate::pia::region::{self, RegionError, ServerListKey};
@@ -15,48 +19,58 @@ use crate::pia::tls::{self, TlsError};
 /// Resolver file holding the outer (pre-tunnel) nameservers.
 pub const RESOLV_CONF: &str = "/etc/resolv.conf";
 
-/// Errors while fetching, verifying, or reading PIA's server list.
+/// Errors of the outer bootstrap (server list and token).
 #[derive(Debug, PartialEq, Eq)]
-pub enum ServerListError {
+pub enum OuterError {
     /// Reading a local file (resolver, key or CA override) failed.
     File(String),
     Resolv(crate::net::resolv::ResolvError),
     Tls(TlsError),
     #[cfg(target_os = "linux")]
     Firewall(crate::firewall::FirewallError),
-    Dns(DnsError),
+    /// Resolving this host failed.
+    Dns(&'static str, DnsError),
     /// The last HTTPS error after trying every server-list address.
     Http(HttpError),
     Region(RegionError),
+    /// The token API failed (message holds no secrets).
+    Token(String),
 }
 
-impl fmt::Display for ServerListError {
+/// What the outer bootstrap fetched: the region's servers (`PIA_REGION`)
+/// and the token (`PIA_USER`/`PIA_PASS`).
+#[derive(Debug, Default)]
+pub struct OuterResult {
+    pub servers: Option<PiaServers>,
+    pub token: Option<RedactedString>,
+}
+
+impl fmt::Display for OuterError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ServerListError::File(e) => write!(f, "server list: {e}"),
-            ServerListError::Resolv(e) => write!(f, "server list: {e}"),
-            ServerListError::Tls(e) => write!(f, "server list TLS: {e}"),
+            OuterError::File(e) => write!(f, "server list: {e}"),
+            OuterError::Resolv(e) => write!(f, "outer bootstrap: {e}"),
+            OuterError::Tls(e) => write!(f, "server list TLS: {e}"),
             #[cfg(target_os = "linux")]
-            ServerListError::Firewall(e) => write!(f, "server list: {e}"),
-            ServerListError::Dns(e) => {
-                write!(f, "server list: resolve {}: {e}", region::SERVERLIST_HOST)
-            }
-            ServerListError::Http(e) => {
+            OuterError::Firewall(e) => write!(f, "outer bootstrap: {e}"),
+            OuterError::Dns(host, e) => write!(f, "outer bootstrap: resolve {host}: {e}"),
+            OuterError::Http(e) => {
                 write!(f, "server list: fetch {}: {e}", region::SERVERLIST_HOST)
             }
-            ServerListError::Region(e) => write!(f, "server list: {e}"),
+            OuterError::Region(e) => write!(f, "server list: {e}"),
+            OuterError::Token(e) => write!(f, "PIA token: {e}"),
         }
     }
 }
 
-impl std::error::Error for ServerListError {}
+impl std::error::Error for OuterError {}
 
 /// Builds a pure-Rust (`rustls_rustcrypto`) client config that verifies the
 /// server list host against the WebPKI roots (`webpki_roots`), or only against
-/// `override_anchor` when given (`PIA_SERVERLIST_CA`, test harness).
+/// `override_anchor` when given (`PIA_OUTER_CA`, test harness).
 pub fn build_webpki_client_config(
     override_anchor: Option<TrustAnchor<'static>>,
-) -> Result<Arc<rustls::ClientConfig>, ServerListError> {
+) -> Result<Arc<rustls::ClientConfig>, OuterError> {
     let roots = rustls::RootCertStore {
         roots: match override_anchor {
             Some(anchor) => vec![anchor],
@@ -66,41 +80,51 @@ pub fn build_webpki_client_config(
     let provider = Arc::new(rustls_rustcrypto::provider());
     let cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|e| ServerListError::Tls(TlsError::Config(e.to_string())))?
+        .map_err(|e| OuterError::Tls(TlsError::Config(e.to_string())))?
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(Arc::new(cfg))
 }
 
 /// Reads a local file (bounded, no symlinks).
-fn read_local_file(path: &std::path::Path, kind: &str) -> Result<Vec<u8>, ServerListError> {
+fn read_local_file(path: &std::path::Path, kind: &str) -> Result<Vec<u8>, OuterError> {
     crate::startup::read_bounded_file(path, crate::startup::MAX_CONFIG_BYTES, kind)
         .map(|raw| raw.to_vec())
-        .map_err(ServerListError::File)
+        .map_err(OuterError::File)
 }
 
-/// The list signing key (embedded, or `PIA_SERVERLIST_PUBKEY`) and the TLS
-/// config (WebPKI roots, or `PIA_SERVERLIST_CA`), loaded before any traffic.
-fn load_trust(
-    src: &PiaRegionSource,
-) -> Result<(ServerListKey, Arc<rustls::ClientConfig>), ServerListError> {
-    let key = match &src.pubkey_path {
+/// The list signing key (embedded, or `PIA_SERVERLIST_PUBKEY`).
+fn load_key(src: &PiaRegionSource) -> Result<ServerListKey, OuterError> {
+    Ok(match &src.pubkey_path {
         Some(path) => {
             let pem = read_local_file(path, "server-list public key")?;
             let text = std::str::from_utf8(&pem)
-                .map_err(|_| ServerListError::Region(RegionError::PublicKey))?;
-            ServerListKey::from_pem(text).map_err(ServerListError::Region)?
+                .map_err(|_| OuterError::Region(RegionError::PublicKey))?;
+            ServerListKey::from_pem(text).map_err(OuterError::Region)?
         }
-        None => ServerListKey::embedded().map_err(ServerListError::Region)?,
-    };
-    let anchor = match &src.ca_path {
+        None => ServerListKey::embedded().map_err(OuterError::Region)?,
+    })
+}
+
+/// The outer TLS config: WebPKI roots, or only the `PIA_OUTER_CA` override.
+fn outer_tls_config(
+    ca_path: Option<&std::path::Path>,
+) -> Result<Arc<rustls::ClientConfig>, OuterError> {
+    let anchor = match ca_path {
         Some(path) => {
-            let pem = read_local_file(path, "server-list CA certificate")?;
-            Some(tls::load_trust_anchor_from_pem(&pem).map_err(ServerListError::Tls)?)
+            let pem = read_local_file(path, "outer CA certificate")?;
+            Some(tls::load_trust_anchor_from_pem(&pem).map_err(OuterError::Tls)?)
         }
         None => None,
     };
-    Ok((key, build_webpki_client_config(anchor)?))
+    build_webpki_client_config(anchor)
+}
+
+/// `a` then the addresses of `b` not already in `a`.
+fn union_ips(a: &[Ipv4Addr], b: &[Ipv4Addr]) -> Vec<Ipv4Addr> {
+    let mut out = a.to_vec();
+    out.extend(b.iter().filter(|ip| !a.contains(ip)));
+    out
 }
 
 /// GETs the signed list from each address in turn; returns the first body or
@@ -109,7 +133,7 @@ async fn download_list(
     ips: &[Ipv4Addr],
     port: u16,
     tls_config: &Arc<rustls::ClientConfig>,
-) -> Result<Vec<u8>, ServerListError> {
+) -> Result<Vec<u8>, OuterError> {
     let mut last = HttpError::InvalidRequest("no server-list address");
     for &ip in ips {
         let target = HttpsTarget {
@@ -131,7 +155,7 @@ async fn download_list(
             Err(e) => last = e,
         }
     }
-    Err(ServerListError::Http(last))
+    Err(OuterError::Http(last))
 }
 
 /// Verifies `raw` with `key` and picks `src.region`'s servers.
@@ -140,44 +164,89 @@ fn pick_region(
     key: &ServerListKey,
     src: &PiaRegionSource,
     pf_enabled: bool,
-) -> Result<PiaServers, ServerListError> {
-    let json = region::verify_signed_list(raw, key).map_err(ServerListError::Region)?;
-    region::select_region(json, &src.region, pf_enabled).map_err(ServerListError::Region)
+) -> Result<PiaServers, OuterError> {
+    let json = region::verify_signed_list(raw, key).map_err(OuterError::Region)?;
+    region::select_region(json, &src.region, pf_enabled).map_err(OuterError::Region)
 }
 
-/// Picks the PIA servers of `src.region`: reads the outer nameservers from
-/// [`RESOLV_CONF`] (or the copy saved at the first start), opens UDP/53 to
-/// them only, resolves the list host, opens TCP/443 to its addresses only,
-/// downloads and verifies the signed list, and selects the region (with port forwarding when `pf_enabled`). The caller
+/// Runs the outer bootstrap for `pia` on `outer_iface`: reads the outer
+/// nameservers from [`RESOLV_CONF`] (or the copy saved at the first start),
+/// opens UDP/53 to them only, resolves the server-list host (`PIA_REGION`)
+/// and the token host (`PIA_USER`/`PIA_PASS`), opens TCP/443 to those
+/// addresses only, then downloads and verifies the list and picks the region
+/// and POSTs for the token. Does nothing when neither is needed. The caller
 /// replaces the firewall afterwards, or restores drop-all on error.
 #[cfg(target_os = "linux")]
-pub async fn fetch_region_servers(
+pub async fn fetch_outer(
     outer_iface: &str,
-    src: &PiaRegionSource,
-    pf_enabled: bool,
-) -> Result<PiaServers, ServerListError> {
-    use crate::firewall::apply_serverlist_bootstrap;
+    pia: &crate::pia::config::PiaEnv,
+) -> Result<OuterResult, OuterError> {
+    use crate::firewall::{apply_outer_bootstrap, HTTPS_PORT};
+    use crate::pia::config::{PiaAuth, PiaServerSource};
+    use crate::pia::dns::{resolve_a, DEFAULT_TIMEOUT};
+    use crate::pia::token::{fetch_token, TOKEN_HOST};
 
-    let (key, tls_config) = load_trust(src)?;
+    let region = match &pia.servers {
+        PiaServerSource::Region(src) => Some((src, load_key(src)?)),
+        PiaServerSource::Pinned(_) => None,
+    };
+    let creds = match &pia.auth {
+        PiaAuth::UserPass { user, pass } => Some((user, pass)),
+        PiaAuth::Token(_) => None,
+    };
+    if region.is_none() && creds.is_none() {
+        return Ok(OuterResult::default());
+    }
+    let tls_config = outer_tls_config(pia.outer_ca.as_deref())?;
     let nameservers = crate::net::resolv::load_outer_nameservers(
         std::path::Path::new(RESOLV_CONF),
         std::path::Path::new(crate::net::resolv::SAVED_OUTER_NS),
     )
-    .map_err(ServerListError::Resolv)?;
+    .map_err(OuterError::Resolv)?;
 
-    apply_serverlist_bootstrap(outer_iface, &nameservers, &[])
-        .map_err(ServerListError::Firewall)?;
-    let ips = crate::pia::dns::resolve_a(
-        &nameservers,
-        region::SERVERLIST_HOST,
-        crate::pia::dns::DEFAULT_TIMEOUT,
-    )
-    .await
-    .map_err(ServerListError::Dns)?;
+    apply_outer_bootstrap(outer_iface, &nameservers, &[]).map_err(OuterError::Firewall)?;
+    let resolve = |host: &'static str| {
+        let ns = nameservers.clone();
+        async move {
+            resolve_a(&ns, host, DEFAULT_TIMEOUT)
+                .await
+                .map_err(|e| OuterError::Dns(host, e))
+        }
+    };
+    let list_ips = match region {
+        Some(_) => resolve(region::SERVERLIST_HOST).await?,
+        None => Vec::new(),
+    };
+    let token_ips = match creds {
+        Some(_) => resolve(TOKEN_HOST).await?,
+        None => Vec::new(),
+    };
 
-    apply_serverlist_bootstrap(outer_iface, &[], &ips).map_err(ServerListError::Firewall)?;
-    let raw = download_list(&ips, crate::firewall::HTTPS_PORT, &tls_config).await?;
-    pick_region(&raw, &key, src, pf_enabled)
+    let https = union_ips(&list_ips, &token_ips);
+    apply_outer_bootstrap(outer_iface, &[], &https).map_err(OuterError::Firewall)?;
+    let servers = match region {
+        Some((src, key)) => {
+            let raw = download_list(&list_ips, HTTPS_PORT, &tls_config).await?;
+            Some(pick_region(&raw, &key, src, pia.pf_enabled)?)
+        }
+        None => None,
+    };
+    let token = match creds {
+        Some((user, pass)) => Some(
+            fetch_token(
+                &token_ips,
+                HTTPS_PORT,
+                &tls_config,
+                user,
+                pass,
+                http::DEFAULT_TIMEOUT,
+            )
+            .await
+            .map_err(|e| OuterError::Token(e.to_string()))?,
+        ),
+        None => None,
+    };
+    Ok(OuterResult { servers, token })
 }
 
 #[cfg(test)]
@@ -201,7 +270,6 @@ mod tests {
         PiaRegionSource {
             region: PiaRegionId::parse(region).unwrap(),
             pubkey_path: pubkey.map(|f| PathBuf::from(FIXTURES).join(f)),
-            ca_path: None,
         }
     }
 
@@ -262,7 +330,7 @@ mod tests {
         let lo = [Ipv4Addr::LOCALHOST];
         let raw = download_list(&lo, port, &tls_config).await.unwrap();
         let src = source("br", Some("test.pub.pem"));
-        let (key, _) = load_trust(&src).unwrap();
+        let key = load_key(&src).unwrap();
         let servers = pick_region(&raw, &key, &src, true).unwrap();
         assert_eq!(servers.server_ip, Ipv4Addr::new(198, 51, 100, 10));
     }
@@ -275,7 +343,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, ServerListError::Http(HttpError::TlsHandshake(_))),
+            matches!(err, OuterError::Http(HttpError::TlsHandshake(_))),
             "{err:?}"
         );
 
@@ -285,33 +353,56 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, ServerListError::Http(HttpError::TlsHandshake(_))),
+            matches!(err, OuterError::Http(HttpError::TlsHandshake(_))),
             "{err:?}"
         );
         assert!(matches!(
             download_list(&[], port, &public).await,
-            Err(ServerListError::Http(HttpError::InvalidRequest(_)))
+            Err(OuterError::Http(HttpError::InvalidRequest(_)))
         ));
     }
 
     #[test]
     fn embedded_key_rejects_test_list_and_bad_key_files_fail() {
         let embedded = source("br", None);
-        let (key, _) = load_trust(&embedded).unwrap();
+        let key = load_key(&embedded).unwrap();
         assert_eq!(
             pick_region(SIGNED, &key, &embedded, true),
-            Err(ServerListError::Region(RegionError::BadSignature))
+            Err(OuterError::Region(RegionError::BadSignature))
         );
         assert!(matches!(
-            load_trust(&source("br", Some("missing.pem"))),
-            Err(ServerListError::File(_))
+            load_key(&source("br", Some("missing.pem"))),
+            Err(OuterError::File(_))
         ));
         assert_eq!(
-            load_trust(&source("br", Some("list.signed"))).unwrap_err(),
-            ServerListError::Region(RegionError::PublicKey)
+            load_key(&source("br", Some("list.signed"))).unwrap_err(),
+            OuterError::Region(RegionError::PublicKey)
         );
-        let mut bad_ca = source("br", None);
-        bad_ca.ca_path = Some(PathBuf::from(FIXTURES).join("test.pub.pem"));
-        assert!(matches!(load_trust(&bad_ca), Err(ServerListError::Tls(_))));
+        let bad_ca = PathBuf::from(FIXTURES).join("test.pub.pem");
+        assert!(matches!(
+            outer_tls_config(Some(&bad_ca)),
+            Err(OuterError::Tls(_))
+        ));
+    }
+
+    #[test]
+    fn union_keeps_order_and_drops_duplicates() {
+        let a = [
+            Ipv4Addr::new(198, 51, 100, 1),
+            Ipv4Addr::new(198, 51, 100, 2),
+        ];
+        let b = [
+            Ipv4Addr::new(198, 51, 100, 2),
+            Ipv4Addr::new(198, 51, 100, 3),
+        ];
+        assert_eq!(
+            union_ips(&a, &b),
+            vec![
+                Ipv4Addr::new(198, 51, 100, 1),
+                Ipv4Addr::new(198, 51, 100, 2),
+                Ipv4Addr::new(198, 51, 100, 3),
+            ]
+        );
+        assert_eq!(union_ips(&[], &b), b.to_vec());
     }
 }

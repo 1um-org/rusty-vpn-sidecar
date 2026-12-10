@@ -20,7 +20,8 @@ use crate::config::{parse, WgConfig};
 #[cfg(any(target_os = "linux", test))]
 use crate::env::{ResolvedEnv, SidecarEnv, VpnMode};
 #[cfg(any(target_os = "linux", test))]
-use crate::pia::config::{PiaEnv, PiaRegionSource, PiaServerSource, PiaServers};
+use crate::pia::config::{PiaAuth, PiaEnv, PiaServerSource, PiaServers, RedactedString};
+use crate::pia::outer::OuterResult;
 #[cfg(any(target_os = "linux", test))]
 use crate::pia::PiaRegistration;
 
@@ -153,19 +154,19 @@ impl Backend<'_> {
         }
     }
 
-    async fn resolve_region(
-        &mut self,
-        pia: &PiaEnv,
-        src: &PiaRegionSource,
-    ) -> Result<PiaServers, String> {
+    async fn outer_bootstrap(&mut self, pia: &PiaEnv) -> Result<OuterResult, String> {
         match self {
             #[cfg(target_os = "linux")]
-            Backend::Real(s) => s.resolve_region(pia, src).await,
+            Backend::Real(s) => s.outer_bootstrap(pia).await,
             #[cfg(test)]
             Backend::Fake(s) => {
-                let _ = (pia, src);
-                s.step("resolve_region")?;
-                Ok(tests::region_servers())
+                s.step("outer_bootstrap")?;
+                Ok(OuterResult {
+                    servers: matches!(pia.servers, PiaServerSource::Region(_))
+                        .then(tests::region_servers),
+                    token: matches!(pia.auth, PiaAuth::UserPass { .. })
+                        .then(|| RedactedString::new("fake-outer-tok".into())),
+                })
             }
         }
     }
@@ -187,13 +188,15 @@ impl Backend<'_> {
         pia: &PiaEnv,
         servers: &PiaServers,
         anchor: &TrustAnchor<'static>,
+        token: &RedactedString,
     ) -> Result<PiaRegistration, String> {
         match self {
             #[cfg(target_os = "linux")]
-            Backend::Real(s) => s.pia_register(pia, servers, anchor).await,
+            Backend::Real(s) => s.pia_register(pia, servers, anchor, token).await,
             #[cfg(test)]
             Backend::Fake(s) => {
                 let _ = (pia, servers, anchor);
+                s.register_token = Some(token.as_str().to_owned());
                 s.step("pia_register")?;
                 let cfg = parse(&s.text).map_err(|e| format!("fake pia config: {e}"))?;
                 Ok(PiaRegistration {
@@ -343,6 +346,51 @@ async fn apply_static(
     Ok(())
 }
 
+/// The WireGuard server and the token: pinned / `PIA_TOKEN`, or fetched by
+/// the outer bootstrap (`PIA_REGION`, `PIA_USER`/`PIA_PASS`).
+#[cfg(any(target_os = "linux", test))]
+async fn resolve_servers_and_token(
+    steps: &mut Backend<'_>,
+    pia: &PiaEnv,
+    log: &mut dyn FnMut(&str),
+) -> Result<(PiaServers, RedactedString), String> {
+    let mut outer = match (&pia.servers, &pia.auth) {
+        (PiaServerSource::Pinned(_), PiaAuth::Token(_)) => OuterResult::default(),
+        (PiaServerSource::Region(_) | PiaServerSource::Pinned(_), _) => {
+            log("outer bootstrap (PIA server list / token)");
+            steps.outer_bootstrap(pia).await?
+        }
+    };
+    let servers = match &pia.servers {
+        PiaServerSource::Pinned(servers) => servers.clone(),
+        PiaServerSource::Region(src) => {
+            let servers = outer
+                .servers
+                .take()
+                .ok_or_else(|| "outer bootstrap returned no region servers".to_string())?;
+            log(&format!(
+                "PIA region {}: wg {} {}",
+                src.region.as_str(),
+                servers.server_cn,
+                servers.server_ip
+            ));
+            servers
+        }
+    };
+    let token = match &pia.auth {
+        PiaAuth::Token(tok) => tok.clone(),
+        PiaAuth::UserPass { .. } => {
+            let tok = outer
+                .token
+                .take()
+                .ok_or_else(|| "outer bootstrap returned no token".to_string())?;
+            log("PIA token acquired");
+            tok
+        }
+    };
+    Ok((servers, token))
+}
+
 #[cfg(any(target_os = "linux", test))]
 async fn apply_pia(
     steps: &mut Backend<'_>,
@@ -357,28 +405,13 @@ async fn apply_pia(
     log("clear stale tunnel routing");
     steps.clear_tunnel_routing().await?;
 
-    let servers = match &pia.servers {
-        PiaServerSource::Pinned(servers) => servers.clone(),
-        PiaServerSource::Region(src) => {
-            log("resolve PIA region");
-            let servers = steps.resolve_region(pia, src).await?;
-            log(&format!(
-                "PIA region {}: wg {} {}, meta {} {}",
-                src.region.as_str(),
-                servers.server_cn,
-                servers.server_ip,
-                servers.meta_cn,
-                servers.meta_ip
-            ));
-            servers
-        }
-    };
+    let (servers, token) = resolve_servers_and_token(steps, pia, log).await?;
 
     log("apply bootstrap firewall");
     steps.bootstrap_fw(pia, &servers).await?;
 
     log("register PIA WireGuard key");
-    let reg = steps.pia_register(pia, &servers, anchor).await?;
+    let reg = steps.pia_register(pia, &servers, anchor, &token).await?;
     let cfg = reg.wg_config.clone();
 
     log("tunnel up");
@@ -618,16 +651,12 @@ impl LinuxSteps {
         Ok(())
     }
 
-    async fn resolve_region(
-        &mut self,
-        pia: &PiaEnv,
-        src: &PiaRegionSource,
-    ) -> Result<PiaServers, String> {
+    async fn outer_bootstrap(&mut self, pia: &PiaEnv) -> Result<OuterResult, String> {
         let outer = self
             .outer
             .as_ref()
             .ok_or_else(|| "outer network not validated".to_string())?;
-        crate::pia::serverlist::fetch_region_servers(&outer.iface, src, pia.pf_enabled)
+        crate::pia::outer::fetch_outer(&outer.iface, pia)
             .await
             .map_err(|e| e.to_string())
     }
@@ -646,6 +675,7 @@ impl LinuxSteps {
         pia: &PiaEnv,
         servers: &PiaServers,
         anchor: &TrustAnchor<'static>,
+        token: &RedactedString,
     ) -> Result<PiaRegistration, String> {
         let outer = self
             .outer
@@ -656,15 +686,8 @@ impl LinuxSteps {
         crate::net::add_endpoint_route(h, servers.server_ip, &outer.gw)
             .await
             .map_err(|e| e.to_string())?;
-        if matches!(pia.auth, crate::pia::config::PiaAuth::UserPass { .. })
-            && servers.meta_ip != servers.server_ip
-        {
-            crate::net::add_endpoint_route(h, servers.meta_ip, &outer.gw)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
 
-        crate::pia::bootstrap(pia, servers, anchor)
+        crate::pia::bootstrap(pia, servers, anchor, token)
             .await
             .map_err(|e| e.to_string())
     }
@@ -812,8 +835,6 @@ mod tests {
         vec![
             ("PIA_SERVER_IP", "198.51.100.10"),
             ("PIA_SERVER_CN", "lon401.privacy.network"),
-            ("PIA_META_IP", "203.0.113.5"),
-            ("PIA_META_CN", "www.privateinternetaccess.com"),
             ("PIA_USER", "u1"),
             ("PIA_PASS", "p1"),
         ]
@@ -823,18 +844,15 @@ mod tests {
         vec![
             ("PIA_SERVER_IP", "198.51.100.10"),
             ("PIA_SERVER_CN", "lon401.privacy.network"),
-            ("PIA_META_IP", "203.0.113.5"),
             ("PIA_TOKEN", "tok123"),
         ]
     }
 
-    /// The servers the fake `resolve_region` step picks.
+    /// The servers the fake `outer_bootstrap` step picks for `PIA_REGION`.
     pub(super) fn region_servers() -> PiaServers {
         PiaServers {
             server_ip: Ipv4Addr::new(198, 51, 100, 77),
             server_cn: "region401".to_string(),
-            meta_ip: Ipv4Addr::new(198, 51, 100, 78),
-            meta_cn: "region401".to_string(),
         }
     }
 
@@ -851,6 +869,8 @@ mod tests {
         pub(super) firewall_env: Option<SidecarEnv>,
         pub(super) bootstrap_targets: Option<Vec<(Ipv4Addr, u16)>>,
         pub(super) pf_enabled: Option<bool>,
+        /// The token the `pia_register` step was given.
+        pub(super) register_token: Option<String>,
     }
 
     impl Fake {
@@ -1124,6 +1144,7 @@ mod tests {
                 "validate_net",
                 "tunnel_down",
                 "clear_tunnel_routing",
+                "outer_bootstrap",
                 "bootstrap_fw",
                 "pia_register",
                 "tunnel",
@@ -1133,15 +1154,14 @@ mod tests {
         );
         assert_eq!(
             steps.bootstrap_targets,
-            Some(vec![
-                (Ipv4Addr::new(203, 0, 113, 5), 443),
-                (Ipv4Addr::new(198, 51, 100, 10), 1337),
-            ])
+            Some(vec![(Ipv4Addr::new(198, 51, 100, 10), 1337)])
         );
+        assert_eq!(steps.register_token.as_deref(), Some("fake-outer-tok"));
+        assert!(logs.iter().any(|l| l == "PIA token acquired"), "{logs:?}");
         assert_eq!(logs.last().map(String::as_str), Some("startup complete"));
         assert_eq!(steps.pf_enabled, Some(true));
 
-        // With PIA_TOKEN set, meta_ip is omitted from bootstrap firewall targets.
+        // Pinned servers with PIA_TOKEN: no outer bootstrap at all.
         let mut tok_env = pia_token_env();
         tok_env.push(("PIA_PF_ENABLED", "false"));
         let mut tok_steps = Fake {
@@ -1150,10 +1170,12 @@ mod tests {
         };
         let (res_tok, _) = run(&mut tok_steps).await;
         assert!(res_tok.is_ok());
+        assert!(!tok_steps.calls.contains(&"outer_bootstrap"));
         assert_eq!(
             tok_steps.bootstrap_targets,
             Some(vec![(Ipv4Addr::new(198, 51, 100, 10), 1337)])
         );
+        assert_eq!(tok_steps.register_token.as_deref(), Some("tok123"));
         assert_eq!(tok_steps.pf_enabled, Some(false));
     }
 
@@ -1195,6 +1217,7 @@ mod tests {
         for failing_step in [
             "tunnel_down",
             "clear_tunnel_routing",
+            "outer_bootstrap",
             "bootstrap_fw",
             "pia_register",
             "tunnel",

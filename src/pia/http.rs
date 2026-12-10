@@ -143,9 +143,44 @@ pub async fn get_limited(
         host: expected_cn,
         tls_config,
     } = target;
-    let dns_name = DnsName::try_from(expected_cn.to_owned())
-        .map_err(|_| HttpError::InvalidRequest("invalid Host/SNI name"))?;
     let req = build_get_request(expected_cn, path_and_query, basic_auth)?;
+    exchange(ip, port, expected_cn, tls_config, req, timeout, max_bytes).await
+}
+
+/// Performs an HTTP/1.1 `POST` of `body` (sent as `content_type`) to `target`,
+/// bounded by `timeout`, with the response capped at `max_bytes`. Only a
+/// `200` answer is accepted; redirects are not followed.
+pub async fn post_limited(
+    target: HttpsTarget<'_>,
+    path: &str,
+    content_type: &str,
+    body: &[u8],
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<Zeroizing<Vec<u8>>, HttpError> {
+    let HttpsTarget {
+        ip,
+        port,
+        host,
+        tls_config,
+    } = target;
+    let req = build_post_request(host, path, content_type, body)?;
+    exchange(ip, port, host, tls_config, req, timeout, max_bytes).await
+}
+
+/// Sends `req` over TLS to `ip:port` (SNI and certificate name `host`) and
+/// reads the whole response, capped at `max_bytes`.
+async fn exchange(
+    ip: Ipv4Addr,
+    port: u16,
+    host: &str,
+    tls_config: Arc<rustls::ClientConfig>,
+    req: Zeroizing<Vec<u8>>,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<Zeroizing<Vec<u8>>, HttpError> {
+    let dns_name = DnsName::try_from(host.to_owned())
+        .map_err(|_| HttpError::InvalidRequest("invalid Host/SNI name"))?;
 
     let work = async move {
         let addr = SocketAddr::V4(SocketAddrV4::new(ip, port));
@@ -189,6 +224,48 @@ pub async fn get_limited(
         .map_err(|_| HttpError::TimedOut)?
 }
 
+fn validate_host(host: &str) -> Result<(), HttpError> {
+    if host.is_empty()
+        || host
+            .bytes()
+            .any(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':')))
+    {
+        return Err(HttpError::InvalidRequest("invalid Host header"));
+    }
+    Ok(())
+}
+
+fn validate_target(path_and_query: &str) -> Result<(), HttpError> {
+    if !path_and_query.starts_with('/')
+        || path_and_query.bytes().any(|b| !(0x21..=0x7e).contains(&b))
+    {
+        return Err(HttpError::InvalidRequest("invalid request target"));
+    }
+    Ok(())
+}
+
+fn build_post_request(
+    host: &str,
+    path: &str,
+    content_type: &str,
+    body: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, HttpError> {
+    validate_host(host)?;
+    validate_target(path)?;
+    if content_type.is_empty() || content_type.bytes().any(|b| !(0x20..=0x7e).contains(&b)) {
+        return Err(HttpError::InvalidRequest("invalid Content-Type"));
+    }
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: vpn-sidecar\r\n\
+         Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let mut req = Zeroizing::new(Vec::with_capacity(head.len() + body.len()));
+    req.extend_from_slice(head.as_bytes());
+    req.extend_from_slice(body);
+    Ok(req)
+}
+
 fn build_get_request(
     host: &str,
     path_and_query: &str,
@@ -200,18 +277,8 @@ fn build_get_request(
     const AUTH_PREFIX: &[u8] = b"Authorization: Basic ";
     const CRLF: &[u8] = b"\r\n";
 
-    if host.is_empty()
-        || host
-            .bytes()
-            .any(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':')))
-    {
-        return Err(HttpError::InvalidRequest("invalid Host header"));
-    }
-    if !path_and_query.starts_with('/')
-        || path_and_query.bytes().any(|b| !(0x21..=0x7e).contains(&b))
-    {
-        return Err(HttpError::InvalidRequest("invalid request target"));
-    }
+    validate_host(host)?;
+    validate_target(path_and_query)?;
 
     let b64_auth: Option<Zeroizing<Vec<u8>>> = match basic_auth {
         Some((user, pass)) => {
@@ -483,6 +550,19 @@ fn decode_chunked(mut rest: &[u8], max_bytes: usize) -> Result<Zeroizing<Vec<u8>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn post_request_is_exact_and_validated() {
+        let req = build_post_request("h.example", "/p", "text/plain", b"abc").unwrap();
+        assert_eq!(
+            std::str::from_utf8(&req).unwrap(),
+            "POST /p HTTP/1.1\r\nHost: h.example\r\nUser-Agent: vpn-sidecar\r\n\
+             Content-Type: text/plain\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc"
+        );
+        assert!(build_post_request("h.example", "/p", "a\r\nX: y", b"").is_err());
+        assert!(build_post_request("h.example", "p", "text/plain", b"").is_err());
+        assert!(build_post_request("h example", "/p", "text/plain", b"").is_err());
+    }
     use crate::pia::tls::test_pki::{
         encode_pem_cert, key_from_seed, make_ca_cert, make_leaf_cert, pkcs8_key_der, SanEntry,
     };

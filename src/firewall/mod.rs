@@ -21,14 +21,21 @@ use nft::{
 /// Name of the nftables table that holds the kill-switch rules.
 pub const TABLE: &str = "vpn_sidecar";
 
-/// Maximum number of bootstrap HTTPS targets permitted in [`apply_bootstrap`].
+/// Maximum number of targets in one bootstrap ruleset ([`apply_bootstrap`],
+/// [`apply_outer_bootstrap`]).
 pub const MAX_BOOTSTRAP_TARGETS: usize = 32;
 
-/// DNS port opened to the outer nameservers by [`apply_serverlist_bootstrap`]
+// The outer bootstrap's HTTPS phase opens the A records of two hosts (server
+// list and token API), each capped at `MAX_A_RECORDS`; its DNS phase opens at
+// most `MAX_OUTER_NAMESERVERS`.
+const _: () = assert!(2 * crate::pia::dns::MAX_A_RECORDS <= MAX_BOOTSTRAP_TARGETS);
+const _: () = assert!(crate::net::resolv::MAX_OUTER_NAMESERVERS <= MAX_BOOTSTRAP_TARGETS);
+
+/// DNS port opened to the outer nameservers by [`apply_outer_bootstrap`]
 /// and used by the server-list DNS client.
 pub const DNS_PORT: u16 = 53;
 
-/// HTTPS port opened to the server-list IPs by [`apply_serverlist_bootstrap`]
+/// HTTPS port opened to the server-list IPs by [`apply_outer_bootstrap`]
 /// and used by the server-list download.
 pub const HTTPS_PORT: u16 = 443;
 
@@ -152,7 +159,7 @@ fn build_bootstrap_rules(
     build_pinned_rules(outer_iface, &pinned)
 }
 
-fn build_serverlist_bootstrap_rules(
+fn build_outer_bootstrap_rules(
     outer_iface: &str,
     dns: &[Ipv4Addr],
     https: &[Ipv4Addr],
@@ -372,12 +379,12 @@ pub fn apply_bootstrap(
 /// bootstrap rules: only UDP/53 to the `dns` nameservers and TCP/443 to the
 /// `https` server-list IPs on `outer_iface` (replies established/related
 /// only), alongside the fail-closed baseline. At least one target in total.
-pub fn apply_serverlist_bootstrap(
+pub fn apply_outer_bootstrap(
     outer_iface: &str,
     dns: &[Ipv4Addr],
     https: &[Ipv4Addr],
 ) -> Result<(), FirewallError> {
-    let rules = build_serverlist_bootstrap_rules(outer_iface, dns, https)?;
+    let rules = build_outer_bootstrap_rules(outer_iface, dns, https)?;
     nft::apply_table(TABLE, &rules)
 }
 
@@ -469,10 +476,10 @@ mod tests {
     }
 
     #[test]
-    fn serverlist_bootstrap_allows_only_udp53_to_dns_and_tcp443_to_list() {
+    fn outer_bootstrap_allows_only_udp53_to_dns_and_tcp443_to_list() {
         let dns = [Ipv4Addr::new(192, 168, 1, 1), Ipv4Addr::new(192, 168, 1, 1)];
         let https = [Ipv4Addr::new(198, 51, 100, 7)];
-        let rules = build_serverlist_bootstrap_rules("ens3", &dns, &https).unwrap();
+        let rules = build_outer_bootstrap_rules("ens3", &dns, &https).unwrap();
         // Same builder as `apply_bootstrap`: 12 baseline + 2 input + 2 output.
         let pinned = build_pinned_rules(
             "ens3",
@@ -493,26 +500,39 @@ mod tests {
         }
         assert!(input.iter().all(|r| r.exprs.contains(&Expr::CtState)));
 
-        let dns_only = build_serverlist_bootstrap_rules("ens3", &dns[..1], &[]).unwrap();
+        let dns_only = build_outer_bootstrap_rules("ens3", &dns[..1], &[]).unwrap();
         assert_eq!(dns_only.len(), 14);
         assert!(dns_only[12..]
             .iter()
             .all(|r| matches_l4proto(r, libc::IPPROTO_UDP)));
-        let https_only = build_serverlist_bootstrap_rules("ens3", &[], &https).unwrap();
+        let https_only = build_outer_bootstrap_rules("ens3", &[], &https).unwrap();
         assert!(https_only[12..]
             .iter()
             .all(|r| matches_l4proto(r, libc::IPPROTO_TCP)));
     }
 
     #[test]
-    fn serverlist_bootstrap_fails_closed_on_invalid_inputs() {
+    fn outer_bootstrap_fails_closed_on_invalid_inputs() {
         let ok = [Ipv4Addr::new(192, 168, 1, 1)];
-        assert!(build_serverlist_bootstrap_rules("ens3", &[], &[]).is_err());
-        assert!(build_serverlist_bootstrap_rules("lo", &ok, &ok).is_err());
-        assert!(build_serverlist_bootstrap_rules("ens3", &[Ipv4Addr::UNSPECIFIED], &ok).is_err());
-        assert!(build_serverlist_bootstrap_rules("ens3", &ok, &[Ipv4Addr::BROADCAST]).is_err());
+        assert!(build_outer_bootstrap_rules("ens3", &[], &[]).is_err());
+        assert!(build_outer_bootstrap_rules("lo", &ok, &ok).is_err());
+        assert!(build_outer_bootstrap_rules("ens3", &[Ipv4Addr::UNSPECIFIED], &ok).is_err());
+        assert!(build_outer_bootstrap_rules("ens3", &ok, &[Ipv4Addr::BROADCAST]).is_err());
         let many: Vec<_> = (1..=33).map(|i| Ipv4Addr::new(198, 51, 100, i)).collect();
-        assert!(build_serverlist_bootstrap_rules("ens3", &ok, &many).is_err());
+        assert!(build_outer_bootstrap_rules("ens3", &ok, &many).is_err());
+    }
+
+    #[test]
+    fn outer_bootstrap_fits_both_hosts_maximum_a_records() {
+        use crate::pia::dns::MAX_A_RECORDS;
+        let ns: Vec<_> = (1..=crate::net::resolv::MAX_OUTER_NAMESERVERS as u8)
+            .map(|i| Ipv4Addr::new(192, 168, 1, i))
+            .collect();
+        assert!(build_outer_bootstrap_rules("ens3", &ns, &[]).is_ok());
+        let https: Vec<_> = (1..=2 * MAX_A_RECORDS as u8)
+            .map(|i| Ipv4Addr::new(198, 51, 100, i))
+            .collect();
+        assert!(build_outer_bootstrap_rules("ens3", &[], &https).is_ok());
     }
 
     #[test]

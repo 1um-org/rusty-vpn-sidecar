@@ -73,10 +73,10 @@ pub fn expected_bootstrap_ruleset(
 }
 
 /// The ruleset `nft list table inet vpn_sidecar` prints after
-/// `apply_serverlist_bootstrap(...)`: UDP/53 to `dns`, TCP/443 to `https`.
+/// `apply_outer_bootstrap(...)`: UDP/53 to `dns`, TCP/443 to `https`.
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
-pub fn expected_serverlist_bootstrap_ruleset(
+pub fn expected_outer_bootstrap_ruleset(
     outer_iface: &str,
     dns: &[std::net::Ipv4Addr],
     https: &[std::net::Ipv4Addr],

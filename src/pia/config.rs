@@ -15,9 +15,6 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::env::{env_err, parse_nonzero_u16, validate_file_path, EnvError, PathPolicy};
 use crate::pia::region::PiaRegionId;
 
-/// Default PIA authentication API port.
-pub const DEFAULT_PIA_AUTH_PORT: u16 = 443;
-
 /// Default PIA WireGuard registration API port.
 pub const DEFAULT_PIA_WG_API_PORT: u16 = 1337;
 
@@ -36,18 +33,18 @@ pub const MAX_PIA_PF_KEEPALIVE_SECS: u64 = 3600;
 /// Maximum number of DNS servers permitted in `PIA_DNS`.
 pub const MAX_PIA_DNS: usize = 8;
 
+/// Settings of the old `/authv3/generateToken` flow, now rejected.
+const REMOVED_PIA_KEYS: &[&str] = &["PIA_META_IP", "PIA_META_CN", "PIA_AUTH_PORT"];
+
 const KNOWN_PIA_KEYS: &[&str] = &[
     "PIA_REGION",
     "PIA_SERVERLIST_PUBKEY",
-    "PIA_SERVERLIST_CA",
+    "PIA_OUTER_CA",
     "PIA_SERVER_IP",
     "PIA_SERVER_CN",
     "PIA_USER",
     "PIA_PASS",
     "PIA_TOKEN",
-    "PIA_META_IP",
-    "PIA_META_CN",
-    "PIA_AUTH_PORT",
     "PIA_WG_API_PORT",
     "PIA_PF_ENABLED",
     "PIA_PF_PORT",
@@ -95,22 +92,19 @@ pub enum PiaAuth {
     Token(RedactedString),
 }
 
-/// The PIA WireGuard (`/addKey`) and meta (`/authv3/generateToken`) servers.
+/// The PIA WireGuard server (`/addKey`, port forwarding).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct PiaServers {
     pub server_ip: Ipv4Addr,
     pub server_cn: String,
-    pub meta_ip: Ipv4Addr,
-    pub meta_cn: String,
 }
 
-/// `PIA_REGION` settings: the region id and optional overrides for the
-/// server-list signing key and the server-list TLS roots (test harness only).
+/// `PIA_REGION` settings: the region id and an optional override for the
+/// server-list signing key (test harness only).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct PiaRegionSource {
     pub region: PiaRegionId,
     pub pubkey_path: Option<PathBuf>,
-    pub ca_path: Option<PathBuf>,
 }
 
 /// Where the PIA servers come from: pinned by `PIA_SERVER_IP`/`PIA_SERVER_CN`,
@@ -125,7 +119,6 @@ pub enum PiaServerSource {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct PiaEnv {
     pub servers: PiaServerSource,
-    pub auth_port: u16,
     pub wg_api_port: u16,
     pub auth: PiaAuth,
     pub pf_enabled: bool,
@@ -134,6 +127,9 @@ pub struct PiaEnv {
     pub pf_keepalive_secs: u64,
     pub ca_cert_path: Option<PathBuf>,
     pub dns: Option<Vec<Ipv4Addr>>,
+    /// `PIA_OUTER_CA` (test harness only): the one CA trusted for the outer
+    /// HTTPS calls (server list, token) instead of the WebPKI roots.
+    pub outer_ca: Option<PathBuf>,
 }
 
 impl PiaEnv {
@@ -155,6 +151,12 @@ impl PiaEnv {
     pub(crate) fn from_map(
         map: &mut BTreeMap<String, Zeroizing<String>>,
     ) -> Result<Self, EnvError> {
+        if let Some(key) = REMOVED_PIA_KEYS.iter().find(|k| map.contains_key(**k)) {
+            return Err(env_err(format!(
+                "{key} is no longer used: the token now comes from \
+                 www.privateinternetaccess.com; remove it"
+            )));
+        }
         for key in map.keys() {
             if key.starts_with("PIA_") && !KNOWN_PIA_KEYS.contains(&key.as_str()) {
                 return Err(env_err(format!("unknown PIA environment variable {key}")));
@@ -164,10 +166,6 @@ impl PiaEnv {
         let servers = parse_server_source(map)?;
         let auth = parse_pia_auth(map)?;
 
-        let auth_port = match map.get("PIA_AUTH_PORT") {
-            Some(v) => parse_nonzero_u16("PIA_AUTH_PORT", v.as_str())?,
-            None => DEFAULT_PIA_AUTH_PORT,
-        };
         let wg_api_port = match map.get("PIA_WG_API_PORT") {
             Some(v) => parse_nonzero_u16("PIA_WG_API_PORT", v.as_str())?,
             None => DEFAULT_PIA_WG_API_PORT,
@@ -204,10 +202,26 @@ impl PiaEnv {
             Some(v) => Some(parse_pia_dns(v.as_str())?),
             None => None,
         };
+        let outer_ca = match map.get("PIA_OUTER_CA") {
+            Some(v) => {
+                let outer_needed = matches!(servers, PiaServerSource::Region(_))
+                    || matches!(auth, PiaAuth::UserPass { .. });
+                if !outer_needed {
+                    return Err(env_err(
+                        "PIA_OUTER_CA requires PIA_REGION or PIA_USER/PIA_PASS",
+                    ));
+                }
+                Some(validate_file_path(
+                    "PIA_OUTER_CA",
+                    v.as_str(),
+                    PathPolicy::AnyRelativeOrAbsolute,
+                )?)
+            }
+            None => None,
+        };
 
         Ok(Self {
             servers,
-            auth_port,
             wg_api_port,
             auth,
             pf_enabled,
@@ -216,6 +230,7 @@ impl PiaEnv {
             pf_keepalive_secs,
             ca_cert_path,
             dns,
+            outer_ca,
         })
     }
 }
@@ -223,13 +238,8 @@ impl PiaEnv {
 fn parse_server_source(
     map: &BTreeMap<String, Zeroizing<String>>,
 ) -> Result<PiaServerSource, EnvError> {
-    const PINNED_KEYS: [&str; 4] = [
-        "PIA_SERVER_IP",
-        "PIA_SERVER_CN",
-        "PIA_META_IP",
-        "PIA_META_CN",
-    ];
-    const REGION_ONLY_KEYS: [&str; 2] = ["PIA_SERVERLIST_PUBKEY", "PIA_SERVERLIST_CA"];
+    const PINNED_KEYS: [&str; 2] = ["PIA_SERVER_IP", "PIA_SERVER_CN"];
+    const REGION_ONLY_KEYS: [&str; 1] = ["PIA_SERVERLIST_PUBKEY"];
     let optional_path = |key: &str| -> Result<Option<PathBuf>, EnvError> {
         map.get(key)
             .map(|v| validate_file_path(key, v.as_str(), PathPolicy::AnyRelativeOrAbsolute))
@@ -247,7 +257,6 @@ fn parse_server_source(
         return Ok(PiaServerSource::Region(PiaRegionSource {
             region,
             pubkey_path: optional_path("PIA_SERVERLIST_PUBKEY")?,
-            ca_path: optional_path("PIA_SERVERLIST_CA")?,
         }));
     }
     if let Some(key) = REGION_ONLY_KEYS.iter().find(|k| map.contains_key(**k)) {
@@ -266,19 +275,9 @@ fn parse_server_source(
         Some(v) => parse_pia_hostname("PIA_SERVER_CN", v.as_str())?,
         None => return Err(env_err("PIA_SERVER_CN is required with PIA_SERVER_IP")),
     };
-    let meta_ip = match map.get("PIA_META_IP") {
-        Some(v) => parse_pia_ipv4("PIA_META_IP", v.as_str())?,
-        None => server_ip,
-    };
-    let meta_cn = match map.get("PIA_META_CN") {
-        Some(v) => parse_pia_hostname("PIA_META_CN", v.as_str())?,
-        None => server_cn.clone(),
-    };
     Ok(PiaServerSource::Pinned(PiaServers {
         server_ip,
         server_cn,
-        meta_ip,
-        meta_cn,
     }))
 }
 
@@ -449,9 +448,7 @@ mod tests {
         let s = pinned(&env);
         assert_eq!(s.server_ip, Ipv4Addr::new(198, 51, 100, 10));
         assert_eq!(s.server_cn, "lon401.privacy.network");
-        assert_eq!(s.meta_ip, s.server_ip);
-        assert_eq!(s.meta_cn, s.server_cn);
-        assert_eq!(env.auth_port, 443);
+        assert_eq!(env.outer_ca, None);
         assert_eq!(env.wg_api_port, 1337);
         assert!(env.pf_enabled);
         assert_eq!(env.pf_port, 19999);
@@ -471,10 +468,7 @@ mod tests {
         let env = PiaEnv::from_pairs([
             ("PIA_SERVER_IP", "198.51.100.10"),
             ("PIA_SERVER_CN", "wg01"),
-            ("PIA_META_IP", "203.0.113.5"),
-            ("PIA_META_CN", "www.privateinternetaccess.com"),
             ("PIA_TOKEN", "tok_abc123+=/"),
-            ("PIA_AUTH_PORT", "8443"),
             ("PIA_WG_API_PORT", "2337"),
             ("PIA_PF_ENABLED", "FaLsE"),
             ("PIA_PF_PORT", "29999"),
@@ -484,9 +478,6 @@ mod tests {
             ("PIA_DNS", "10.0.0.242, 10.0.0.243"),
         ])
         .unwrap();
-        assert_eq!(pinned(&env).meta_ip, Ipv4Addr::new(203, 0, 113, 5));
-        assert_eq!(pinned(&env).meta_cn, "www.privateinternetaccess.com");
-        assert_eq!(env.auth_port, 8443);
         assert_eq!(env.wg_api_port, 2337);
         assert!(!env.pf_enabled);
         assert_eq!(env.pf_port, 29999);
@@ -533,15 +524,6 @@ mod tests {
             ])
             .unwrap_err();
             assert!(!err.to_string().contains("secret_bad_ip"));
-
-            let err_meta = PiaEnv::from_pairs([
-                ("PIA_SERVER_IP", "198.51.100.10"),
-                ("PIA_SERVER_CN", "cn.example"),
-                ("PIA_META_IP", bad_ip),
-                ("PIA_TOKEN", "tok"),
-            ])
-            .unwrap_err();
-            assert!(!err_meta.to_string().contains("secret_bad_ip"));
         }
 
         let overlong = "a".repeat(254);
@@ -627,7 +609,7 @@ mod tests {
 
     #[test]
     fn ports_booleans_paths_keepalive_and_dns_reject_invalid_values() {
-        for key in ["PIA_AUTH_PORT", "PIA_WG_API_PORT", "PIA_PF_PORT"] {
+        for key in ["PIA_WG_API_PORT", "PIA_PF_PORT"] {
             for bad in ["", "0", "+443", "443 ", "65536", "abc"] {
                 assert!(
                     PiaEnv::from_pairs([

@@ -17,6 +17,12 @@ use crate::{b64_encode, run_openssl, write_atomic_0644};
 
 /// Host name the sidecar resolves and sends as SNI.
 pub const SERVERLIST_HOST: &str = "serverlist.piaservers.net";
+
+/// PIA's token API host (`POST /api/client/v2/token`).
+pub const TOKEN_HOST: &str = "www.privateinternetaccess.com";
+
+/// Names the DNS responder answers with the fake-pia address.
+pub const DNS_HOSTS: [&str; 2] = [SERVERLIST_HOST, TOKEN_HOST];
 /// Region id served in the list.
 pub const REGION_ID: &str = "test";
 
@@ -108,11 +114,12 @@ fn parse_question(msg: &[u8]) -> Option<(String, u16, u16, usize)> {
     Some((labels.join("."), qtype, qclass, pos + 4))
 }
 
-/// Builds the reply to `query`: one `A` record `ip` for `A IN host`, NXDOMAIN
-/// for any other name or type. Returns the reply and the queried name.
-pub fn answer(query: &[u8], host: &str, ip: Ipv4Addr) -> Option<(Vec<u8>, String)> {
+/// Builds the reply to `query`: one `A` record `ip` for `A IN` one of
+/// `hosts`, NXDOMAIN for any other name or type. Returns the reply and the
+/// queried name.
+pub fn answer(query: &[u8], hosts: &[&str], ip: Ipv4Addr) -> Option<(Vec<u8>, String)> {
     let (name, qtype, qclass, end) = parse_question(query)?;
-    let hit = name == host && qtype == TYPE_A && qclass == CLASS_IN;
+    let hit = hosts.contains(&name.as_str()) && qtype == TYPE_A && qclass == CLASS_IN;
     let mut out = Vec::with_capacity(end + 16);
     out.extend_from_slice(&query[..2]);
     // QR + echoed RD; RA; rcode 0 or NXDOMAIN (3).
@@ -141,7 +148,7 @@ pub fn spawn_dns(listen: SocketAddrV4, ip: Ipv4Addr) -> Result<(), String> {
             let Ok((n, src)) = sock.recv_from(&mut buf) else {
                 continue;
             };
-            let Some((reply, name)) = answer(&buf[..n], SERVERLIST_HOST, ip) else {
+            let Some((reply, name)) = answer(&buf[..n], &DNS_HOSTS, ip) else {
                 continue;
             };
             log_query(src, &name);
@@ -177,7 +184,7 @@ mod tests {
     fn answers_a_for_the_list_host_case_insensitively() {
         let ip = Ipv4Addr::new(10, 231, 0, 2);
         let q = query([0xab, 0xcd], "ServerList.PIAservers.net", TYPE_A);
-        let (r, name) = answer(&q, SERVERLIST_HOST, ip).unwrap();
+        let (r, name) = answer(&q, &DNS_HOSTS, ip).unwrap();
         assert_eq!(name, SERVERLIST_HOST);
         assert_eq!(&r[..4], &[0xab, 0xcd, 0x81, 0x80]);
         assert_eq!(&r[4..12], &[0, 1, 0, 1, 0, 0, 0, 0]);
@@ -188,16 +195,16 @@ mod tests {
     #[test]
     fn other_names_or_types_get_nxdomain_and_garbage_is_ignored() {
         let ip = Ipv4Addr::new(10, 231, 0, 2);
-        let (r, name) = answer(&query([1, 2], "other.test", TYPE_A), SERVERLIST_HOST, ip).unwrap();
+        let (r, name) = answer(&query([1, 2], "other.test", TYPE_A), &DNS_HOSTS, ip).unwrap();
         assert_eq!(name, "other.test");
         assert_eq!(r[3] & 0x0f, 3);
         assert_eq!(&r[6..8], &[0, 0]);
-        let (r, _) = answer(&query([1, 2], SERVERLIST_HOST, 28), SERVERLIST_HOST, ip).unwrap();
+        let (r, _) = answer(&query([1, 2], SERVERLIST_HOST, 28), &DNS_HOSTS, ip).unwrap();
         assert_eq!(r[3] & 0x0f, 3);
-        assert!(answer(&[0; 5], SERVERLIST_HOST, ip).is_none());
+        assert!(answer(&[0; 5], &DNS_HOSTS, ip).is_none());
         let mut resp = query([1, 2], SERVERLIST_HOST, TYPE_A);
         resp[2] |= 0x80;
-        assert!(answer(&resp, SERVERLIST_HOST, ip).is_none());
+        assert!(answer(&resp, &DNS_HOSTS, ip).is_none());
     }
 
     #[test]

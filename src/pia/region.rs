@@ -1,4 +1,4 @@
-//! `PIA_REGION`: picks the WireGuard and meta servers of a region from PIA's
+//! `PIA_REGION`: picks the WireGuard server of a region from PIA's
 //! RSA-signed server list. The PIA signature is the root of trust; TLS to the
 //! list host is defense in depth.
 
@@ -158,8 +158,6 @@ struct Region {
 struct RegionServers {
     #[serde(default)]
     wg: Vec<Server>,
-    #[serde(default)]
-    meta: Vec<Server>,
 }
 
 #[derive(Deserialize)]
@@ -168,8 +166,9 @@ struct Server {
     cn: String,
 }
 
-/// Picks the first `wg` and first `meta` server of `region` from verified
-/// list JSON. With `require_pf`, the region must support port forwarding.
+/// Picks the first `wg` server of `region` from verified list JSON (the
+/// `meta` servers are not used: the token comes from PIA's web API). With
+/// `require_pf`, the region must support port forwarding.
 pub fn select_region(
     json: &[u8],
     region: &PiaRegionId,
@@ -190,12 +189,9 @@ pub fn select_region(
         return Err(RegionError::NoPortForwarding(id.to_owned()));
     }
     let (server_ip, server_cn) = first_server(id, &found.servers.wg, "wg")?;
-    let (meta_ip, meta_cn) = first_server(id, &found.servers.meta, "meta")?;
     Ok(PiaServers {
         server_ip,
         server_cn,
-        meta_ip,
-        meta_cn,
     })
 }
 
@@ -297,15 +293,13 @@ mod tests {
     }
 
     #[test]
-    fn region_pick_uses_first_wg_and_meta_server() {
+    fn region_pick_uses_the_first_wg_server() {
         let s = select_region(verified(), &id("br"), true).unwrap();
         assert_eq!(
             s,
             PiaServers {
                 server_ip: Ipv4Addr::new(198, 51, 100, 10),
                 server_cn: "saopaulo401".into(),
-                meta_ip: Ipv4Addr::new(198, 51, 100, 20),
-                meta_cn: "saopaulo401".into(),
             }
         );
     }
