@@ -442,9 +442,22 @@ where
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.custom_flags(libc::O_NOFOLLOW).mode(0o644);
     }
-    let mut file = opts
-        .open(&tmp)
-        .map_err(|e| format!("create temp port file {}: {e}", tmp.display()))?;
+    let mut file = opts.open(&tmp).map_err(|e| {
+        let mut msg = format!("create temp port file {}: {e}", tmp.display());
+        if e.kind() == ErrorKind::PermissionDenied {
+            #[cfg(unix)]
+            if let Ok(meta) = std::fs::metadata(parent) {
+                use std::os::unix::fs::MetadataExt as _;
+                msg.push_str(&permission_hint(
+                    parent,
+                    meta.uid(),
+                    meta.gid(),
+                    meta.mode(),
+                ));
+            }
+        }
+        msg
+    })?;
 
     let res = (|| -> std::io::Result<()> {
         #[cfg(unix)]
@@ -465,6 +478,20 @@ where
         return Err(format!("write port file {}: {e}", dest.display()));
     }
     Ok(())
+}
+
+/// Explains a `PermissionDenied` on the port-file folder: the sidecar runs
+/// as root without `CAP_DAC_OVERRIDE`, so it can only write a folder root
+/// owns (or one that grants write to all).
+fn permission_hint(dir: &Path, uid: u32, gid: u32, mode: u32) -> String {
+    format!(
+        "; {} is owned by uid {uid} gid {gid} mode {:04o} and the sidecar (root without \
+         CAP_DAC_OVERRIDE) cannot write it: mount a Docker named volume at {} (see README) \
+         instead of a host folder owned by another user",
+        dir.display(),
+        mode & 0o7777,
+        dir.display()
+    )
 }
 
 /// Safely removes `dest` only if it is absent or a regular file.
@@ -760,6 +787,17 @@ mod tests {
     use tokio_rustls::TlsAcceptor;
 
     use super::*;
+
+    #[test]
+    fn permission_hint_names_owner_mode_and_the_fix() {
+        let hint = permission_hint(Path::new("/run/vpn"), 99, 100, 0o40755);
+        assert_eq!(
+            hint,
+            "; /run/vpn is owned by uid 99 gid 100 mode 0755 and the sidecar (root without \
+             CAP_DAC_OVERRIDE) cannot write it: mount a Docker named volume at /run/vpn (see \
+             README) instead of a host folder owned by another user"
+        );
+    }
     use crate::pia::tls::test_pki::{
         encode_pem_cert, key_from_seed, make_ca_cert, make_leaf_cert, pkcs8_key_der,
     };

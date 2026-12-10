@@ -14,19 +14,18 @@ Network Type must stay Bridge: PIA_REGION looks up PIA's signed server list once
 &#xD;
 Transmission joins this container's network (Network Type: Container, rusty-vpn-sidecar), so its RPC port 9091 is published here. Transmission remote clients reach http://[IP]:9091/transmission/rpc. Restart Transmission whenever this container is recreated (Docker does not reattach it).&#xD;
 &#xD;
-The forwarded PIA port is written to /run/vpn/forwarded_port; map the same host folder into Transmission.</Overview>
+The forwarded PIA port is written to /run/vpn/forwarded_port on the Docker named volume rusty-vpn-run (created by Docker, owned by root), which Transmission mounts read-only. No host folder is needed: an appdata folder created by Unraid belongs to nobody:users, and the sidecar (root without extra capabilities) cannot write it.</Overview>
   <Category>Network:VPN Downloaders:</Category>
   <WebUI/>
   <TemplateURL/>
   <Icon/>
-  <ExtraParams>--cap-drop=ALL --cap-add=NET_ADMIN --security-opt=no-new-privileges:true --sysctl=net.ipv6.conf.all.disable_ipv6=1 --sysctl=net.ipv6.conf.default.disable_ipv6=1</ExtraParams>
+  <ExtraParams>--cap-drop=ALL --cap-add=NET_ADMIN --security-opt=no-new-privileges:true --sysctl=net.ipv6.conf.all.disable_ipv6=1 --sysctl=net.ipv6.conf.default.disable_ipv6=1 --mount type=volume,src=rusty-vpn-run,dst=/run/vpn</ExtraParams>
   <PostArgs/>
   <CPUset/>
   <DonateText/>
   <DonateLink/>
   <Requires>Kernel WireGuard module (wireguard) on the host.</Requires>
   <Config Name="Transmission RPC" Target="9091" Default="9091" Mode="tcp" Description="Transmission RPC, published here because Transmission has no network of its own." Type="Port" Display="always" Required="true" Mask="false">9091</Config>
-  <Config Name="VPN run folder" Target="/run/vpn" Default="/mnt/user/appdata/rusty-vpn-sidecar/run" Mode="rw" Description="Holds forwarded_port (the PIA forwarded port) for Transmission." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/rusty-vpn-sidecar/run</Config>
   <Config Name="PIA region" Target="PIA_REGION" Default="br" Mode="" Description="PIA region id, e.g. br, us_florida, de_berlin. Ids are the &quot;id&quot; fields in https://serverlist.piaservers.net/vpninfo/servers/v6. With PIA_PF_ENABLED=true the region must support port forwarding." Type="Variable" Display="always" Required="true" Mask="false">br</Config>
   <Config Name="PIA username" Target="PIA_USER" Default="" Mode="" Description="PIA account username." Type="Variable" Display="always" Required="true" Mask="false"/>
   <Config Name="PIA password" Target="PIA_PASS" Default="" Mode="" Description="PIA account password." Type="Variable" Display="always" Required="true" Mask="true"/>
