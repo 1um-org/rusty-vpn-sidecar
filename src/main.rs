@@ -3,10 +3,19 @@
 //! `health`: check the tunnel and exit.
 
 #[cfg(target_os = "linux")]
-async fn shutdown_cleanup(prefix: &str, pf_path: Option<&std::path::Path>) {
+async fn shutdown_cleanup(
+    prefix: &str,
+    pf_path: Option<&std::path::Path>,
+    netns_path: Option<&std::path::Path>,
+) {
     use vpn_sidecar::tunnel::KernelTunnel;
-    use vpn_sidecar::{firewall, pia};
+    use vpn_sidecar::{firewall, netns, pia};
 
+    if let Some(path) = netns_path {
+        if let Err(e) = netns::remove(path) {
+            eprintln!("vpn-sidecar: {prefix}: netns file remove failed: {e}");
+        }
+    }
     if let Some(path) = pf_path {
         match pia::pf::remove_port_file(path) {
             Ok(()) => eprintln!("vpn-sidecar: {prefix}: PIA port file removed"),
@@ -61,6 +70,19 @@ async fn main() -> std::process::ExitCode {
         }
     };
 
+    // Published before PIA login so a file left by a killed sidecar never outlives a slow or failing
+    // startup. Only PIA mode gives up on a dead tunnel: a restart there brings a fresh session.
+    let netns_file = vpn_sidecar::netns::path_from_env();
+    let give_up = netns_file.is_some();
+    if let Some(path) = netns_file.as_deref() {
+        match vpn_sidecar::netns::publish(path) {
+            Ok(id) => eprintln!("vpn-sidecar: network namespace {id} published"),
+            Err(e) => eprintln!(
+                "vpn-sidecar: netns file not written, companions will not re-join on their own: {e}"
+            ),
+        }
+    }
+
     let mut port_file: Option<std::path::PathBuf> = None;
     let mut started = false;
     let session = async {
@@ -77,7 +99,7 @@ async fn main() -> std::process::ExitCode {
             .outer_iface()
             .ok_or_else(|| "no outer interface recorded".to_string())?
             .to_string();
-        run::run(&cfg, next_hop, &outer_iface, pf_cfg, &mut log).await
+        run::run(&cfg, next_hop, &outer_iface, pf_cfg, give_up, &mut log).await
     };
 
     let outcome = tokio::select! {
@@ -91,12 +113,16 @@ async fn main() -> std::process::ExitCode {
         Some(Err(e)) => {
             eprintln!("vpn-sidecar: error: {e}");
             if started || port_file.is_some() {
-                shutdown_cleanup("cleanup", port_file.as_deref()).await;
+                shutdown_cleanup("cleanup", port_file.as_deref(), netns_file.as_deref()).await;
+            } else if let Some(path) = netns_file.as_deref() {
+                if let Err(e) = vpn_sidecar::netns::remove(path) {
+                    eprintln!("vpn-sidecar: cleanup: netns file remove failed: {e}");
+                }
             }
             ExitCode::from(1)
         }
         None => {
-            shutdown_cleanup("signal", port_file.as_deref()).await;
+            shutdown_cleanup("signal", port_file.as_deref(), netns_file.as_deref()).await;
             ExitCode::from(1)
         }
     }

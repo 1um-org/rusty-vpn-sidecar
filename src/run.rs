@@ -2,10 +2,13 @@
 //! handshake and refreshes the endpoint next hop's neighbour entry on the
 //! outer interface as NUD_REACHABLE (even during tunnel outages so ARP does
 //! not expire). When the handshake goes stale (measured by both wall clock and
-//! monotonic progression), it re-applies the WireGuard device config. If `wg0`
-//! disappears, it attempts to recreate `wg0`, its addresses, and the default
-//! route; if recreation fails, it atomically re-applies `drop_all` and exits
-//! with an error.
+//! monotonic progression), it re-establishes the tunnel: re-applies the
+//! WireGuard device config, sets `wg0` up, and restores its addresses and
+//! routes (all idempotent, so a link someone set down recovers in place). If
+//! `wg0` disappears, it recreates it the same way. When recreation fails, or
+//! [`MAX_REESTABLISH`] re-establishes in a row bring no fresh handshake, it
+//! removes the port file, deletes `wg0`, applies `drop_all` and exits with an
+//! error, so a restart policy can start a fresh PIA session.
 
 #[cfg(target_os = "linux")]
 use std::net::Ipv4Addr;
@@ -28,6 +31,12 @@ pub const INITIAL_RECONNECT_AFTER: Duration = Duration::from_secs(15);
 /// How long a stale handshake is tolerated after at least one handshake succeeded.
 pub const RECONNECT_AFTER: Duration = Duration::from_secs(180);
 
+/// Re-establish attempts in a row without a fresh handshake before the loop
+/// gives up and exits (about 12 min after the tunnel goes stale; about 1 min
+/// when no handshake ever succeeded). PIA mode only: a static config without
+/// `PersistentKeepalive` may stay idle, and a restart would not change it.
+pub const MAX_REESTABLISH: u32 = 3;
+
 /// What the loop does for the tunnel on one tick.
 #[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +44,7 @@ enum TunnelAction {
     Nothing,
     Reestablish,
     Recreate,
+    GiveUp,
 }
 
 /// Complete decision for one tick.
@@ -54,6 +64,8 @@ struct Watchdog {
     last_seen_sys: Option<SystemTime>,
     last_progress_at: Option<Instant>,
     last_reset: Instant,
+    failed_reestablish: u32,
+    give_up: bool,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -64,7 +76,15 @@ impl Watchdog {
             last_seen_sys: None,
             last_progress_at: None,
             last_reset: now,
+            failed_reestablish: 0,
+            give_up: true,
         }
+    }
+
+    /// Whether [`MAX_REESTABLISH`] failed attempts end the loop (PIA mode).
+    fn with_give_up(mut self, give_up: bool) -> Self {
+        self.give_up = give_up;
+        self
     }
 
     fn mark_recreated(&mut self, now: Instant) {
@@ -72,6 +92,18 @@ impl Watchdog {
         self.last_seen_sys = None;
         self.last_progress_at = None;
         self.last_reset = now;
+        self.failed_reestablish = 0;
+    }
+
+    /// Counts one more re-establish; past [`MAX_REESTABLISH`] it is time to give up.
+    fn next_reestablish(&mut self, now_mono: Instant) -> TunnelAction {
+        self.last_reset = now_mono;
+        self.failed_reestablish = self.failed_reestablish.saturating_add(1);
+        if self.give_up && self.failed_reestablish > MAX_REESTABLISH {
+            TunnelAction::GiveUp
+        } else {
+            TunnelAction::Reestablish
+        }
     }
 
     fn reconnect_threshold(&self) -> Duration {
@@ -93,8 +125,7 @@ impl Watchdog {
             HandshakeStatus::Never => {
                 if now_mono.saturating_duration_since(self.last_reset) >= self.reconnect_threshold()
                 {
-                    self.last_reset = now_mono;
-                    TunnelAction::Reestablish
+                    self.next_reestablish(now_mono)
                 } else {
                     TunnelAction::Nothing
                 }
@@ -103,6 +134,7 @@ impl Watchdog {
                 let sys_fresh = crate::health::is_fresh(Some(hs_sys), now_sys, MAX_HANDSHAKE_AGE);
                 if sys_fresh && self.last_seen_sys != Some(hs_sys) {
                     self.seen_handshake = true;
+                    self.failed_reestablish = 0;
                     self.last_seen_sys = Some(hs_sys);
                     let initial_age = now_sys.duration_since(hs_sys).unwrap_or(Duration::ZERO);
                     self.last_progress_at =
@@ -116,8 +148,7 @@ impl Watchdog {
                 } else if now_mono.saturating_duration_since(self.last_reset)
                     >= self.reconnect_threshold()
                 {
-                    self.last_reset = now_mono;
-                    TunnelAction::Reestablish
+                    self.next_reestablish(now_mono)
                 } else {
                     TunnelAction::Nothing
                 }
@@ -182,6 +213,9 @@ async fn do_refresh(
     }
 }
 
+/// Brings `wg0` to the configured state: creates it if missing, re-applies the
+/// device config, sets it up, and restores addresses and routes. Every step is
+/// idempotent, so it also repairs a link that was set down.
 #[cfg(target_os = "linux")]
 async fn recreate_tunnel(
     tunnel: &mut crate::tunnel::KernelTunnel,
@@ -270,6 +304,7 @@ pub async fn run(
     next_hop: Ipv4Addr,
     outer_iface: &str,
     pf: Option<crate::pia::pf::PfConfig>,
+    give_up: bool,
     log: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
     let mut tunnel = crate::tunnel::KernelTunnel::new("wg0");
@@ -281,7 +316,7 @@ pub async fn run(
         }
     };
     let mut refreshed_once = false;
-    let mut watchdog = Watchdog::new(Instant::now());
+    let mut watchdog = Watchdog::new(Instant::now()).with_give_up(give_up);
     let mut pf_mgr = pf.map(crate::pia::pf::PfManager::new);
     let mut next_pf_at = match pf_mgr.as_mut() {
         Some(mgr) => Some(step_pf(mgr, &mut tunnel, log).await?),
@@ -330,9 +365,18 @@ pub async fn run(
                     TunnelAction::Nothing => {}
                     TunnelAction::Reestablish => {
                         log("handshake stale, re-establishing tunnel");
-                        if let Err(e) = tunnel.reapply(cfg).await {
+                        if let Err(e) = recreate_tunnel(&mut tunnel, cfg, &mut nl).await {
                             log(&format!("re-establish failed: {e}"));
                         }
+                    }
+                    TunnelAction::GiveUp => {
+                        let msg = format!(
+                            "no WireGuard handshake after {MAX_REESTABLISH} re-establish attempts; \
+                             exiting so a restart can start a fresh session"
+                        );
+                        log(&msg);
+                        emergency_fail_closed(&mut tunnel, pf_mgr.as_mut(), log).await;
+                        return Err(msg);
                     }
                     TunnelAction::Recreate => {
                         log("wg0 missing, recreating tunnel");
@@ -397,6 +441,91 @@ mod tests {
             m0 + INITIAL_RECONNECT_AFTER * 2,
         );
         assert_eq!(second.tunnel, TunnelAction::Reestablish);
+    }
+
+    #[test]
+    fn gives_up_after_max_reestablish_when_no_handshake_ever_succeeds() {
+        let m0 = Instant::now();
+        let s0 = SystemTime::now();
+        let mut wd = Watchdog::new(m0);
+        let mut t = m0;
+        for _ in 0..MAX_REESTABLISH {
+            t += INITIAL_RECONNECT_AFTER;
+            assert_eq!(
+                wd.plan(HandshakeStatus::Never, s0, t).tunnel,
+                TunnelAction::Reestablish
+            );
+        }
+        t += INITIAL_RECONNECT_AFTER;
+        assert_eq!(
+            wd.plan(HandshakeStatus::Never, s0, t).tunnel,
+            TunnelAction::GiveUp
+        );
+    }
+
+    #[test]
+    fn static_mode_never_gives_up_and_recreate_resets_the_count() {
+        let m0 = Instant::now();
+        let s0 = SystemTime::now();
+        let mut wd = Watchdog::new(m0).with_give_up(false);
+        let mut t = m0;
+        for _ in 0..=MAX_REESTABLISH * 2 {
+            t += INITIAL_RECONNECT_AFTER;
+            assert_eq!(
+                wd.plan(HandshakeStatus::Never, s0, t).tunnel,
+                TunnelAction::Reestablish
+            );
+        }
+
+        let mut wd = Watchdog::new(m0);
+        let mut t = m0;
+        for _ in 0..MAX_REESTABLISH {
+            t += INITIAL_RECONNECT_AFTER;
+            wd.plan(HandshakeStatus::Never, s0, t);
+        }
+        wd.mark_recreated(t);
+        t += INITIAL_RECONNECT_AFTER;
+        assert_eq!(
+            wd.plan(HandshakeStatus::Never, s0, t).tunnel,
+            TunnelAction::Reestablish
+        );
+    }
+
+    #[test]
+    fn fresh_handshake_resets_the_give_up_count() {
+        let m0 = Instant::now();
+        let s0 = SystemTime::now();
+        let mut wd = Watchdog::new(m0);
+        let mut t = m0;
+        for _ in 0..MAX_REESTABLISH {
+            t += INITIAL_RECONNECT_AFTER;
+            assert_eq!(
+                wd.plan(HandshakeStatus::Never, s0, t).tunnel,
+                TunnelAction::Reestablish
+            );
+        }
+        let hs = s0 + (t - m0);
+        assert_eq!(
+            wd.plan(HandshakeStatus::At(hs), hs, t).tunnel,
+            TunnelAction::Nothing
+        );
+
+        // The tunnel goes stale again: MAX_REESTABLISH more tries before giving up.
+        let start = t;
+        let at = |mono: Instant| hs + (mono - start);
+        let mut now = start + Duration::from_secs(1);
+        for _ in 0..MAX_REESTABLISH {
+            now += RECONNECT_AFTER;
+            assert_eq!(
+                wd.plan(HandshakeStatus::At(hs), at(now), now).tunnel,
+                TunnelAction::Reestablish
+            );
+        }
+        now += RECONNECT_AFTER;
+        assert_eq!(
+            wd.plan(HandshakeStatus::At(hs), at(now), now).tunnel,
+            TunnelAction::GiveUp
+        );
     }
 
     #[test]

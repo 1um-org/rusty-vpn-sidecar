@@ -1176,7 +1176,14 @@ async fn fake_pia_tls_bootstrap_pf_lifecycle_and_fail_closed_e2e() {
 
     // 5. Run `run::run` concurrently with E2E lifecycle assertions.
     let mut run_log = |l: &str| eprintln!("pia-e2e run: {l}");
-    let run_fut = run::run(&cfg, next_hop, &outer_iface, Some(pf_cfg), &mut run_log);
+    let run_fut = run::run(
+        &cfg,
+        next_hop,
+        &outer_iface,
+        Some(pf_cfg),
+        true,
+        &mut run_log,
+    );
 
     let driver_fut = async {
         // Phase A: Wait for P1 acquisition (getSignature + bindPort over wg0)

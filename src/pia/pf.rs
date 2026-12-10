@@ -7,10 +7,8 @@
 //! and are never printed in logs or error messages.
 
 use std::fmt;
-use std::io::{ErrorKind, Write as _};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -32,8 +30,6 @@ pub const MAX_PF_PAYLOAD_BYTES: usize = 16_384;
 
 /// Upper bound on retry interval while port forwarding is unacquired.
 pub const MAX_UNACQUIRED_RETRY_INTERVAL: Duration = Duration::from_secs(15);
-
-static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Errors produced by PIA port-forwarding validation, RPC calls, or lifecycle updates.
 #[derive(Debug)]
@@ -403,117 +399,13 @@ where
     if port == 0 {
         return Err("port file port must not be 0".to_string());
     }
-    let Some(_file_name) = dest.file_name() else {
-        return Err(format!("invalid port file path {}", dest.display()));
-    };
-    let parent = match dest.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => {
-            return Err(format!(
-                "port file {} must have a parent directory",
-                dest.display()
-            ))
-        }
-    };
-
-    match std::fs::symlink_metadata(dest) {
-        Ok(meta) => {
-            if !meta.file_type().is_file() {
-                return Err(format!(
-                    "refusing to overwrite non-regular port file {}",
-                    dest.display()
-                ));
-            }
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("stat port file {}: {e}", dest.display())),
-    }
-
-    std::fs::create_dir_all(parent)
-        .map_err(|e| format!("create port file directory {}: {e}", parent.display()))?;
-
-    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".forwarded_port.tmp.{}.{seq}", std::process::id()));
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(libc::O_NOFOLLOW).mode(0o644);
-    }
-    let mut file = opts.open(&tmp).map_err(|e| {
-        let mut msg = format!("create temp port file {}: {e}", tmp.display());
-        if e.kind() == ErrorKind::PermissionDenied {
-            #[cfg(unix)]
-            if let Ok(meta) = std::fs::metadata(parent) {
-                use std::os::unix::fs::MetadataExt as _;
-                msg.push_str(&permission_hint(
-                    parent,
-                    meta.uid(),
-                    meta.gid(),
-                    meta.mode(),
-                ));
-            }
-        }
-        msg
-    })?;
-
-    let res = (|| -> std::io::Result<()> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
-        }
-        let line = format!("{port}\n");
-        file.write_all(line.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        rename_fn(&tmp, dest)?;
-        Ok(())
-    })();
-
-    if let Err(e) = res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("write port file {}: {e}", dest.display()));
-    }
-    Ok(())
-}
-
-/// Explains a `PermissionDenied` on the port-file folder: the sidecar runs
-/// as root without `CAP_DAC_OVERRIDE`, so it can only write a folder root
-/// owns (or one that grants write to all).
-fn permission_hint(dir: &Path, uid: u32, gid: u32, mode: u32) -> String {
-    format!(
-        "; {} is owned by uid {uid} gid {gid} mode {:04o} and the sidecar (root without \
-         CAP_DAC_OVERRIDE) cannot write it: mount a Docker named volume at {} (see README) \
-         instead of a host folder owned by another user",
-        dir.display(),
-        mode & 0o7777,
-        dir.display()
-    )
+    crate::runfile::write_atomic_with(dest, format!("{port}\n").as_bytes(), "port file", rename_fn)
 }
 
 /// Safely removes `dest` only if it is absent or a regular file.
 /// Never removes symlinks, directories, FIFOs, or other non-regular entries.
 pub fn remove_port_file(dest: &Path) -> Result<(), String> {
-    match std::fs::symlink_metadata(dest) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(format!("stat port file {}: {e}", dest.display())),
-        Ok(meta) => {
-            if !meta.file_type().is_file() {
-                return Err(format!(
-                    "refusing to remove non-regular port file {}",
-                    dest.display()
-                ));
-            }
-        }
-    }
-    match std::fs::remove_file(dest) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("remove port file {}: {e}", dest.display())),
-    }
+    crate::runfile::remove_regular(dest, "port file")
 }
 
 /// Stateful PIA port-forwarding lifecycle manager.
@@ -788,16 +680,6 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn permission_hint_names_owner_mode_and_the_fix() {
-        let hint = permission_hint(Path::new("/run/vpn"), 99, 100, 0o40755);
-        assert_eq!(
-            hint,
-            "; /run/vpn is owned by uid 99 gid 100 mode 0755 and the sidecar (root without \
-             CAP_DAC_OVERRIDE) cannot write it: mount a Docker named volume at /run/vpn (see \
-             README) instead of a host folder owned by another user"
-        );
-    }
     use crate::pia::tls::test_pki::{
         encode_pem_cert, key_from_seed, make_ca_cert, make_leaf_cert, pkcs8_key_der,
     };
@@ -922,7 +804,9 @@ mod tests {
     }
 
     fn test_temp_dir(name: &str) -> PathBuf {
-        let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!(
             "vpn-sidecar-pf-test-{}-{seq}-{name}",
             std::process::id()
