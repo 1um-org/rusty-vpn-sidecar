@@ -5,6 +5,7 @@
 //! `test`, then runs the T18 PIA bootstrap + port forwarding against it.
 //! `net-holder` owns the sidecar's netns and runs tcpdump before `vpn`
 //! starts, so the pcap covers the whole pre-tunnel bootstrap.
+use super::t22::MANAGED_HEADER;
 use super::window;
 use crate::docker::{self, Compose};
 use crate::pcap::{self, Packet, ETH_ARP, ETH_IPV4};
@@ -108,7 +109,8 @@ fn vpn_yaml() -> String {
          \x20   network_mode: \"service:{HOLDER}\"\n\
          \x20   networks: !reset {{}}\n\
          \x20   restart: \"no\"\n\
-         \x20   tmpfs: !reset []\n\
+         \x20   tmpfs: !override\n\
+         \x20     - /var/lib/vpn-sidecar:rw,noexec,nosuid,nodev,mode=0700\n\
          \x20   volumes:\n\
          \x20     - pia-certs:/pia:ro\n\
          \x20     - pia-run:/run/vpn:rw\n\
@@ -236,17 +238,14 @@ fn check_list_queries(log: &str) -> Result<()> {
     }
 }
 
-/// After startup the resolver file holds the VPN DNS plus the outer nameserver marker.
+/// After startup the shared resolver file holds only the sidecar's header and
+/// the VPN DNS: the outer nameserver is saved in the sidecar's own rootfs
+/// (`/var/lib/vpn-sidecar`), never in the file the companion shares.
 fn check_resolv(text: &str) -> Result<()> {
-    let marker = format!("# vpn-sidecar outer-nameserver {FAKE_PIA}");
-    let has = |want: &str| text.lines().any(|l| l.trim_end() == want);
-    let nameservers: Vec<&str> = text
-        .lines()
-        .filter(|l| l.starts_with("nameserver"))
-        .collect();
-    if nameservers != [format!("nameserver {VPN_DNS}")] || !has(&marker) {
+    let want = format!("{MANAGED_HEADER}\nnameserver {VPN_DNS}\n");
+    if text != want {
         return Err(format!(
-            "resolv.conf after PIA_REGION start: want only `nameserver {VPN_DNS}` and `{marker}`, got {text:?}"
+            "resolv.conf after PIA_REGION start: want {want:?}, got {text:?}"
         ));
     }
     Ok(())
@@ -333,9 +332,13 @@ mod tests {
             check_list_queries("dns query from 10.231.0.9 name serverlist.piaservers.net\n")
                 .is_err()
         );
-        let good = "nameserver 10.232.0.10\n# vpn-sidecar outer-nameserver 10.231.0.2\n";
-        assert!(check_resolv(good).is_ok());
+        let good = format!("{MANAGED_HEADER}\nnameserver 10.232.0.10\n");
+        assert!(check_resolv(&good).is_ok());
         assert!(check_resolv("nameserver 10.232.0.10\n").is_err());
+        assert!(check_resolv(&format!(
+            "{good}# vpn-sidecar outer-nameserver 10.231.0.2\n"
+        ))
+        .is_err());
         assert!(check_resolv("nameserver 10.231.0.2\n").is_err());
         assert!(check_resolv(&format!("{good}nameserver 10.231.0.2\n")).is_err());
     }

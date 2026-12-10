@@ -374,7 +374,10 @@ async fn b_apply_tunnel_routing_and_reply_rules_are_idempotent() {
     // resolv.conf: exact content, same inode.
     assert_eq!(
         std::fs::read_to_string(resolv).unwrap(),
-        "nameserver 10.232.0.10\n"
+        format!(
+            "{}\nnameserver 10.232.0.10\n",
+            vpn_sidecar::net::resolv::MANAGED_HEADER
+        )
     );
     assert_eq!(std::fs::metadata(resolv).unwrap().ino(), ino_before);
 

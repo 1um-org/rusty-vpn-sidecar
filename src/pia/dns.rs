@@ -9,9 +9,6 @@ use tokio::net::UdpSocket;
 
 use crate::pia::config::{is_disallowed_peer_ipv4, is_valid_pia_hostname};
 
-/// DNS server port.
-pub const DNS_PORT: u16 = 53;
-
 /// Most `A` records kept from one answer.
 pub const MAX_A_RECORDS: usize = 8;
 
@@ -210,7 +207,7 @@ async fn query_one(ns: Ipv4Addr, query: &[u8]) -> Result<Vec<Ipv4Addr>, DnsError
     let sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
         .await
         .map_err(io)?;
-    sock.connect(SocketAddrV4::new(ns, DNS_PORT))
+    sock.connect(SocketAddrV4::new(ns, crate::firewall::DNS_PORT))
         .await
         .map_err(io)?;
     sock.send(query).await.map_err(io)?;

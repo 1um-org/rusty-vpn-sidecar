@@ -138,14 +138,15 @@ pub fn verify_signed_list<'a>(raw: &'a [u8], key: &ServerListKey) -> Result<&'a 
     Ok(json)
 }
 
+/// Regions stay raw so one malformed region elsewhere in the list cannot
+/// break the pick; only the requested one is deserialized.
 #[derive(Deserialize)]
 struct ServerList {
-    regions: Vec<Region>,
+    regions: Vec<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
 struct Region {
-    id: String,
     #[serde(default)]
     port_forward: bool,
     #[serde(default)]
@@ -176,11 +177,12 @@ pub fn select_region(
 ) -> Result<PiaServers, RegionError> {
     let list: ServerList = serde_json::from_slice(json).map_err(|_| RegionError::InvalidJson)?;
     let id = region.as_str();
-    let found = list
+    let raw = list
         .regions
-        .iter()
-        .find(|r| r.id == id)
+        .into_iter()
+        .find(|r| r.get("id").and_then(serde_json::Value::as_str) == Some(id))
         .ok_or_else(|| RegionError::UnknownRegion(id.to_owned()))?;
+    let found = Region::deserialize(raw).map_err(|_| RegionError::InvalidJson)?;
     if found.offline {
         return Err(RegionError::Offline(id.to_owned()));
     }
@@ -349,6 +351,20 @@ mod tests {
                 Err(RegionError::InvalidServer("r".into(), "wg"))
             );
         }
+    }
+
+    #[test]
+    fn a_malformed_other_region_does_not_break_the_pick() {
+        let json = br#"{"regions":[
+            {"id":"broken","servers":{"wg":[{"ip":"198.51.100.9"}]}},
+            {"id":"noservers"},
+            {"id":"r","servers":{"wg":[{"ip":"198.51.100.1","cn":"w"}],"meta":[{"ip":"198.51.100.2","cn":"m"}]}}
+        ]}"#;
+        assert!(select_region(json, &id("r"), false).is_ok());
+        assert_eq!(
+            select_region(json, &id("broken"), false),
+            Err(RegionError::InvalidJson)
+        );
     }
 
     #[test]

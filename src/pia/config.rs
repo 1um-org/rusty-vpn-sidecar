@@ -332,7 +332,7 @@ fn parse_pia_auth(map: &mut BTreeMap<String, Zeroizing<String>>) -> Result<PiaAu
     user_pass.ok_or_else(|| env_err("PIA_USER and PIA_PASS or PIA_TOKEN must be set in PIA mode"))
 }
 
-pub(crate) fn is_disallowed_peer_ipv4(ip: Ipv4Addr) -> bool {
+pub fn is_disallowed_peer_ipv4(ip: Ipv4Addr) -> bool {
     ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ip.is_broadcast()
 }
 

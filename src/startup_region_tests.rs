@@ -40,6 +40,11 @@ async fn region_mode_resolves_servers_before_bootstrap_and_uses_them() {
         ])
     );
     assert!(logs.iter().any(|l| l == "resolve PIA region"));
+    assert!(
+        logs.iter().any(|l| l
+            == "PIA region br: wg region401 198.51.100.77, meta region401 198.51.100.78"),
+        "{logs:?}"
+    );
     assert_eq!(logs.last().map(String::as_str), Some("startup complete"));
 }
 

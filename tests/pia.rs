@@ -1195,7 +1195,10 @@ async fn fake_pia_tls_bootstrap_pf_lifecycle_and_fail_closed_e2e() {
     );
     assert_eq!(
         std::fs::read_to_string("/etc/resolv.conf").unwrap(),
-        format!("nameserver {DNS_IP}\n")
+        format!(
+            "{}\nnameserver {DNS_IP}\n",
+            vpn_sidecar::net::resolv::MANAGED_HEADER
+        )
     );
 
     let next_hop = steps.next_hop().expect("next_hop");

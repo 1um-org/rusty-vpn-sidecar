@@ -24,14 +24,16 @@ pub const TABLE: &str = "vpn_sidecar";
 /// Maximum number of bootstrap HTTPS targets permitted in [`apply_bootstrap`].
 pub const MAX_BOOTSTRAP_TARGETS: usize = 32;
 
-/// DNS port opened to the outer nameservers by [`apply_serverlist_bootstrap`].
-const DNS_PORT: u16 = 53;
+/// DNS port opened to the outer nameservers by [`apply_serverlist_bootstrap`]
+/// and used by the server-list DNS client.
+pub const DNS_PORT: u16 = 53;
 
-/// HTTPS port opened to the server-list IPs by [`apply_serverlist_bootstrap`].
-const HTTPS_PORT: u16 = 443;
+/// HTTPS port opened to the server-list IPs by [`apply_serverlist_bootstrap`]
+/// and used by the server-list download.
+pub const HTTPS_PORT: u16 = 443;
 
 /// Docker embedded DNS loopback address, explicitly dropped in all rulesets.
-const DOCKER_DNS_IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 11);
+pub const DOCKER_DNS_IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 11);
 
 /// WireGuard tunnel interface name.
 const WG_IFACE: &str = "wg0";

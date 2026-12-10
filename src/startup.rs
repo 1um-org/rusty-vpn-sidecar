@@ -361,7 +361,16 @@ async fn apply_pia(
         PiaServerSource::Pinned(servers) => servers.clone(),
         PiaServerSource::Region(src) => {
             log("resolve PIA region");
-            steps.resolve_region(pia, src).await?
+            let servers = steps.resolve_region(pia, src).await?;
+            log(&format!(
+                "PIA region {}: wg {} {}, meta {} {}",
+                src.region.as_str(),
+                servers.server_cn,
+                servers.server_ip,
+                servers.meta_cn,
+                servers.meta_ip
+            ));
+            servers
         }
     };
 

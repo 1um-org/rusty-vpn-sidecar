@@ -33,7 +33,8 @@ pub enum HttpError {
     Connect(ErrorKind),
     TlsHandshake(String),
     Io(ErrorKind),
-    ResponseTooLarge,
+    /// The response exceeded this many bytes.
+    ResponseTooLarge(usize),
     MalformedResponse(&'static str),
     UnexpectedStatus(u16),
 }
@@ -46,7 +47,9 @@ impl fmt::Display for HttpError {
             HttpError::Connect(kind) => write!(f, "TCP connect failed ({kind:?})"),
             HttpError::TlsHandshake(msg) => write!(f, "TLS handshake failed: {msg}"),
             HttpError::Io(kind) => write!(f, "TLS/HTTP I/O failed ({kind:?})"),
-            HttpError::ResponseTooLarge => f.write_str("HTTP response exceeded the byte limit"),
+            HttpError::ResponseTooLarge(max) => {
+                write!(f, "HTTP response exceeded {max} byte limit")
+            }
             HttpError::MalformedResponse(msg) => write!(f, "malformed HTTP response: {msg}"),
             HttpError::UnexpectedStatus(code) => write!(f, "unexpected HTTP status {code}"),
         }
@@ -173,7 +176,7 @@ pub async fn get_limited(
                 break;
             }
             if raw.len().saturating_add(n) > max_bytes {
-                return Err(HttpError::ResponseTooLarge);
+                return Err(HttpError::ResponseTooLarge(max_bytes));
             }
             raw.extend_from_slice(&chunk[..n]);
         }
@@ -295,7 +298,7 @@ fn parse_http_response_limited(
     max_bytes: usize,
 ) -> Result<Zeroizing<Vec<u8>>, HttpError> {
     if raw.len() > max_bytes {
-        return Err(HttpError::ResponseTooLarge);
+        return Err(HttpError::ResponseTooLarge(max_bytes));
     }
     let sep = raw
         .windows(4)
@@ -345,7 +348,7 @@ fn parse_http_response_limited(
                 .parse::<usize>()
                 .map_err(|_| HttpError::MalformedResponse("Content-Length overflow"))?;
             if cl > max_bytes {
-                return Err(HttpError::ResponseTooLarge);
+                return Err(HttpError::ResponseTooLarge(max_bytes));
             }
             content_length = Some(cl);
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
@@ -384,7 +387,7 @@ fn parse_http_response_limited(
         Ok(out)
     } else {
         if body_raw.len() > max_bytes {
-            return Err(HttpError::ResponseTooLarge);
+            return Err(HttpError::ResponseTooLarge(max_bytes));
         }
         let mut out = Zeroizing::new(Vec::with_capacity(body_raw.len()));
         out.extend_from_slice(body_raw);
@@ -464,7 +467,7 @@ fn decode_chunked(mut rest: &[u8], max_bytes: usize) -> Result<Zeroizing<Vec<u8>
         }
 
         if chunk_len > max_bytes.saturating_sub(out.len()) {
-            return Err(HttpError::ResponseTooLarge);
+            return Err(HttpError::ResponseTooLarge(max_bytes));
         }
         if rest.len() < chunk_len + 2 {
             return Err(HttpError::MalformedResponse("truncated chunk payload"));
@@ -590,7 +593,7 @@ mod tests {
         big.extend(std::iter::repeat_n(b'x', MAX_RESPONSE_BYTES + 1));
         assert_eq!(
             parse_http_response(&big).unwrap_err(),
-            HttpError::ResponseTooLarge
+            HttpError::ResponseTooLarge(MAX_RESPONSE_BYTES)
         );
     }
 
@@ -683,7 +686,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(err, HttpError::ResponseTooLarge);
+        assert_eq!(err, HttpError::ResponseTooLarge(MAX_RESPONSE_BYTES));
         let listener = srv2.await.unwrap();
 
         // 3) Slow server hits timeout

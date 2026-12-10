@@ -11,7 +11,8 @@ use std::time::Duration;
 
 /// `DNS =` of the static wg0.conf (keys.rs).
 const VPN_DNS: &str = "10.232.0.10";
-const MARKER: &str = "# vpn-sidecar outer-nameserver ";
+/// First line of every resolver file the sidecar writes (`net::resolv`).
+pub const MANAGED_HEADER: &str = "# Written by vpn-sidecar.";
 
 pub fn run() -> Result<()> {
     docker::require_sidecar()?;
@@ -123,25 +124,13 @@ fn check_no_resolv_bind(meta: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Only `nameserver VPN_DNS` remains. On the harness's user-defined `lan`
-/// network Docker writes only its embedded DNS 127.0.0.11, which
-/// `resolv::outer_nameservers` rejects (loopback, `DockerEmbeddedDnsOnly`),
-/// so the sidecar keeps no outer-nameserver marker here. On the default
-/// bridge (Unraid) Docker copies the host's nameservers and the markers appear.
+/// Only the sidecar's header and `nameserver VPN_DNS` remain. The sidecar
+/// never puts outer nameservers in the file it shares with the companion.
 fn check_resolv(text: &str) -> Result<()> {
-    let nameservers: Vec<&str> = text
-        .lines()
-        .filter(|l| l.starts_with("nameserver"))
-        .collect();
-    if nameservers != [format!("nameserver {VPN_DNS}")] {
+    let want = format!("{MANAGED_HEADER}\nnameserver {VPN_DNS}\n");
+    if text != want {
         return Err(format!(
-            "transmission-vpn /etc/resolv.conf: want only `nameserver {VPN_DNS}`, got {text:?}"
-        ));
-    }
-    if text.lines().any(|l| l.starts_with(MARKER)) {
-        return Err(format!(
-            "transmission-vpn /etc/resolv.conf: unexpected outer-nameserver marker for Docker's \
-             embedded DNS on a user-defined network: {text:?}"
+            "transmission-vpn /etc/resolv.conf: want {want:?}, got {text:?}"
         ));
     }
     Ok(())
@@ -169,12 +158,11 @@ mod tests {
         let bound = serde_json::json!({"Mounts": [{"Destination": "/etc/resolv.conf"}]});
         assert!(check_no_resolv_bind(&bound).is_err());
 
-        assert!(check_resolv("nameserver 10.232.0.10\n").is_ok());
+        let good = format!("{MANAGED_HEADER}\nnameserver 10.232.0.10\n");
+        assert!(check_resolv(&good).is_ok());
+        assert!(check_resolv("nameserver 10.232.0.10\n").is_err());
         assert!(check_resolv("nameserver 127.0.0.11\n").is_err());
         assert!(check_resolv("nameserver 10.232.0.10\nnameserver 127.0.0.11\n").is_err());
-        assert!(
-            check_resolv("nameserver 10.232.0.10\n# vpn-sidecar outer-nameserver 1.1.1.1\n")
-                .is_err()
-        );
+        assert!(check_resolv(&format!("{good}# vpn-sidecar outer-nameserver 1.1.1.1\n")).is_err());
     }
 }

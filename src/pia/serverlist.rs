@@ -15,9 +15,6 @@ use crate::pia::tls::{self, TlsError};
 /// Resolver file holding the outer (pre-tunnel) nameservers.
 pub const RESOLV_CONF: &str = "/etc/resolv.conf";
 
-/// Port of the server-list host.
-pub const SERVERLIST_PORT: u16 = 443;
-
 /// Errors while fetching, verifying, or reading PIA's server list.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ServerListError {
@@ -75,8 +72,8 @@ pub fn build_webpki_client_config(
     Ok(Arc::new(cfg))
 }
 
-/// Reads a local PEM file (bounded, no symlinks).
-fn read_pem(path: &std::path::Path, kind: &str) -> Result<Vec<u8>, ServerListError> {
+/// Reads a local file (bounded, no symlinks).
+fn read_local_file(path: &std::path::Path, kind: &str) -> Result<Vec<u8>, ServerListError> {
     crate::startup::read_bounded_file(path, crate::startup::MAX_CONFIG_BYTES, kind)
         .map(|raw| raw.to_vec())
         .map_err(ServerListError::File)
@@ -89,7 +86,7 @@ fn load_trust(
 ) -> Result<(ServerListKey, Arc<rustls::ClientConfig>), ServerListError> {
     let key = match &src.pubkey_path {
         Some(path) => {
-            let pem = read_pem(path, "server-list public key")?;
+            let pem = read_local_file(path, "server-list public key")?;
             let text = std::str::from_utf8(&pem)
                 .map_err(|_| ServerListError::Region(RegionError::PublicKey))?;
             ServerListKey::from_pem(text).map_err(ServerListError::Region)?
@@ -98,7 +95,7 @@ fn load_trust(
     };
     let anchor = match &src.ca_path {
         Some(path) => {
-            let pem = read_pem(path, "server-list CA certificate")?;
+            let pem = read_local_file(path, "server-list CA certificate")?;
             Some(tls::load_trust_anchor_from_pem(&pem).map_err(ServerListError::Tls)?)
         }
         None => None,
@@ -149,9 +146,9 @@ fn pick_region(
 }
 
 /// Picks the PIA servers of `src.region`: reads the outer nameservers from
-/// [`RESOLV_CONF`], opens UDP/53 to them only, resolves the list host, opens
-/// TCP/443 to its addresses only, downloads and verifies the signed list, and
-/// selects the region (with port forwarding when `pf_enabled`). The caller
+/// [`RESOLV_CONF`] (or the copy saved at the first start), opens UDP/53 to
+/// them only, resolves the list host, opens TCP/443 to its addresses only,
+/// downloads and verifies the signed list, and selects the region (with port forwarding when `pf_enabled`). The caller
 /// replaces the firewall afterwards, or restores drop-all on error.
 #[cfg(target_os = "linux")]
 pub async fn fetch_region_servers(
@@ -162,9 +159,11 @@ pub async fn fetch_region_servers(
     use crate::firewall::apply_serverlist_bootstrap;
 
     let (key, tls_config) = load_trust(src)?;
-    let resolv = read_pem(std::path::Path::new(RESOLV_CONF), "resolver file")?;
-    let nameservers = crate::net::resolv::outer_nameservers(&String::from_utf8_lossy(&resolv))
-        .map_err(ServerListError::Resolv)?;
+    let nameservers = crate::net::resolv::load_outer_nameservers(
+        std::path::Path::new(RESOLV_CONF),
+        std::path::Path::new(crate::net::resolv::SAVED_OUTER_NS),
+    )
+    .map_err(ServerListError::Resolv)?;
 
     apply_serverlist_bootstrap(outer_iface, &nameservers, &[])
         .map_err(ServerListError::Firewall)?;
@@ -177,7 +176,7 @@ pub async fn fetch_region_servers(
     .map_err(ServerListError::Dns)?;
 
     apply_serverlist_bootstrap(outer_iface, &[], &ips).map_err(ServerListError::Firewall)?;
-    let raw = download_list(&ips, SERVERLIST_PORT, &tls_config).await?;
+    let raw = download_list(&ips, crate::firewall::HTTPS_PORT, &tls_config).await?;
     pick_region(&raw, &key, src, pf_enabled)
 }
 
