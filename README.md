@@ -105,7 +105,7 @@ docker build -f docker/Dockerfile -t vpn-sidecar:dev .
 
 ### Published image and Unraid
 
-CI (`publish` job in `.github/workflows/ci.yml`) pushes multi-arch (`linux/amd64`, `linux/arm64`) `ghcr.io/1um-org/rusty-vpn-sidecar` after all gates pass: `latest` + `sha-<short>` on `main`, `vX.Y.Z` on `v*` tags. The repo is private, so make the package public once in GitHub package settings (Package settings -> Change visibility), or Unraid cannot pull it without `docker login`.
+GitHub Actions only builds and publishes the image (`.github/workflows/publish.yml`; there is no CI test job, the gate runs locally before pushing). It pushes multi-arch (`linux/amd64`, `linux/arm64`) `ghcr.io/1um-org/rusty-vpn-sidecar` once the image checks pass: `latest` + `sha-<short>` on `main`, `vX.Y.Z` on `v*` tags. The repo is private, so make the package public once in GitHub package settings (Package settings -> Change visibility), or Unraid cannot pull it without `docker login`.
 
 `unraid/rusty-vpn-sidecar.xml` is the Unraid Docker template (bridge network, `PIA_REGION`, `PIA_USER`/`PIA_PASS`, port `9091` for the companion Transmission, `/run/vpn` for `forwarded_port`). Transmission joins with Network Type `Container: rusty-vpn-sidecar` and must be restarted whenever the sidecar is recreated.
 

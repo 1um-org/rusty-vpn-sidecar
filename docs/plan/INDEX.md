@@ -44,7 +44,7 @@ Detail for COORDs is in [docs/plan/WAVES.md](WAVES.md). The specification is [do
 | Hardening Wave 3 | Pure-Rust `nf_tables` batch engine (`3` chains), `WG_FWMARK=0xca6c`, `table 51820` + `blackhole`, `OUTER_IFACE` auto-detection, multi-IP `REPLY_TABLE`, `RPC_PORTS`/`RPC_ALLOW_CIDR` | Complete (`879a931`, `ef5d3a2`) | `priv-runner` (`tunnel`, `net`, `firewall`) |
 | Hardening Wave 4 | Pure-Rust PIA NextGen TLS (`rustls-rustcrypto`), zero-DNS `/authv3/generateToken` + `/addKey`, `server_vip:19999` PF lifecycle, atomic `0644` `PIA_PORT_FILE` | Complete (`3edc5bf`, `113cbf9`) | Unit + `priv-runner` (`pia`) |
 | Hardening Wave 5A | Digest-pinned images, `keyprep`/ephemeral keys, container hardening (`cap_drop: [ALL]`, `read_only`, `no-new-privileges`), `T13..T20`, strengthened `ci-check` & `boundary.rs` | Complete (`336810e`, `804f555`, `cbbdb8f`) | `T1..T8, T10..T20` |
-| Hardening Wave 5B | `RUSTSEC-2026-0620` remediation (`x25519-dalek 3`), `cargo audit`/`cargo deny`, SHA-pinned `.github/workflows/ci.yml`, `cargo fmt`, full E2E/multi-arch/footprint & docs reconciliation | Complete locally (`49bb420`, `3a0decf` + Wave 5B docs) | `T1..T8, T10..T20`, `leaky-control`, `priv-runner`, `audit`/`deny` |
+| Hardening Wave 5B | `RUSTSEC-2026-0620` remediation (`x25519-dalek 3`), `cargo audit`/`cargo deny`, SHA-pinned `.github/workflows/ci.yml` (since 2026-12-10 `publish.yml`, image + publish only), `cargo fmt`, full E2E/multi-arch/footprint & docs reconciliation | Complete locally (`49bb420`, `3a0decf` + Wave 5B docs) | `T1..T8, T10..T20`, `leaky-control`, `priv-runner`, `audit`/`deny` |
 
 ## 4. Hard stops and invariants
 

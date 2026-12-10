@@ -1,0 +1,91 @@
+name: publish
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - name: Build product image
+        run: |
+          set -o pipefail
+          docker buildx build --platform linux/${{ matrix.arch }} -f docker/Dockerfile -t vpn-sidecar:ci-${{ matrix.arch }} --load . 2>&1 | tee build.txt
+      - name: Inspect image
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          docker image ls "vpn-sidecar:ci-${ARCH}"
+          cid=$(docker create --platform "linux/${ARCH}" "vpn-sidecar:ci-${ARCH}")
+          docker export "$cid" | tar -tv | tee files.txt
+          docker cp "$cid":/usr/local/bin/vpn-sidecar ./vpn-sidecar
+          docker rm "$cid" >/dev/null
+          file ./vpn-sidecar | tee file.txt
+      - name: Assert image contents
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          cargo run -p ci-check --locked -- image "$ARCH" file.txt files.txt
+          cargo run -p ci-check --locked -- elf ./vpn-sidecar
+      - name: Upload image artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: image-${{ matrix.arch }}
+          path: |
+            build.txt
+            files.txt
+            file.txt
+
+  publish:
+    # Pushes the multi-arch image to GHCR after the image job passed (tests run
+    # locally as the gate before pushing; there is no CI test job). Make the
+    # package public once in GitHub package settings (repo stays private).
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    needs: [image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/1um-org/rusty-vpn-sidecar
+          flavor: latest=false
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,prefix=sha-,format=short
+            type=semver,pattern=v{{version}}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
