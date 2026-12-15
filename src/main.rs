@@ -44,6 +44,18 @@ async fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [] => {}
+        [arg] if arg == "telemetry" => {
+            let tunnel = vpn_sidecar::tunnel::KernelTunnel::new("wg0");
+            let Ok(status) = tunnel.handshake_status().await else {
+                eprintln!("vpn-sidecar: unable to read WireGuard telemetry");
+                return ExitCode::FAILURE;
+            };
+            println!(
+                "{}",
+                vpn_sidecar::telemetry::snapshot(status, std::time::SystemTime::now())
+            );
+            return ExitCode::SUCCESS;
+        }
         [arg] if arg == "health" => {
             return match health::check().await {
                 Ok(()) => ExitCode::SUCCESS,
@@ -54,7 +66,7 @@ async fn main() -> std::process::ExitCode {
             };
         }
         _ => {
-            eprintln!("usage: vpn-sidecar [health]");
+            eprintln!("usage: vpn-sidecar [health|telemetry]");
             return ExitCode::from(2);
         }
     }

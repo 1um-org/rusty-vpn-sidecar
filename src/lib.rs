@@ -12,4 +12,5 @@ pub mod pia;
 pub mod run;
 pub mod runfile;
 pub mod startup;
+pub mod telemetry;
 pub mod tunnel;
