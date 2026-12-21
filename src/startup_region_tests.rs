@@ -41,9 +41,14 @@ async fn region_mode_resolves_servers_before_bootstrap_and_uses_them() {
         .any(|l| l == "outer bootstrap (PIA server list / token)"));
     assert!(logs.iter().any(|l| l == "PIA token acquired"));
     assert!(
-        logs.iter()
-            .any(|l| l == "PIA region br: wg region401 198.51.100.77"),
+        logs.iter().any(|l| l == "PIA region br: endpoint selected"),
         "{logs:?}"
+    );
+    assert!(
+        !logs
+            .iter()
+            .any(|l| l.contains("region401") || l.contains("198.51.100.77")),
+        "endpoint hostname/IP leaked in logs: {logs:?}"
     );
     assert_eq!(logs.last().map(String::as_str), Some("startup complete"));
 }

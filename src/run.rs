@@ -53,6 +53,19 @@ enum TunnelAction {
 struct TickPlan {
     tunnel: TunnelAction,
     refresh_neighbour: bool,
+    recovered: bool,
+}
+
+/// Formats the redacted normal-level log line for a next-hop neighbour refresh.
+#[cfg(any(target_os = "linux", test))]
+fn format_next_hop_refreshed(outer_iface: &str) -> String {
+    format!("refreshed endpoint next hop on {outer_iface} (REACHABLE)")
+}
+
+/// Returns the redacted normal-level log line for active PIA port forwarding.
+#[cfg(any(target_os = "linux", test))]
+fn format_pf_active() -> &'static str {
+    "PIA port forwarding active"
 }
 
 /// Tracks both wall-clock and monotonic handshake progress to avoid NTP clock
@@ -66,6 +79,7 @@ struct Watchdog {
     last_reset: Instant,
     failed_reestablish: u32,
     give_up: bool,
+    in_outage: bool,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -78,6 +92,7 @@ impl Watchdog {
             last_reset: now,
             failed_reestablish: 0,
             give_up: true,
+            in_outage: false,
         }
     }
 
@@ -120,11 +135,16 @@ impl Watchdog {
         now_sys: SystemTime,
         now_mono: Instant,
     ) -> TickPlan {
+        let mut recovered = false;
         let tunnel = match status {
-            HandshakeStatus::Missing => TunnelAction::Recreate,
+            HandshakeStatus::Missing => {
+                self.in_outage = true;
+                TunnelAction::Recreate
+            }
             HandshakeStatus::Never => {
                 if now_mono.saturating_duration_since(self.last_reset) >= self.reconnect_threshold()
                 {
+                    self.in_outage = true;
                     self.next_reestablish(now_mono)
                 } else {
                     TunnelAction::Nothing
@@ -144,19 +164,27 @@ impl Watchdog {
                     .last_progress_at
                     .is_some_and(|p| now_mono.saturating_duration_since(p) <= MAX_HANDSHAKE_AGE);
                 if sys_fresh && mono_fresh {
+                    if self.in_outage {
+                        self.in_outage = false;
+                        recovered = true;
+                    }
                     TunnelAction::Nothing
-                } else if now_mono.saturating_duration_since(self.last_reset)
-                    >= self.reconnect_threshold()
-                {
-                    self.next_reestablish(now_mono)
                 } else {
-                    TunnelAction::Nothing
+                    self.in_outage = true;
+                    if now_mono.saturating_duration_since(self.last_reset)
+                        >= self.reconnect_threshold()
+                    {
+                        self.next_reestablish(now_mono)
+                    } else {
+                        TunnelAction::Nothing
+                    }
                 }
             }
         };
         TickPlan {
             tunnel,
             refresh_neighbour: true,
+            recovered,
         }
     }
 }
@@ -199,9 +227,7 @@ async fn do_refresh(
         Ok(true) => {
             if !*refreshed_once {
                 *refreshed_once = true;
-                log(&format!(
-                    "refreshed endpoint next hop {next_hop} on {outer_iface} (REACHABLE)"
-                ));
+                log(&format_next_hop_refreshed(outer_iface));
             }
         }
         // No usable neighbour entry this tick; try again on the next one.
@@ -264,10 +290,8 @@ async fn step_pf(
     let prev_port = mgr.active_port();
     match mgr.step().await {
         Ok(port) => {
-            if port != prev_port {
-                if let Some(p) = port {
-                    log(&format!("PIA port forwarding active on port {p}"));
-                }
+            if port != prev_port && port.is_some() {
+                log(format_pf_active());
             }
         }
         Err(failure) => {
@@ -361,6 +385,9 @@ pub async fn run(
                 };
 
                 let plan = watchdog.plan(status, SystemTime::now(), Instant::now());
+                if plan.recovered {
+                    log("handshake fresh, tunnel recovered");
+                }
                 match plan.tunnel {
                     TunnelAction::Nothing => {}
                     TunnelAction::Reestablish => {
@@ -690,14 +717,43 @@ mod tests {
         // After recreation succeeds, initial handshake failure uses 15s fast reconnect again.
         let m_rec = m0 + Duration::from_secs(6);
         wd.mark_recreated(m_rec);
-        assert_eq!(
-            wd.plan(
-                HandshakeStatus::Never,
-                s0 + Duration::from_secs(21),
-                m_rec + INITIAL_RECONNECT_AFTER,
-            )
-            .tunnel,
-            TunnelAction::Reestablish
+        let after_rec = wd.plan(
+            HandshakeStatus::Never,
+            s0 + Duration::from_secs(21),
+            m_rec + INITIAL_RECONNECT_AFTER,
         );
+        assert_eq!(after_rec.tunnel, TunnelAction::Reestablish);
+        assert!(!after_rec.recovered);
+
+        // Fresh handshake closes the outage and emits recovery once.
+        let hs_new = s0 + Duration::from_secs(25);
+        let rec = wd.plan(
+            HandshakeStatus::At(hs_new),
+            hs_new,
+            m_rec + INITIAL_RECONNECT_AFTER + Duration::from_secs(4),
+        );
+        assert!(rec.recovered);
+        assert!(
+            !wd.plan(
+                HandshakeStatus::At(hs_new),
+                hs_new + Duration::from_secs(5),
+                m_rec + INITIAL_RECONNECT_AFTER + Duration::from_secs(9),
+            )
+            .recovered
+        );
+    }
+
+    #[test]
+    fn runtime_normal_logs_redact_next_hop_ip_and_forwarded_port() {
+        let hop_log = format_next_hop_refreshed("eth0");
+        assert!(hop_log.contains("refreshed endpoint next hop"));
+        assert!(hop_log.contains("(REACHABLE)"));
+        assert!(!hop_log.contains("198.51.100.77"));
+        assert!(!hop_log.contains("192.0.2.1"));
+
+        let pf_log = format_pf_active();
+        assert_eq!(pf_log, "PIA port forwarding active");
+        assert!(!pf_log.contains("42424"));
+        assert!(!pf_log.chars().any(|c| c.is_ascii_digit()));
     }
 }

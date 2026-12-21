@@ -369,10 +369,8 @@ async fn resolve_servers_and_token(
                 .take()
                 .ok_or_else(|| "outer bootstrap returned no region servers".to_string())?;
             log(&format!(
-                "PIA region {}: wg {} {}",
-                src.region.as_str(),
-                servers.server_cn,
-                servers.server_ip
+                "PIA region {}: endpoint selected",
+                src.region.as_str()
             ));
             servers
         }
@@ -1288,6 +1286,38 @@ mod tests {
         let err = read_config(&p).unwrap_err();
         assert!(err.contains("limit"), "{err}");
         std::fs::remove_file(&p).ok();
+    }
+
+    #[tokio::test]
+    async fn normal_logs_redact_vpn_endpoints_and_ports() {
+        for env_pairs in [
+            vec![],
+            pia_userpass_env(),
+            vec![("PIA_REGION", "br"), ("PIA_USER", "u1"), ("PIA_PASS", "p1")],
+        ] {
+            let mut steps = Fake {
+                env_pairs,
+                ..Fake::good()
+            };
+            let (res, logs) = run(&mut steps).await;
+            assert!(res.is_ok(), "{res:?}");
+            assert!(logs.iter().any(|l| l == "startup complete"));
+            for secret in [
+                "10.0.0.1",
+                "51820",
+                "198.51.100.10",
+                "198.51.100.77",
+                "lon401.privacy.network",
+                "region401",
+                "1337",
+                "19999",
+            ] {
+                assert!(
+                    !logs.iter().any(|l| l.contains(secret)),
+                    "sentinel {secret} leaked in logs: {logs:?}"
+                );
+            }
+        }
     }
 
     #[test]
