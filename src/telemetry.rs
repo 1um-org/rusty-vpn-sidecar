@@ -125,6 +125,38 @@ pub fn classify_handshake(
     }
 }
 
+/// Network interface byte counters read from `/proc/net/dev`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InterfaceCounters {
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+}
+
+/// Parses `rx_bytes` and `tx_bytes` for `ifname` from `/proc/net/dev` text.
+#[must_use]
+pub fn parse_proc_net_dev(text: &str, ifname: &str) -> Option<InterfaceCounters> {
+    for line in text.lines() {
+        let Some((dev, rest)) = line.trim_start().split_once(':') else {
+            continue;
+        };
+        if dev.trim() != ifname {
+            continue;
+        }
+        let mut cols = rest.split_whitespace();
+        let rx_bytes = cols.next()?.parse().ok()?;
+        let tx_bytes = cols.nth(7)?.parse().ok()?;
+        return Some(InterfaceCounters { rx_bytes, tx_bytes });
+    }
+    None
+}
+
+/// Reads interface byte counters for `ifname` from `/proc/net/dev`.
+#[must_use]
+pub fn read_interface_counters(ifname: &str) -> Option<InterfaceCounters> {
+    let text = fs::read_to_string("/proc/net/dev").ok()?;
+    parse_proc_net_dev(&text, ifname)
+}
+
 /// Parses `VmRSS` in KiB from `/proc/<pid>/status` content.
 #[must_use]
 pub fn parse_vm_rss_kib(status_text: &str) -> Option<u64> {
@@ -492,5 +524,31 @@ mod tests {
         let saved: Value = serde_json::from_str(&fs::read_to_string(&dest).unwrap()).unwrap();
         assert_eq!(saved, good);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_proc_net_dev_interface_counters() {
+        let sample = "\
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0
+  eth0: 1234567     100    0    0    0     0          0         0  7654321     200    0    0    0     0       0          0
+   wg0:62783652520  123456    0    0    0     0          0         0 34911249480  123456    0    0    0     0       0          0
+";
+        assert_eq!(
+            parse_proc_net_dev(sample, "wg0"),
+            Some(InterfaceCounters {
+                rx_bytes: 62_783_652_520,
+                tx_bytes: 34_911_249_480,
+            })
+        );
+        assert_eq!(
+            parse_proc_net_dev(sample, "eth0"),
+            Some(InterfaceCounters {
+                rx_bytes: 1_234_567,
+                tx_bytes: 7_654_321,
+            })
+        );
+        assert_eq!(parse_proc_net_dev(sample, "wg1"), None);
     }
 }

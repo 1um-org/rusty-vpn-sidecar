@@ -14,10 +14,12 @@
 use std::net::Ipv4Addr;
 use std::time::Duration;
 #[cfg(any(target_os = "linux", test))]
-use std::time::{Instant, SystemTime};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(any(target_os = "linux", test))]
 use crate::health::MAX_HANDSHAKE_AGE;
+#[cfg(any(target_os = "linux", test))]
+use crate::pia::pf::PfStepFailure;
 #[cfg(any(target_os = "linux", test))]
 use crate::tunnel::HandshakeStatus;
 
@@ -66,6 +68,270 @@ fn format_next_hop_refreshed(outer_iface: &str) -> String {
 #[cfg(any(target_os = "linux", test))]
 fn format_pf_active() -> &'static str {
     "PIA port forwarding active"
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutageTrigger {
+    StaleHandshake,
+    NeverHandshake,
+    MissingWg0,
+    PfTransient,
+    PfClosed,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl OutageTrigger {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::StaleHandshake => "stale_handshake",
+            Self::NeverHandshake => "never_handshake",
+            Self::MissingWg0 => "missing_wg0",
+            Self::PfTransient => "pf_transient",
+            Self::PfClosed => "pf_closed",
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutageOutcome {
+    Recovered,
+    GaveUp,
+    RecreateFailed,
+    PfRollbackFailed,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl OutageOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Recovered => "recovered",
+            Self::GaveUp => "gave_up",
+            Self::RecreateFailed => "recreate_failed",
+            Self::PfRollbackFailed => "pf_rollback_failed",
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PfLeaseStatus {
+    None,
+    Kept,
+    Lost,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl PfLeaseStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Kept => "kept",
+            Self::Lost => "lost",
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone)]
+struct ActiveOutage {
+    started_unix_s: u64,
+    started_mono: Instant,
+    trigger: OutageTrigger,
+    handshake_fresh: bool,
+    reestablishes: u32,
+    recreates: u32,
+    pf_failures: u32,
+    pf_lease: PfLeaseStatus,
+    initial_pf_port: Option<u16>,
+    pf_closed_logged: bool,
+}
+
+/// Emits one structured, redacted `outage_transition` log line per outage,
+/// spanning both tunnel-watchdog and port-forwarding disruptions.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone)]
+struct OutageTracker {
+    pf_enabled: bool,
+    tunnel_in_outage: bool,
+    pf_in_outage: bool,
+    active: Option<ActiveOutage>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl OutageTracker {
+    fn new(pf_enabled: bool) -> Self {
+        Self {
+            pf_enabled,
+            tunnel_in_outage: false,
+            pf_in_outage: false,
+            active: None,
+        }
+    }
+
+    fn ensure_active(
+        &mut self,
+        trigger: OutageTrigger,
+        handshake_fresh: bool,
+        active_pf_port: Option<u16>,
+        now_sys: SystemTime,
+        now_mono: Instant,
+    ) -> &mut ActiveOutage {
+        let pf_enabled = self.pf_enabled;
+        self.active.get_or_insert_with(|| ActiveOutage {
+            started_unix_s: now_sys
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            started_mono: now_mono,
+            trigger,
+            handshake_fresh,
+            reestablishes: 0,
+            recreates: 0,
+            pf_failures: 0,
+            pf_lease: if !pf_enabled {
+                PfLeaseStatus::None
+            } else if active_pf_port.is_some() {
+                PfLeaseStatus::Kept
+            } else {
+                PfLeaseStatus::Lost
+            },
+            initial_pf_port: active_pf_port,
+            pf_closed_logged: false,
+        })
+    }
+
+    fn close(&mut self, outcome: OutageOutcome, now_mono: Instant) -> Option<String> {
+        let out = self.active.take()?;
+        let duration_s = now_mono
+            .saturating_duration_since(out.started_mono)
+            .as_secs();
+        let line = serde_json::json!({
+            "started_unix_s": out.started_unix_s,
+            "duration_s": duration_s,
+            "trigger": out.trigger.as_str(),
+            "handshake_fresh": out.handshake_fresh,
+            "reestablishes": out.reestablishes,
+            "recreates": out.recreates,
+            "pf_failures": out.pf_failures,
+            "pf_lease": out.pf_lease.as_str(),
+            "outcome": outcome.as_str(),
+        });
+        Some(format!("outage_transition {line}"))
+    }
+
+    fn on_watchdog_tick(
+        &mut self,
+        status: HandshakeStatus,
+        plan: TickPlan,
+        watchdog_in_outage: bool,
+        active_pf_port: Option<u16>,
+        now_sys: SystemTime,
+        now_mono: Instant,
+    ) -> Option<String> {
+        if watchdog_in_outage {
+            self.tunnel_in_outage = true;
+            let trigger = match status {
+                HandshakeStatus::Missing => OutageTrigger::MissingWg0,
+                HandshakeStatus::Never => OutageTrigger::NeverHandshake,
+                HandshakeStatus::At(_) => OutageTrigger::StaleHandshake,
+            };
+            let pf_enabled = self.pf_enabled;
+            let out = self.ensure_active(trigger, false, active_pf_port, now_sys, now_mono);
+            out.handshake_fresh = false;
+            match plan.tunnel {
+                TunnelAction::Reestablish => {
+                    out.reestablishes = out.reestablishes.saturating_add(1);
+                }
+                TunnelAction::Recreate => {
+                    out.recreates = out.recreates.saturating_add(1);
+                }
+                TunnelAction::GiveUp => {
+                    if pf_enabled {
+                        out.pf_lease = PfLeaseStatus::Lost;
+                    }
+                    return self.close(OutageOutcome::GaveUp, now_mono);
+                }
+                TunnelAction::Nothing => {}
+            }
+            None
+        } else {
+            self.tunnel_in_outage = false;
+            if self.active.is_some() && !self.pf_in_outage {
+                self.close(OutageOutcome::Recovered, now_mono)
+            } else {
+                None
+            }
+        }
+    }
+
+    fn on_recreate_failed(&mut self, now_mono: Instant) -> Option<String> {
+        if let Some(out) = self.active.as_mut() {
+            if self.pf_enabled {
+                out.pf_lease = PfLeaseStatus::Lost;
+            }
+        }
+        self.close(OutageOutcome::RecreateFailed, now_mono)
+    }
+
+    fn on_pf_step(
+        &mut self,
+        prev_port: Option<u16>,
+        res: &Result<Option<u16>, PfStepFailure>,
+        cur_port: Option<u16>,
+        now_sys: SystemTime,
+        now_mono: Instant,
+    ) -> (bool, Option<String>) {
+        match res {
+            Ok(port) => {
+                self.pf_in_outage = false;
+                if let Some(out) = self.active.as_mut() {
+                    if self.pf_enabled
+                        && (port.is_none()
+                            || (out.initial_pf_port.is_some() && *port != out.initial_pf_port))
+                    {
+                        out.pf_lease = PfLeaseStatus::Lost;
+                    }
+                }
+                if !self.tunnel_in_outage {
+                    (false, self.close(OutageOutcome::Recovered, now_mono))
+                } else {
+                    (false, None)
+                }
+            }
+            Err(failure) => {
+                let first_pf_fail = !self.pf_in_outage;
+                self.pf_in_outage = true;
+                let trigger = if cur_port.is_some() {
+                    OutageTrigger::PfTransient
+                } else {
+                    OutageTrigger::PfClosed
+                };
+                let handshake_fresh = !self.tunnel_in_outage;
+                let pf_enabled = self.pf_enabled;
+                let out =
+                    self.ensure_active(trigger, handshake_fresh, prev_port, now_sys, now_mono);
+                out.pf_failures = out.pf_failures.saturating_add(1);
+                let should_log_closed = cur_port.is_none() && !out.pf_closed_logged;
+                if cur_port.is_none() || failure.fw_err.is_some() {
+                    if pf_enabled {
+                        out.pf_lease = PfLeaseStatus::Lost;
+                    }
+                    if cur_port.is_none() {
+                        out.pf_closed_logged = true;
+                    }
+                }
+                if failure.fw_err.is_some() {
+                    return (
+                        first_pf_fail || should_log_closed,
+                        self.close(OutageOutcome::PfRollbackFailed, now_mono),
+                    );
+                }
+                (first_pf_fail || should_log_closed, None)
+            }
+        }
+    }
 }
 
 /// Tracks both wall-clock and monotonic handshake progress to avoid NTP clock
@@ -285,13 +551,21 @@ async fn emergency_fail_closed(
 async fn step_pf(
     mgr: &mut crate::pia::pf::PfManager,
     tunnel: &mut crate::tunnel::KernelTunnel,
+    outage: &mut OutageTracker,
     log: &mut dyn FnMut(&str),
 ) -> Result<tokio::time::Instant, String> {
     let prev_port = mgr.active_port();
-    match mgr.step().await {
+    let res = mgr.step().await;
+    let cur_port = mgr.active_port();
+    let (should_log, transition) =
+        outage.on_pf_step(prev_port, &res, cur_port, SystemTime::now(), Instant::now());
+    match res {
         Ok(port) => {
             if port != prev_port && port.is_some() {
                 log(format_pf_active());
+            }
+            if let Some(line) = transition {
+                log(&line);
             }
         }
         Err(failure) => {
@@ -300,6 +574,9 @@ async fn step_pf(
                     "PIA port forwarding firewall rollback failed ({}): {fw_err}",
                     failure.cause
                 ));
+                if let Some(line) = transition {
+                    log(&line);
+                }
                 emergency_fail_closed(tunnel, Some(mgr), log).await;
                 return Err(format!(
                     "PIA port forwarding firewall rollback failed ({}): {fw_err}",
@@ -311,10 +588,19 @@ async fn step_pf(
                     "PIA port forwarding port file removal warning: {file_err}"
                 ));
             }
-            log(&format!(
-                "PIA port forwarding failed (closed): {}",
-                failure.cause
-            ));
+            if should_log {
+                if cur_port.is_some() {
+                    log(&format!(
+                        "PIA port forwarding transient failure (lease preserved): {}",
+                        failure.cause
+                    ));
+                } else {
+                    log(&format!(
+                        "PIA port forwarding failed (closed): {}",
+                        failure.cause
+                    ));
+                }
+            }
         }
     }
     Ok(tokio::time::Instant::now() + mgr.next_interval())
@@ -341,9 +627,10 @@ pub async fn run(
     };
     let mut refreshed_once = false;
     let mut watchdog = Watchdog::new(Instant::now()).with_give_up(give_up);
+    let mut outage = OutageTracker::new(pf.is_some());
     let mut pf_mgr = pf.map(crate::pia::pf::PfManager::new);
     let mut next_pf_at = match pf_mgr.as_mut() {
-        Some(mgr) => Some(step_pf(mgr, &mut tunnel, log).await?),
+        Some(mgr) => Some(step_pf(mgr, &mut tunnel, &mut outage, log).await?),
         None => None,
     };
 
@@ -371,7 +658,7 @@ pub async fn run(
         match event {
             Event::PfTick => {
                 if let Some(mgr) = pf_mgr.as_mut() {
-                    next_pf_at = Some(step_pf(mgr, &mut tunnel, log).await?);
+                    next_pf_at = Some(step_pf(mgr, &mut tunnel, &mut outage, log).await?);
                 }
             }
             Event::WatchdogTick => {
@@ -384,9 +671,23 @@ pub async fn run(
                     }
                 };
 
-                let plan = watchdog.plan(status, SystemTime::now(), Instant::now());
+                let now_sys = SystemTime::now();
+                let now_mono = Instant::now();
+                let plan = watchdog.plan(status, now_sys, now_mono);
+                let active_pf_port = pf_mgr.as_ref().and_then(|m| m.active_port());
+                let transition = outage.on_watchdog_tick(
+                    status,
+                    plan,
+                    watchdog.in_outage,
+                    active_pf_port,
+                    now_sys,
+                    now_mono,
+                );
                 if plan.recovered {
                     log("handshake fresh, tunnel recovered");
+                }
+                if let Some(line) = transition {
+                    log(&line);
                 }
                 match plan.tunnel {
                     TunnelAction::Nothing => {}
@@ -409,13 +710,16 @@ pub async fn run(
                         log("wg0 missing, recreating tunnel");
                         if let Err(e) = recreate_tunnel(&mut tunnel, cfg, &mut nl).await {
                             log(&format!("wg0 recreation failed: {e}"));
+                            if let Some(line) = outage.on_recreate_failed(Instant::now()) {
+                                log(&line);
+                            }
                             emergency_fail_closed(&mut tunnel, pf_mgr.as_mut(), log).await;
                             return Err(format!("wg0 recreation failed: {e}"));
                         }
                         watchdog.mark_recreated(Instant::now());
                         log("wg0 recreated");
                         if let Some(mgr) = pf_mgr.as_mut() {
-                            next_pf_at = Some(step_pf(mgr, &mut tunnel, log).await?);
+                            next_pf_at = Some(step_pf(mgr, &mut tunnel, &mut outage, log).await?);
                         }
                     }
                 }
@@ -755,5 +1059,148 @@ mod tests {
         assert_eq!(pf_log, "PIA port forwarding active");
         assert!(!pf_log.contains("42424"));
         assert!(!pf_log.chars().any(|c| c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn outage_tracker_emits_one_redacted_line_per_outage() {
+        use crate::pia::http::HttpError;
+        use crate::pia::pf::PfError;
+
+        let m0 = Instant::now();
+        let s0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mut tracker = OutageTracker::new(true);
+        let transient_err = || {
+            Err(PfStepFailure {
+                cause: PfError::Http(HttpError::TimedOut),
+                fw_err: None,
+                file_err: None,
+            })
+        };
+
+        // 1. PF-only transient outage with fresh handshakes -> one line on recovery, lease kept.
+        let (log1, line1) = tracker.on_pf_step(Some(41234), &transient_err(), Some(41234), s0, m0);
+        assert!(log1);
+        assert!(line1.is_none());
+        let (log2, line2) = tracker.on_pf_step(
+            Some(41234),
+            &transient_err(),
+            Some(41234),
+            s0 + Duration::from_secs(15),
+            m0 + Duration::from_secs(15),
+        );
+        assert!(!log2, "repeat PF transient retry must not log again");
+        assert!(line2.is_none());
+
+        let (_, line_rec) = tracker.on_pf_step(
+            Some(41234),
+            &Ok(Some(41234)),
+            Some(41234),
+            s0 + Duration::from_secs(30),
+            m0 + Duration::from_secs(30),
+        );
+        let line_rec = line_rec.expect("recovery must emit outage_transition");
+        let payload = line_rec.strip_prefix("outage_transition ").unwrap();
+        let v: serde_json::Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(v["started_unix_s"], 1_700_000_000);
+        assert_eq!(v["duration_s"], 30);
+        assert_eq!(v["trigger"], "pf_transient");
+        assert_eq!(v["handshake_fresh"], true);
+        assert_eq!(v["reestablishes"], 0);
+        assert_eq!(v["recreates"], 0);
+        assert_eq!(v["pf_failures"], 2);
+        assert_eq!(v["pf_lease"], "kept");
+        assert_eq!(v["outcome"], "recovered");
+        assert!(!line_rec.contains("41234"), "port leaked: {line_rec}");
+
+        // 2. Combined PF + Watchdog stale outage -> still ONE line when both recover.
+        let mut wd = Watchdog::new(m0 + Duration::from_secs(40));
+        let hs = s0 + Duration::from_secs(40);
+        assert_eq!(
+            wd.plan(HandshakeStatus::At(hs), hs, m0 + Duration::from_secs(40))
+                .tunnel,
+            TunnelAction::Nothing
+        );
+        tracker.on_pf_step(
+            Some(41234),
+            &transient_err(),
+            Some(41234),
+            s0 + Duration::from_secs(50),
+            m0 + Duration::from_secs(50),
+        );
+        let stale_m = m0 + Duration::from_secs(240);
+        let stale_s = s0 + Duration::from_secs(240);
+        let p_stale = wd.plan(HandshakeStatus::At(hs), stale_s, stale_m);
+        assert_eq!(p_stale.tunnel, TunnelAction::Reestablish);
+        assert!(tracker
+            .on_watchdog_tick(
+                HandshakeStatus::At(hs),
+                p_stale,
+                wd.in_outage,
+                Some(41234),
+                stale_s,
+                stale_m
+            )
+            .is_none());
+
+        // Watchdog recovers first while PF is still failing -> waits for PF recovery.
+        let rec_m = stale_m + Duration::from_secs(10);
+        let rec_s = stale_s + Duration::from_secs(10);
+        let p_rec = wd.plan(HandshakeStatus::At(rec_s), rec_s, rec_m);
+        assert!(p_rec.recovered);
+        assert!(tracker
+            .on_watchdog_tick(
+                HandshakeStatus::At(rec_s),
+                p_rec,
+                wd.in_outage,
+                Some(41234),
+                rec_s,
+                rec_m
+            )
+            .is_none());
+
+        let (_, combined_line) = tracker.on_pf_step(
+            Some(41234),
+            &Ok(Some(41234)),
+            Some(41234),
+            rec_s + Duration::from_secs(5),
+            rec_m + Duration::from_secs(5),
+        );
+        let v2: serde_json::Value = serde_json::from_str(
+            combined_line
+                .unwrap()
+                .strip_prefix("outage_transition ")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v2["trigger"], "pf_transient");
+        assert_eq!(v2["handshake_fresh"], false);
+        assert_eq!(v2["reestablishes"], 1);
+        assert_eq!(v2["pf_failures"], 1);
+        assert_eq!(v2["pf_lease"], "kept");
+        assert_eq!(v2["outcome"], "recovered");
+
+        // 3. GiveUp closes outage with outcome=gave_up and pf_lease=lost.
+        let m_gu = m0 + Duration::from_secs(300);
+        let s_gu = s0 + Duration::from_secs(300);
+        let give_up_plan = TickPlan {
+            tunnel: TunnelAction::GiveUp,
+            refresh_neighbour: true,
+            recovered: false,
+        };
+        let gu_line = tracker
+            .on_watchdog_tick(
+                HandshakeStatus::At(hs),
+                give_up_plan,
+                true,
+                Some(41234),
+                s_gu,
+                m_gu,
+            )
+            .expect("give-up emits outage_transition");
+        let v3: serde_json::Value =
+            serde_json::from_str(gu_line.strip_prefix("outage_transition ").unwrap()).unwrap();
+        assert_eq!(v3["outcome"], "gave_up");
+        assert_eq!(v3["pf_lease"], "lost");
+        assert_eq!(v3["handshake_fresh"], false);
     }
 }

@@ -11,7 +11,7 @@
 //!   - Server list (`10.231.0.2:443`, extra SAN `serverlist.piaservers.net`): `GET /vpninfo/servers/v6`
 //!   - DNS (`10.231.0.2:53` UDP): `A serverlist.piaservers.net` -> `10.231.0.2` (see `serverlist`)
 //!
-//! Control CLI (`fake-pia ctl ready | rotate <port> | fail-all`) talks to `127.0.0.1:18080`.
+//! Control CLI (`fake-pia ctl ready | rotate <port> | timeout | fail-transient | fail-all | stats`) talks to `127.0.0.1:18080`.
 
 mod serverlist;
 
@@ -23,7 +23,7 @@ use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -39,6 +39,8 @@ enum PfMode {
         payload_b64: String,
         sig_b64: String,
     },
+    Timeout,
+    FailTransient,
     FailAll,
 }
 
@@ -65,6 +67,13 @@ struct AppState {
     dns: String,
     serverlist: String,
     pf: Mutex<PfMode>,
+    last_active_sig: Mutex<(String, String)>,
+    get_sig_calls: AtomicUsize,
+    bind_port_calls: AtomicUsize,
+    bind_port_ok: AtomicUsize,
+    bind_port_timeouts: AtomicUsize,
+    bind_port_5xx: AtomicUsize,
+    bind_port_matched: AtomicUsize,
     ready: AtomicBool,
 }
 
@@ -75,7 +84,9 @@ fn main() {
         exit(code);
     }
     if !args.is_empty() {
-        eprintln!("usage: fake-pia [ctl ready | ctl rotate <port> | ctl fail-all]");
+        eprintln!(
+            "usage: fake-pia [ctl ready | ctl rotate <port> | ctl timeout | ctl fail-transient | ctl fail-all | ctl stats]"
+        );
         exit(2);
     }
     if let Err(e) = serve() {
@@ -85,6 +96,7 @@ fn main() {
 }
 
 fn run_ctl(args: &[String]) -> i32 {
+    let mut print_body = false;
     let path = match args {
         [a] if a == "ready" => "/ready".to_string(),
         [a, p] if a == "rotate" => match p.parse::<u16>() {
@@ -94,9 +106,17 @@ fn run_ctl(args: &[String]) -> i32 {
                 return 2;
             }
         },
+        [a] if a == "timeout" => "/timeout".to_string(),
+        [a] if a == "fail-transient" => "/fail-transient".to_string(),
         [a] if a == "fail-all" => "/fail-all".to_string(),
+        [a] if a == "stats" => {
+            print_body = true;
+            "/stats".to_string()
+        }
         _ => {
-            eprintln!("usage: fake-pia ctl <ready | rotate <port> | fail-all>");
+            eprintln!(
+                "usage: fake-pia ctl <ready | rotate <port> | timeout | fail-transient | fail-all | stats>"
+            );
             return 2;
         }
     };
@@ -122,6 +142,11 @@ fn run_ctl(args: &[String]) -> i32 {
     }
     let first = resp.lines().next().unwrap_or("");
     if first.starts_with("HTTP/1.1 200") {
+        if print_body {
+            if let Some((_, body)) = resp.split_once("\r\n\r\n") {
+                println!("{body}");
+            }
+        }
         0
     } else {
         eprintln!("fake-pia ctl: unexpected response: {resp}");
@@ -175,6 +200,14 @@ fn serve() -> Result<(), String> {
     let signed_list = serverlist::prepare(&cert_dir, &work_dir, list_ip, &server_cn, &meta_cn)?;
     serverlist::spawn_dns(dns_listen, list_ip)?;
 
+    let initial_pf = PfMode::active(initial_pf_port);
+    let initial_sig = match &initial_pf {
+        PfMode::Active {
+            payload_b64,
+            sig_b64,
+        } => (payload_b64.clone(), sig_b64.clone()),
+        _ => unreachable!(),
+    };
     let state = Arc::new(AppState {
         user: env_or("FAKE_PIA_USER", "piauser"),
         pass: env_or("FAKE_PIA_PASS", "piapass"),
@@ -185,26 +218,35 @@ fn serve() -> Result<(), String> {
         server_vip: env_or("FAKE_PIA_SERVER_VIP", "10.233.0.1"),
         dns: env_or("FAKE_PIA_DNS", "10.232.0.10"),
         serverlist: signed_list,
-        pf: Mutex::new(PfMode::active(initial_pf_port)),
+        pf: Mutex::new(initial_pf),
+        last_active_sig: Mutex::new(initial_sig),
+        get_sig_calls: AtomicUsize::new(0),
+        bind_port_calls: AtomicUsize::new(0),
+        bind_port_ok: AtomicUsize::new(0),
+        bind_port_timeouts: AtomicUsize::new(0),
+        bind_port_5xx: AtomicUsize::new(0),
+        bind_port_matched: AtomicUsize::new(0),
         ready: AtomicBool::new(false),
     });
 
     spawn_http_server(
         &format!("127.0.0.1:{META_BACKEND_PORT}"),
         Arc::clone(&state),
-        handle_meta,
+        |st, req| Some(handle_meta(st, req)),
     )?;
     spawn_http_server(
         &format!("127.0.0.1:{WG_BACKEND_PORT}"),
         Arc::clone(&state),
-        handle_wg,
+        |st, req| Some(handle_wg(st, req)),
     )?;
     spawn_http_server(
         &format!("127.0.0.1:{PF_BACKEND_PORT}"),
         Arc::clone(&state),
         handle_pf,
     )?;
-    spawn_http_server(CTL_ADDR, Arc::clone(&state), handle_ctl)?;
+    spawn_http_server(CTL_ADDR, Arc::clone(&state), |st, req| {
+        Some(handle_ctl(st, req))
+    })?;
 
     let mut _children = vec![
         spawn_socat(
@@ -517,7 +559,7 @@ fn proc_net_tcp_listening(proc_net_tcp: &str, addr: SocketAddrV4) -> bool {
 fn spawn_http_server(
     addr: &str,
     state: Arc<AppState>,
-    handler: fn(&AppState, &HttpReq) -> HttpResp,
+    handler: fn(&AppState, &HttpReq) -> Option<HttpResp>,
 ) -> Result<(), String> {
     let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;
     thread::spawn(move || {
@@ -550,7 +592,7 @@ impl HttpResp {
 fn serve_one(
     mut stream: TcpStream,
     state: &AppState,
-    handler: fn(&AppState, &HttpReq) -> HttpResp,
+    handler: fn(&AppState, &HttpReq) -> Option<HttpResp>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
@@ -563,7 +605,16 @@ fn serve_one(
         }
     }
     let resp = match parse_http_request(&buf) {
-        Some(req) => handler(state, &req),
+        Some(req) => match handler(state, &req) {
+            Some(r) => r,
+            None => {
+                // No-answer / timeout mode: stall past the client's 10s HTTP
+                // timeout without sending any response bytes.
+                thread::sleep(Duration::from_secs(20));
+                let _ = stream.shutdown(Shutdown::Both);
+                return;
+            }
+        },
         None => HttpResp::json("400 Bad Request", r#"{"status":"ERROR"}"#.to_string()),
     };
     let wire = format!(
@@ -697,53 +748,85 @@ fn handle_wg(state: &AppState, req: &HttpReq) -> HttpResp {
     }
 }
 
-fn handle_pf(state: &AppState, req: &HttpReq) -> HttpResp {
-    let guard = state.pf.lock().expect("pf mutex");
+fn handle_pf(state: &AppState, req: &HttpReq) -> Option<HttpResp> {
+    let mode = state.pf.lock().expect("pf mutex").clone();
     match req.path.as_str() {
         "/getSignature" => {
+            state.get_sig_calls.fetch_add(1, Ordering::Relaxed);
             if req.query.get("token").map(String::as_str) != Some(state.token.as_str()) {
-                return HttpResp::json("401 Unauthorized", r#"{"status":"ERROR"}"#.to_string());
+                return Some(HttpResp::json(
+                    "401 Unauthorized",
+                    r#"{"status":"ERROR"}"#.to_string(),
+                ));
             }
-            match &*guard {
+            match mode {
                 PfMode::Active {
                     payload_b64,
                     sig_b64,
-                    ..
-                } => HttpResp::json(
+                } => Some(HttpResp::json(
                     "200 OK",
                     format!(
                         r#"{{"status":"OK","payload":"{payload_b64}","signature":"{sig_b64}"}}"#
                     ),
-                ),
-                PfMode::FailAll => HttpResp::json(
+                )),
+                PfMode::Timeout => None,
+                PfMode::FailTransient => Some(HttpResp::json(
                     "503 Service Unavailable",
                     r#"{"status":"ERROR"}"#.to_string(),
-                ),
+                )),
+                PfMode::FailAll => Some(HttpResp::json(
+                    "403 Forbidden",
+                    r#"{"status":"ERROR"}"#.to_string(),
+                )),
             }
         }
         "/bindPort" => {
+            state.bind_port_calls.fetch_add(1, Ordering::Relaxed);
             let req_payload = req.query.get("payload").map(String::as_str);
             let req_sig = req.query.get("signature").map(String::as_str);
-            match &*guard {
+            {
+                let active_sig = state.last_active_sig.lock().expect("last_active_sig");
+                if req_payload == Some(active_sig.0.as_str())
+                    && req_sig == Some(active_sig.1.as_str())
+                {
+                    state.bind_port_matched.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            match mode {
                 PfMode::Active {
                     payload_b64,
                     sig_b64,
-                    ..
                 } if req_payload == Some(payload_b64.as_str())
                     && req_sig == Some(sig_b64.as_str()) =>
                 {
-                    HttpResp::json("200 OK", r#"{"status":"OK"}"#.to_string())
+                    state.bind_port_ok.fetch_add(1, Ordering::Relaxed);
+                    Some(HttpResp::json("200 OK", r#"{"status":"OK"}"#.to_string()))
                 }
-                PfMode::Active { .. } => {
-                    HttpResp::json("400 Bad Request", r#"{"status":"ERROR"}"#.to_string())
-                }
-                PfMode::FailAll => HttpResp::json(
-                    "503 Service Unavailable",
+                PfMode::Active { .. } => Some(HttpResp::json(
+                    "400 Bad Request",
                     r#"{"status":"ERROR"}"#.to_string(),
-                ),
+                )),
+                PfMode::Timeout => {
+                    state.bind_port_timeouts.fetch_add(1, Ordering::Relaxed);
+                    None
+                }
+                PfMode::FailTransient => {
+                    state.bind_port_5xx.fetch_add(1, Ordering::Relaxed);
+                    Some(HttpResp::json(
+                        "503 Service Unavailable",
+                        r#"{"status":"ERROR"}"#.to_string(),
+                    ))
+                }
+                PfMode::FailAll => Some(HttpResp::json(
+                    "403 Forbidden",
+                    r#"{"status":"ERROR"}"#.to_string(),
+                )),
             }
         }
-        _ => HttpResp::json("404 Not Found", r#"{"status":"ERROR"}"#.to_string()),
+        _ => Some(HttpResp::json(
+            "404 Not Found",
+            r#"{"status":"ERROR"}"#.to_string(),
+        )),
     }
 }
 
@@ -768,14 +851,45 @@ fn handle_ctl(state: &AppState, req: &HttpReq) -> HttpResp {
             else {
                 return HttpResp::json("400 Bad Request", r#"{"status":"BAD_PORT"}"#.to_string());
             };
-            *state.pf.lock().expect("pf mutex") = PfMode::active(port);
+            let new_mode = PfMode::active(port);
+            if let PfMode::Active {
+                payload_b64,
+                sig_b64,
+            } = &new_mode
+            {
+                *state.last_active_sig.lock().expect("last_active_sig") =
+                    (payload_b64.clone(), sig_b64.clone());
+            }
+            *state.pf.lock().expect("pf mutex") = new_mode;
             eprintln!("fake-pia: rotated PF port to {port}");
             HttpResp::json("200 OK", format!(r#"{{"status":"OK","port":{port}}}"#))
+        }
+        "/timeout" => {
+            *state.pf.lock().expect("pf mutex") = PfMode::Timeout;
+            eprintln!("fake-pia: switched PF mode to Timeout");
+            HttpResp::json("200 OK", r#"{"status":"OK"}"#.to_string())
+        }
+        "/fail-transient" => {
+            *state.pf.lock().expect("pf mutex") = PfMode::FailTransient;
+            eprintln!("fake-pia: switched PF mode to FailTransient");
+            HttpResp::json("200 OK", r#"{"status":"OK"}"#.to_string())
         }
         "/fail-all" => {
             *state.pf.lock().expect("pf mutex") = PfMode::FailAll;
             eprintln!("fake-pia: switched PF mode to FailAll");
             HttpResp::json("200 OK", r#"{"status":"OK"}"#.to_string())
+        }
+        "/stats" => {
+            let body = format!(
+                "get_sig_calls={}\nbind_port_calls={}\nbind_port_ok={}\nbind_port_timeouts={}\nbind_port_5xx={}\nbind_port_matched={}",
+                state.get_sig_calls.load(Ordering::Relaxed),
+                state.bind_port_calls.load(Ordering::Relaxed),
+                state.bind_port_ok.load(Ordering::Relaxed),
+                state.bind_port_timeouts.load(Ordering::Relaxed),
+                state.bind_port_5xx.load(Ordering::Relaxed),
+                state.bind_port_matched.load(Ordering::Relaxed),
+            );
+            HttpResp::json("200 OK", body)
         }
         _ => HttpResp::json("404 Not Found", r#"{"status":"NOT_FOUND"}"#.to_string()),
     }
@@ -956,5 +1070,59 @@ mod tests {
             proc,
             "10.231.0.2:1337".parse().unwrap()
         ));
+    }
+
+    #[test]
+    fn handle_pf_supports_timeout_transient_and_refusal_modes() {
+        let active = PfMode::active(41235);
+        let (pay, sig) = match &active {
+            PfMode::Active {
+                payload_b64,
+                sig_b64,
+            } => (payload_b64.clone(), sig_b64.clone()),
+            _ => unreachable!(),
+        };
+        let st = AppState {
+            user: "u".into(),
+            pass: "p".into(),
+            token: "t".into(),
+            server_pub: "pub".into(),
+            wg_port: 51820,
+            peer_ip: "10.233.0.2".into(),
+            server_vip: "10.233.0.1".into(),
+            dns: "10.232.0.10".into(),
+            serverlist: "{}".into(),
+            pf: Mutex::new(active),
+            last_active_sig: Mutex::new((pay.clone(), sig.clone())),
+            get_sig_calls: AtomicUsize::new(0),
+            bind_port_calls: AtomicUsize::new(0),
+            bind_port_ok: AtomicUsize::new(0),
+            bind_port_timeouts: AtomicUsize::new(0),
+            bind_port_5xx: AtomicUsize::new(0),
+            bind_port_matched: AtomicUsize::new(0),
+            ready: AtomicBool::new(true),
+        };
+        let bind_req = HttpReq {
+            method: "GET".into(),
+            path: "/bindPort".into(),
+            query: HashMap::from([("payload".into(), pay), ("signature".into(), sig)]),
+            body: Vec::new(),
+        };
+        assert_eq!(handle_pf(&st, &bind_req).unwrap().status, "200 OK");
+        *st.pf.lock().unwrap() = PfMode::Timeout;
+        assert!(handle_pf(&st, &bind_req).is_none());
+        *st.pf.lock().unwrap() = PfMode::FailTransient;
+        assert_eq!(
+            handle_pf(&st, &bind_req).unwrap().status,
+            "503 Service Unavailable"
+        );
+        *st.pf.lock().unwrap() = PfMode::FailAll;
+        assert_eq!(handle_pf(&st, &bind_req).unwrap().status, "403 Forbidden");
+        assert_eq!(st.bind_port_calls.load(Ordering::Relaxed), 4);
+        assert_eq!(st.bind_port_ok.load(Ordering::Relaxed), 1);
+        assert_eq!(st.bind_port_timeouts.load(Ordering::Relaxed), 1);
+        assert_eq!(st.bind_port_5xx.load(Ordering::Relaxed), 1);
+        assert_eq!(st.bind_port_matched.load(Ordering::Relaxed), 4);
+        assert_eq!(st.get_sig_calls.load(Ordering::Relaxed), 0);
     }
 }

@@ -130,6 +130,26 @@ async fn kernel_tunnel_handshakes_and_tears_down() {
         .expect("handshake time is in the future");
     assert!(age < Duration::from_secs(30), "handshake is {age:?} old");
 
+    // Verify interface byte counters are readable and survive KernelTunnel::reapply
+    // (peer transfer counters reset on ReplacePeers, whereas interface counters persist).
+    let before_reapply = vpn_sidecar::telemetry::read_interface_counters(IFACE)
+        .expect("wg0 interface counters readable while link is up");
+    assert!(
+        before_reapply.tx_bytes > 0,
+        "expected non-zero tx_bytes after handshake/probe: {before_reapply:?}"
+    );
+    tunnel
+        .reapply(&cfg)
+        .await
+        .expect("reapply preserves counters");
+    let after_reapply = vpn_sidecar::telemetry::read_interface_counters(IFACE)
+        .expect("wg0 interface counters readable after reapply");
+    assert!(
+        after_reapply.tx_bytes >= before_reapply.tx_bytes
+            && after_reapply.rx_bytes >= before_reapply.rx_bytes,
+        "interface counters regressed across reapply: before={before_reapply:?} after={after_reapply:?}"
+    );
+
     tunnel.down().await.expect("first down");
     assert!(
         !link_exists().await,

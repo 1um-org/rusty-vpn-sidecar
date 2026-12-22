@@ -28,7 +28,8 @@ pub const RENEWAL_LEAD_TIME: Duration = Duration::from_secs(86_400);
 /// Maximum permitted decoded byte size of a base64 PF payload (16 KiB).
 pub const MAX_PF_PAYLOAD_BYTES: usize = 16_384;
 
-/// Upper bound on retry interval while port forwarding is unacquired.
+/// Upper bound on retry interval while port forwarding is unacquired or
+/// recovering from a transient failure.
 pub const MAX_UNACQUIRED_RETRY_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Errors produced by PIA port-forwarding validation, RPC calls, or lifecycle updates.
@@ -408,6 +409,19 @@ pub fn remove_port_file(dest: &Path) -> Result<(), String> {
     crate::runfile::remove_regular(dest, "port file")
 }
 
+fn is_transient_pf_error(err: &PfError) -> bool {
+    match err {
+        PfError::Http(
+            http::HttpError::TimedOut
+            | http::HttpError::Connect(_)
+            | http::HttpError::TlsHandshake(_)
+            | http::HttpError::Io(_),
+        ) => true,
+        PfError::Http(http::HttpError::UnexpectedStatus(code)) => (500..600).contains(code),
+        _ => false,
+    }
+}
+
 /// Stateful PIA port-forwarding lifecycle manager.
 pub struct PfManager {
     server_vip: Ipv4Addr,
@@ -424,6 +438,7 @@ pub struct PfManager {
     tls_cfg: Option<Arc<rustls::ClientConfig>>,
     sig: Option<PfSignature>,
     active_port: Option<u16>,
+    retry_soon: bool,
 }
 
 impl fmt::Debug for PfManager {
@@ -461,6 +476,7 @@ impl PfManager {
             tls_cfg: None,
             sig: None,
             active_port: None,
+            retry_soon: false,
         }
     }
 
@@ -492,6 +508,7 @@ impl PfManager {
             tls_cfg: None,
             sig: None,
             active_port: None,
+            retry_soon: false,
         }
     }
 
@@ -502,7 +519,7 @@ impl PfManager {
 
     /// Delay until the next scheduled PF lifecycle tick.
     pub fn next_interval(&self) -> Duration {
-        if self.active_port.is_some() {
+        if self.active_port.is_some() && !self.retry_soon {
             self.keepalive_interval
         } else {
             self.keepalive_interval.min(MAX_UNACQUIRED_RETRY_INTERVAL)
@@ -514,6 +531,7 @@ impl PfManager {
     pub fn clear_and_remove_port_file(&mut self) -> Result<(), String> {
         self.sig = None;
         self.active_port = None;
+        self.retry_soon = false;
         remove_port_file(&self.port_file)
     }
 
@@ -547,28 +565,54 @@ impl PfManager {
             Err(e) => return Err(self.fail_closed(e, &mut apply_fw)),
         };
 
-        let needs_sig = match &self.sig {
-            None => true,
-            Some(s) => now
-                .checked_add(RENEWAL_LEAD_TIME)
-                .is_none_or(|t| t >= s.expires_at),
+        let (has_unexpired_sig, needs_sig) = match &self.sig {
+            None => (false, true),
+            Some(s) if s.expires_at <= now => {
+                // Expired lease must be dropped before attempting re-acquisition.
+                self.sig = None;
+                (false, true)
+            }
+            Some(s) => {
+                let near_expiry = now
+                    .checked_add(RENEWAL_LEAD_TIME)
+                    .is_none_or(|t| t >= s.expires_at);
+                (true, near_expiry)
+            }
         };
 
         if needs_sig {
-            self.sig = None;
-            let new_sig = match self.acquire_and_bind(now, &tls_cfg).await {
-                Ok(s) => s,
+            match self.acquire_and_bind(now, &tls_cfg).await {
+                Ok(new_sig) => {
+                    self.sig = Some(new_sig);
+                }
+                Err(e) if has_unexpired_sig && is_transient_pf_error(&e) => {
+                    self.retry_soon = true;
+                    return Err(PfStepFailure {
+                        cause: e,
+                        fw_err: None,
+                        file_err: None,
+                    });
+                }
                 Err(e) => return Err(self.fail_closed(e, &mut apply_fw)),
-            };
-            self.sig = Some(new_sig);
+            }
         } else {
             let bind_res = {
                 let existing = self.sig.as_ref().expect("sig is Some");
                 self.send_bind_port(&tls_cfg, existing).await
             };
-            if let Err(_first_err) = bind_res {
-                // Existing signature rejected or failed: drop cached lease and
-                // acquire a fresh signature + bindPort before failing closed.
+            if let Err(first_err) = bind_res {
+                if is_transient_pf_error(&first_err) {
+                    // Transient bindPort failure: keep the unexpired signature and
+                    // active port, and retry bindPort within MAX_UNACQUIRED_RETRY_INTERVAL.
+                    self.retry_soon = true;
+                    return Err(PfStepFailure {
+                        cause: first_err,
+                        fw_err: None,
+                        file_err: None,
+                    });
+                }
+                // Explicit PIA refusal (HTTP 4xx / non-OK bindPort status): drop
+                // cached lease and acquire a fresh signature + bindPort.
                 self.sig = None;
                 let new_sig = match self.acquire_and_bind(now, &tls_cfg).await {
                     Ok(s) => s,
@@ -588,6 +632,7 @@ impl PfManager {
             }
             self.active_port = Some(port);
         }
+        self.retry_soon = false;
 
         Ok(self.active_port)
     }
@@ -658,6 +703,7 @@ impl PfManager {
     {
         self.sig = None;
         self.active_port = None;
+        self.retry_soon = false;
         let fw_err = apply_fw(None).err();
         let file_err = remove_port_file(&self.port_file).err();
         PfStepFailure {
@@ -893,6 +939,8 @@ mod tests {
     enum MockReply {
         Json(String),
         Status(u16, String),
+        Timeout(Duration),
+        DropConnection,
     }
 
     #[derive(Default)]
@@ -910,8 +958,12 @@ mod tests {
         format!(r#"{{"status":"OK","payload":"{payload_b64}","signature":"{sig}"}}"#)
     }
 
-    #[tokio::test]
-    async fn pf_manager_loopback_tls_lifecycle() {
+    async fn spawn_mock_pf_server() -> (
+        u16,
+        TrustAnchor<'static>,
+        Arc<Mutex<MockServerState>>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let ca_key = key_from_seed(71);
         let ca_der = make_ca_cert("PF Loopback CA", &ca_key);
         let leaf_key = key_from_seed(72);
@@ -937,54 +989,7 @@ mod tests {
         let acceptor = TlsAcceptor::from(srv_cfg);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let pf_port = listener.local_addr().unwrap().port();
-
         let state = Arc::new(Mutex::new(MockServerState::default()));
-        {
-            let mut st = state.lock().unwrap();
-            // 1. Initial acquire P1=41001 (expires in 48h from t0)
-            st.get_sig_replies.push_back(MockReply::Json(make_sig_json(
-                41001,
-                "2030-01-03T00:00:00Z",
-                "sig1",
-            )));
-            st.bind_port_replies
-                .push_back(MockReply::Json(r#"{"status":"OK"}"#.into()));
-            // 2. Keepalive bindPort for P1 (no getSignature)
-            st.bind_port_replies
-                .push_back(MockReply::Json(r#"{"status":"OK"}"#.into()));
-            // 3. Within-24h expiry refresh -> rotates P1 -> P2=41002 (expires in 48h from t2)
-            st.get_sig_replies.push_back(MockReply::Json(make_sig_json(
-                41002,
-                "2030-01-05T00:00:00Z",
-                "sig2",
-            )));
-            st.bind_port_replies
-                .push_back(MockReply::Json(r#"{"status":"OK"}"#.into()));
-            // 4. bindPort rejects sig2 -> triggers fresh getSignature -> P3=41003 + bindPort OK
-            st.bind_port_replies
-                .push_back(MockReply::Json(r#"{"status":"ERR"}"#.into()));
-            st.get_sig_replies.push_back(MockReply::Json(make_sig_json(
-                41003,
-                "2030-01-08T00:00:00Z",
-                "sig3",
-            )));
-            st.bind_port_replies
-                .push_back(MockReply::Json(r#"{"status":"OK"}"#.into()));
-            // 5. Total PF failure on bindPort + retry getSignature
-            st.bind_port_replies
-                .push_back(MockReply::Status(500, "err".into()));
-            st.get_sig_replies.push_back(MockReply::Json(
-                r#"{"status":"ERR","payload":"","signature":""}"#.into(),
-            ));
-            // 6. Recovery on next cycle -> P4=41004
-            st.get_sig_replies.push_back(MockReply::Json(make_sig_json(
-                41004,
-                "2030-01-12T00:00:00Z",
-                "sig4",
-            )));
-            st.bind_port_replies
-                .push_back(MockReply::Json(r#"{"status":"OK"}"#.into()));
-        }
 
         let srv_state = state.clone();
         let srv_task = tokio::spawn(async move {
@@ -995,11 +1000,15 @@ mod tests {
                 let acc = acceptor.clone();
                 let st = srv_state.clone();
                 tokio::spawn(async move {
-                    let mut tls = acc.accept(sock).await.unwrap();
+                    let Ok(mut tls) = acc.accept(sock).await else {
+                        return;
+                    };
                     let mut req = Vec::new();
                     let mut buf = [0u8; 2048];
                     loop {
-                        let n = tls.read(&mut buf).await.unwrap();
+                        let Ok(n) = tls.read(&mut buf).await else {
+                            return;
+                        };
                         if n == 0 {
                             break;
                         }
@@ -1033,17 +1042,85 @@ mod tests {
                     let (code, reason, body) = match reply {
                         MockReply::Json(b) => (200, "OK", b),
                         MockReply::Status(c, b) => (c, "ERR", b),
+                        MockReply::Timeout(d) => {
+                            tokio::time::sleep(d).await;
+                            return;
+                        }
+                        MockReply::DropConnection => {
+                            // Drop TLS stream without close_notify to trigger I/O UnexpectedEof.
+                            drop(tls);
+                            return;
+                        }
                     };
                     let resp = format!(
                         "HTTP/1.1 {code} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
                     );
-                    tls.write_all(resp.as_bytes()).await.unwrap();
-                    tls.write_all(body.as_bytes()).await.unwrap();
-                    tls.shutdown().await.unwrap();
+                    let _ = tls.write_all(resp.as_bytes()).await;
+                    let _ = tls.write_all(body.as_bytes()).await;
+                    let _ = tls.shutdown().await;
                 });
             }
         });
+
+        (pf_port, anchor, state, srv_task)
+    }
+
+    #[tokio::test]
+    async fn pf_manager_loopback_tls_lifecycle() {
+        let (pf_port, anchor, state, srv_task) = spawn_mock_pf_server().await;
+        {
+            let mut st = state.lock().unwrap();
+            // 1. Initial acquire P1=41001 (expires in 48h from t0)
+            st.get_sig_replies.push_back(MockReply::Json(make_sig_json(
+                41001,
+                "2030-01-03T00:00:00Z",
+                "sig1",
+            )));
+            st.bind_port_replies
+                .push_back(MockReply::Json(r#"{"status":"OK"}"#.into()));
+            // 2. Keepalive bindPort for P1 (no getSignature)
+            st.bind_port_replies
+                .push_back(MockReply::Json(r#"{"status":"OK"}"#.into()));
+            // 3. Within-24h expiry refresh -> rotates P1 -> P2=41002 (expires in 48h from t2)
+            st.get_sig_replies.push_back(MockReply::Json(make_sig_json(
+                41002,
+                "2030-01-05T00:00:00Z",
+                "sig2",
+            )));
+            st.bind_port_replies
+                .push_back(MockReply::Json(r#"{"status":"OK"}"#.into()));
+            // 4. bindPort rejects sig2 -> triggers fresh getSignature -> P3=41003 + bindPort OK
+            st.bind_port_replies
+                .push_back(MockReply::Json(r#"{"status":"ERR"}"#.into()));
+            st.get_sig_replies.push_back(MockReply::Json(make_sig_json(
+                41003,
+                "2030-01-08T00:00:00Z",
+                "sig3",
+            )));
+            st.bind_port_replies
+                .push_back(MockReply::Json(r#"{"status":"OK"}"#.into()));
+            // 5a. Transient HTTP 500 on bindPort -> keeps sig3 & P3, zero getSignature calls
+            st.bind_port_replies
+                .push_back(MockReply::Status(500, "err".into()));
+            // 5b. Recovery bindPort reuses sig3 -> OK
+            st.bind_port_replies
+                .push_back(MockReply::Json(r#"{"status":"OK"}"#.into()));
+            // 5c. Explicit refusal (403) on bindPort + refusal on getSignature -> fails closed
+            st.bind_port_replies
+                .push_back(MockReply::Status(403, "refused".into()));
+            st.get_sig_replies.push_back(MockReply::Json(
+                r#"{"status":"ERR","payload":"","signature":""}"#.into(),
+            ));
+            // 6. Recovery on next cycle -> P4=41004
+            st.get_sig_replies.push_back(MockReply::Json(make_sig_json(
+                41004,
+                "2030-01-12T00:00:00Z",
+                "sig4",
+            )));
+            st.bind_port_replies
+                .push_back(MockReply::Json(r#"{"status":"OK"}"#.into()));
+        }
 
         let dir = test_temp_dir("mgr");
         let port_file = dir.join("forwarded_port");
@@ -1131,9 +1208,48 @@ mod tests {
             assert_eq!(st.bind_port_calls, 5);
         }
 
-        // 5. Total PF failure -> fails closed (fw None + port_file removed + active_port None + 15s retry)
+        // 5a. Transient HTTP 500 on bindPort preserves sig3, active_port P3, port_file, and retries in <=15s
         let t4 = parse_rfc3339_utc("2030-01-02T00:30:00Z").unwrap();
-        let err5 = mgr.step_with(t4, record_fw(&fw_log)).await.unwrap_err();
+        let err5a = mgr.step_with(t4, record_fw(&fw_log)).await.unwrap_err();
+        assert!(
+            matches!(
+                err5a.cause,
+                PfError::Http(http::HttpError::UnexpectedStatus(500))
+            ),
+            "{err5a:?}"
+        );
+        assert!(err5a.fw_err.is_none(), "{err5a:?}");
+        assert!(err5a.file_err.is_none(), "{err5a:?}");
+        assert_eq!(mgr.active_port(), Some(41003));
+        assert_eq!(mgr.next_interval(), Duration::from_secs(15));
+        assert_eq!(std::fs::read_to_string(&port_file).unwrap(), "41003\n");
+        assert_eq!(
+            *fw_log.lock().unwrap(),
+            vec![Some(41001), Some(41002), Some(41003)]
+        );
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.get_sig_calls, 3);
+            assert_eq!(st.bind_port_calls, 6);
+        }
+
+        // 5b. Next tick succeeds with same sig3 and restores 900s cadence (0 getSignature calls)
+        let t4b = parse_rfc3339_utc("2030-01-02T00:30:15Z").unwrap();
+        assert_eq!(
+            mgr.step_with(t4b, record_fw(&fw_log)).await.unwrap(),
+            Some(41003)
+        );
+        assert_eq!(mgr.next_interval(), Duration::from_secs(900));
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.get_sig_calls, 3);
+            assert_eq!(st.bind_port_calls, 7);
+            assert!(st.requests.last().unwrap().contains("signature=sig3"));
+        }
+
+        // 5c. Explicit PIA refusal (403 on bindPort + ERR on getSignature) -> fails closed
+        let t4c = parse_rfc3339_utc("2030-01-02T00:45:15Z").unwrap();
+        let err5 = mgr.step_with(t4c, record_fw(&fw_log)).await.unwrap_err();
         assert!(err5.fw_err.is_none(), "{err5:?}");
         assert!(err5.file_err.is_none(), "{err5:?}");
         assert_eq!(mgr.active_port(), None);
@@ -1143,9 +1259,14 @@ mod tests {
             *fw_log.lock().unwrap(),
             vec![Some(41001), Some(41002), Some(41003), None]
         );
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.get_sig_calls, 4);
+            assert_eq!(st.bind_port_calls, 8);
+        }
 
         // 6. Recovery on next cycle -> P4=41004
-        let t5 = parse_rfc3339_utc("2030-01-02T00:30:15Z").unwrap();
+        let t5 = parse_rfc3339_utc("2030-01-02T00:45:30Z").unwrap();
         assert_eq!(
             mgr.step_with(t5, record_fw(&fw_log)).await.unwrap(),
             Some(41004)
@@ -1195,9 +1316,9 @@ mod tests {
             )));
             st.bind_port_replies
                 .push_back(MockReply::Json(r#"{"status":"OK"}"#.into()));
-            // Then fail bindPort + retry getSignature so fail_closed runs with active_port=Some(41006)
+            // Explicit bindPort refusal + retry getSignature ERR so fail_closed runs with active_port=Some(41006)
             st.bind_port_replies
-                .push_back(MockReply::Status(500, "err".into()));
+                .push_back(MockReply::Status(403, "refused".into()));
             st.get_sig_replies.push_back(MockReply::Json(
                 r#"{"status":"ERR","payload":"","signature":""}"#.into(),
             ));
@@ -1230,6 +1351,253 @@ mod tests {
         let _ = std::fs::remove_file(&port_file);
         let _ = std::fs::remove_file(&port_file_rb);
         let _ = std::fs::remove_dir(&dir_conflict);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[tokio::test]
+    async fn pf_manager_transient_bind_failures_preserve_lease_and_retry_fast() {
+        let (pf_port, anchor, state, srv_task) = spawn_mock_pf_server().await;
+        {
+            let mut st = state.lock().unwrap();
+            st.get_sig_replies.push_back(MockReply::Json(make_sig_json(
+                42001,
+                "2030-01-05T00:00:00Z",
+                "sig_keep",
+            )));
+            st.bind_port_replies
+                .push_back(MockReply::Json(r#"{"status":"OK"}"#.into()));
+            // Transient failures: timeout, unexpected EOF (I/O), HTTP 503
+            st.bind_port_replies
+                .push_back(MockReply::Timeout(Duration::from_millis(250)));
+            st.bind_port_replies.push_back(MockReply::DropConnection);
+            st.bind_port_replies
+                .push_back(MockReply::Status(503, "busy".into()));
+            // Recovery bindPort succeeds with the original signature
+            st.bind_port_replies
+                .push_back(MockReply::Json(r#"{"status":"OK"}"#.into()));
+        }
+
+        let dir = test_temp_dir("transient");
+        let port_file = dir.join("forwarded_port");
+        let mut mgr = PfManager::new_for_test(
+            Ipv4Addr::LOCALHOST,
+            "lon401.privacy.network".into(),
+            pf_port,
+            port_file.clone(),
+            Duration::from_secs(900),
+            RedactedString::new("tok".into()),
+            anchor,
+            vec![9091],
+            Duration::from_millis(60),
+        );
+        let fw_calls = Arc::new(Mutex::new(Vec::new()));
+        let fw = |p: Option<u16>| {
+            fw_calls.lock().unwrap().push(p);
+            Ok(())
+        };
+
+        let t0 = parse_rfc3339_utc("2030-01-01T00:00:00Z").unwrap();
+        assert_eq!(mgr.step_with(t0, fw).await.unwrap(), Some(42001));
+        assert_eq!(mgr.next_interval(), Duration::from_secs(900));
+
+        // 1. Timeout -> preserves sig & active_port, zero getSignature calls, <=15s retry
+        let err_to = mgr
+            .step_with(t0 + Duration::from_secs(900), fw)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_to.cause, PfError::Http(http::HttpError::TimedOut)),
+            "{err_to:?}"
+        );
+        assert_eq!(mgr.active_port(), Some(42001));
+        assert_eq!(mgr.next_interval(), Duration::from_secs(15));
+        assert_eq!(std::fs::read_to_string(&port_file).unwrap(), "42001\n");
+
+        // 2. DropConnection (TLS/HTTP I/O) -> still preserves sig & active_port
+        let err_io = mgr
+            .step_with(t0 + Duration::from_secs(915), fw)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_io.cause, PfError::Http(http::HttpError::Io(_))),
+            "{err_io:?}"
+        );
+        assert_eq!(mgr.active_port(), Some(42001));
+        assert_eq!(mgr.next_interval(), Duration::from_secs(15));
+
+        // 3. HTTP 503 -> still preserves sig & active_port
+        let err_503 = mgr
+            .step_with(t0 + Duration::from_secs(930), fw)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_503.cause,
+                PfError::Http(http::HttpError::UnexpectedStatus(503))
+            ),
+            "{err_503:?}"
+        );
+        assert_eq!(mgr.active_port(), Some(42001));
+        assert_eq!(mgr.next_interval(), Duration::from_secs(15));
+
+        // 4. Connect error (closed listener) -> still preserves sig & active_port
+        srv_task.abort();
+        let closed_port = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let mut mgr_conn = PfManager::new_for_test(
+            Ipv4Addr::LOCALHOST,
+            "lon401.privacy.network".into(),
+            pf_port,
+            port_file.clone(),
+            Duration::from_secs(900),
+            RedactedString::new("tok".into()),
+            mgr.anchor.clone(),
+            vec![9091],
+            Duration::from_millis(60),
+        );
+        mgr_conn.sig = mgr.sig.clone();
+        mgr_conn.active_port = mgr.active_port;
+        mgr_conn.pf_port = closed_port;
+        let err_conn = mgr_conn
+            .step_with(t0 + Duration::from_secs(940), fw)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_conn.cause, PfError::Http(http::HttpError::Connect(_))),
+            "{err_conn:?}"
+        );
+        assert_eq!(mgr_conn.active_port(), Some(42001));
+        assert_eq!(mgr_conn.next_interval(), Duration::from_secs(15));
+
+        // 5. Recovery on original listener reuses sig_keep with zero new getSignature calls
+        let (pf_port2, anchor2, state2, srv_task2) = spawn_mock_pf_server().await;
+        {
+            let mut st = state2.lock().unwrap();
+            st.bind_port_replies
+                .push_back(MockReply::Json(r#"{"status":"OK"}"#.into()));
+        }
+        mgr.pf_port = pf_port2;
+        mgr.anchor = anchor2;
+        mgr.tls_cfg = None;
+        assert_eq!(
+            mgr.step_with(t0 + Duration::from_secs(945), fw)
+                .await
+                .unwrap(),
+            Some(42001)
+        );
+        assert_eq!(mgr.next_interval(), Duration::from_secs(900));
+        assert_eq!(*fw_calls.lock().unwrap(), vec![Some(42001)]);
+        assert_eq!(state.lock().unwrap().get_sig_calls, 1);
+        assert_eq!(state.lock().unwrap().bind_port_calls, 4);
+        assert_eq!(state2.lock().unwrap().get_sig_calls, 0);
+        assert_eq!(state2.lock().unwrap().bind_port_calls, 1);
+        assert!(state2.lock().unwrap().requests[0].contains("signature=sig_keep"));
+
+        srv_task2.abort();
+        let _ = std::fs::remove_file(&port_file);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[tokio::test]
+    async fn pf_manager_proactive_renewal_preserves_valid_lease_on_transient_error_and_drops_on_expiry(
+    ) {
+        let (pf_port, anchor, state, srv_task) = spawn_mock_pf_server().await;
+        {
+            let mut st = state.lock().unwrap();
+            // Acquire P1=43001 expiring 2030-01-03T00:00:00Z
+            st.get_sig_replies.push_back(MockReply::Json(make_sig_json(
+                43001,
+                "2030-01-03T00:00:00Z",
+                "sig1",
+            )));
+            st.bind_port_replies
+                .push_back(MockReply::Json(r#"{"status":"OK"}"#.into()));
+            // Proactive renewal at -12h hits transient 503 then timeout
+            st.get_sig_replies
+                .push_back(MockReply::Status(503, "busy".into()));
+            st.get_sig_replies
+                .push_back(MockReply::Timeout(Duration::from_millis(250)));
+            // Next tick succeeds with P2=43002 expiring 2030-01-05T00:00:00Z
+            st.get_sig_replies.push_back(MockReply::Json(make_sig_json(
+                43002,
+                "2030-01-05T00:00:00Z",
+                "sig2",
+            )));
+            st.bind_port_replies
+                .push_back(MockReply::Json(r#"{"status":"OK"}"#.into()));
+            // At actual expiry (>= 2030-01-05T00:00:00Z), transient 503 MUST fail closed
+            st.get_sig_replies
+                .push_back(MockReply::Status(503, "busy".into()));
+        }
+
+        let dir = test_temp_dir("proactive");
+        let port_file = dir.join("forwarded_port");
+        let mut mgr = PfManager::new_for_test(
+            Ipv4Addr::LOCALHOST,
+            "lon401.privacy.network".into(),
+            pf_port,
+            port_file.clone(),
+            Duration::from_secs(900),
+            RedactedString::new("tok".into()),
+            anchor,
+            vec![9091],
+            Duration::from_millis(60),
+        );
+        let fw_calls = Arc::new(Mutex::new(Vec::new()));
+        let fw = |p: Option<u16>| {
+            fw_calls.lock().unwrap().push(p);
+            Ok(())
+        };
+
+        let t0 = parse_rfc3339_utc("2030-01-01T00:00:00Z").unwrap();
+        assert_eq!(mgr.step_with(t0, fw).await.unwrap(), Some(43001));
+
+        // Within 24h renewal window, still unexpired: transient errors keep sig1 & P1
+        let t_renew = parse_rfc3339_utc("2030-01-02T12:00:00Z").unwrap();
+        assert!(mgr.step_with(t_renew, fw).await.is_err());
+        assert_eq!(mgr.active_port(), Some(43001));
+        assert_eq!(mgr.next_interval(), Duration::from_secs(15));
+        assert_eq!(std::fs::read_to_string(&port_file).unwrap(), "43001\n");
+
+        assert!(mgr
+            .step_with(t_renew + Duration::from_secs(15), fw)
+            .await
+            .is_err());
+        assert_eq!(mgr.active_port(), Some(43001));
+        assert_eq!(mgr.next_interval(), Duration::from_secs(15));
+        assert_eq!(std::fs::read_to_string(&port_file).unwrap(), "43001\n");
+
+        // Renewal succeeds -> rotates cleanly P1 -> P2
+        assert_eq!(
+            mgr.step_with(t_renew + Duration::from_secs(30), fw)
+                .await
+                .unwrap(),
+            Some(43002)
+        );
+        assert_eq!(mgr.next_interval(), Duration::from_secs(900));
+        assert_eq!(std::fs::read_to_string(&port_file).unwrap(), "43002\n");
+
+        // Once expired, transient failure must NOT keep an expired lease -> fails closed
+        let t_expired = parse_rfc3339_utc("2030-01-05T00:00:00Z").unwrap();
+        let err_exp = mgr.step_with(t_expired, fw).await.unwrap_err();
+        assert!(
+            matches!(
+                err_exp.cause,
+                PfError::Http(http::HttpError::UnexpectedStatus(503))
+            ),
+            "{err_exp:?}"
+        );
+        assert_eq!(mgr.active_port(), None);
+        assert!(!port_file.exists());
+        assert_eq!(
+            *fw_calls.lock().unwrap(),
+            vec![Some(43001), Some(43002), None]
+        );
+
+        srv_task.abort();
+        let _ = std::fs::remove_file(&port_file);
         let _ = std::fs::remove_dir(&dir);
     }
 }

@@ -163,11 +163,96 @@ fn check(compose: &Compose) -> Result<()> {
         "T18: rotated PF port {P1} -> {P2}; {P2} open and {P1} closed"
     ));
 
-    // Trigger FailAll -> port file removed and P2 closed on wg0.
+    // Transient no-answer/timeout mode: keeps same signature, zero getSignature calls, P2 stays open.
+    let s0 = fake_pia_stats(compose)?;
+    ctl(compose, &["timeout"])?;
+    docker::wait_for(
+        "fake-pia observes >=2 bindPort timeouts",
+        Duration::from_secs(30),
+        || {
+            let st = fake_pia_stats(compose)?;
+            Ok(st.bind_port_timeouts >= s0.bind_port_timeouts + 2)
+        },
+    )?;
+    let s_to = fake_pia_stats(compose)?;
+    if s_to.get_sig_calls != s0.get_sig_calls {
+        return Err(format!(
+            "timeout triggered unexpected getSignature calls: before={} after={}",
+            s0.get_sig_calls, s_to.get_sig_calls
+        ));
+    }
+    wait_port_file(compose, Some(P2))?;
+    check_pf_nft(compose, Some(P2))?;
+    assert_wg_connect(compose, P2, true)?;
+
+    // Restore Active for P2: bindPort recovers with the exact same signature and zero getSignature calls.
+    ctl(compose, &["rotate", &P2.to_string()])?;
+    docker::wait_for(
+        "bindPort recovers with same signature after timeout",
+        Duration::from_secs(30),
+        || {
+            let st = fake_pia_stats(compose)?;
+            Ok(st.bind_port_ok > s_to.bind_port_ok)
+        },
+    )?;
+    let s_rec = fake_pia_stats(compose)?;
+    if s_rec.get_sig_calls != s0.get_sig_calls {
+        return Err(format!(
+            "timeout recovery triggered unexpected getSignature calls: before={} after={}",
+            s0.get_sig_calls, s_rec.get_sig_calls
+        ));
+    }
+    if s_rec.bind_port_matched <= s_to.bind_port_matched {
+        return Err(format!(
+            "recovered bindPort did not reuse P2 signature: before={} after={}",
+            s_to.bind_port_matched, s_rec.bind_port_matched
+        ));
+    }
+    let vpn_logs = compose.logs("vpn")?;
+    if !vpn_logs.lines().any(|l| {
+        l.contains("outage_transition ")
+            && l.contains("\"trigger\":\"pf_transient\"")
+            && l.contains("\"pf_lease\":\"kept\"")
+            && l.contains("\"outcome\":\"recovered\"")
+    }) {
+        return Err(format!(
+            "vpn logs missing expected redacted outage_transition recovery line:\n{vpn_logs}"
+        ));
+    }
+    log("T18: timeout preserved P2 lease with zero getSignature calls and emitted outage_transition");
+
+    // Transient HTTP 503 mode: also keeps same signature and P2 open.
+    ctl(compose, &["fail-transient"])?;
+    docker::wait_for(
+        "fake-pia observes >=1 bindPort 503",
+        Duration::from_secs(15),
+        || {
+            let st = fake_pia_stats(compose)?;
+            Ok(st.bind_port_5xx > s_rec.bind_port_5xx)
+        },
+    )?;
+    let s_503 = fake_pia_stats(compose)?;
+    if s_503.get_sig_calls != s0.get_sig_calls {
+        return Err(format!(
+            "HTTP 503 triggered unexpected getSignature calls: before={} after={}",
+            s0.get_sig_calls, s_503.get_sig_calls
+        ));
+    }
+    wait_port_file(compose, Some(P2))?;
+    check_pf_nft(compose, Some(P2))?;
+
+    // Trigger FailAll (explicit 403 refusal) -> re-acquires via getSignature, refuses, removes port file and closes P2 on wg0.
     ctl(compose, &["fail-all"])?;
     wait_port_file(compose, None)?;
     check_pf_nft(compose, None)?;
     assert_wg_connect(compose, P2, false)?;
+    let s_fail = fake_pia_stats(compose)?;
+    if s_fail.get_sig_calls <= s_503.get_sig_calls {
+        return Err(format!(
+            "explicit FailAll refusal did not trigger getSignature re-acquire: before={} after={}",
+            s_503.get_sig_calls, s_fail.get_sig_calls
+        ));
+    }
     log(&format!(
         "T18: FailAll removed port file and closed {P2} on wg0"
     ));
@@ -208,6 +293,41 @@ fn check(compose: &Compose) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct FakePiaStats {
+    get_sig_calls: usize,
+    bind_port_ok: usize,
+    bind_port_timeouts: usize,
+    bind_port_5xx: usize,
+    bind_port_matched: usize,
+}
+
+fn fake_pia_stats(compose: &Compose) -> Result<FakePiaStats> {
+    let out = compose.exec("fake-pia", &["fake-pia", "ctl", "stats"])?;
+    if out.code != 0 {
+        return Err(format!("fake-pia ctl stats failed: {}", out.stderr.trim()));
+    }
+    let mut stats = FakePiaStats::default();
+    for line in out.stdout.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let n: usize = v
+            .trim()
+            .parse()
+            .map_err(|e| format!("bad fake-pia stat {line:?}: {e}"))?;
+        match k.trim() {
+            "get_sig_calls" => stats.get_sig_calls = n,
+            "bind_port_ok" => stats.bind_port_ok = n,
+            "bind_port_timeouts" => stats.bind_port_timeouts = n,
+            "bind_port_5xx" => stats.bind_port_5xx = n,
+            "bind_port_matched" => stats.bind_port_matched = n,
+            _ => {}
+        }
+    }
+    Ok(stats)
 }
 
 fn ctl(compose: &Compose, args: &[&str]) -> Result<()> {

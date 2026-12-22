@@ -130,7 +130,17 @@ if [[ $status == running && $pid -gt 0 ]]; then
                 live_read_err=1
             fi
         fi
-        if stats=$(timeout 10 nsenter -t "$pid" -n wg show wg0 transfer 2>/dev/null | awk '{rx+=$2; tx+=$3} END {if(NR) printf "%.0f %.0f",rx,tx}'); then
+    fi
+    if [[ -r "$proc_root/$pid/net/dev" ]]; then
+        if stats=$(awk '
+            {
+                sub(/^[[:space:]]+/, "")
+                if ($0 ~ /^wg0:/) {
+                    sub(/^wg0:[[:space:]]*/, "")
+                    printf "%.0f %.0f", $1+0, $9+0
+                    exit
+                }
+            }' "$proc_root/$pid/net/dev"); then
             if [[ -n $stats ]]; then read -r rx tx <<< "$stats"; fi
         fi
     fi
