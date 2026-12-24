@@ -17,7 +17,7 @@ Detail for COORDs is in [docs/plan/WAVES.md](WAVES.md). The specification is [do
 | `docs/plan/SPEC.md` | Specification and definition of done (reconciled with Wave 2–5B hardening & PIA NextGen refactor). |
 | `docs/plan/INDEX.md` | This plan index. |
 | `docs/plan/WAVES.md` | Wave & task history (v1 Waves 0–8 + hardening/PIA refactor Waves 1–5B). |
-| `handover/DECISIONS.md` | Decision log (`D-1`..`D-94`, local git-excluded handover storage). |
+| `DECISIONS.md` | Decision log (dated entries; replaces the older local `handover/DECISIONS.md` `D-1`..`D-94` log). |
 | `docs/security-audit.md` | Adversarial security audit (`27/27` findings `FIXED`). |
 | `docs/done-audit.md` | Verification & spec coverage audit (`T1..T20`, `priv-runner`, `cargo audit`/`cargo deny`). |
 | `docs/harness-matrix.md` | Red/green verification matrix across product & `leaky-control` images. |

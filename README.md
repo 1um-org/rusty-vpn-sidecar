@@ -7,7 +7,7 @@
 - It is the **torrent download tunnel only**: the box to the VPN provider, used for peer and tracker traffic.
 - It is **not** the tunnel between the box and its client apps. That is a separate component and is not designed or configured here.
 
-Status: hardened `hardening-pia-refactor` (pure-Rust `nf_tables` netlink kill switch, `fwmark` policy routing, pure-Rust PIA NextGen TLS + port forwarding, zeroized secrets, container hardening, `T1..T20` harness); see [docs/plan/WAVES.md](docs/plan/WAVES.md).
+Status: hardened `hardening-pia-refactor` (pure-Rust `nf_tables` netlink kill switch, `fwmark` policy routing, pure-Rust PIA NextGen TLS + port forwarding, zeroized secrets, container hardening, `T1..T22` harness); see [docs/plan/WAVES.md](docs/plan/WAVES.md).
 
 ## Modes & Configuration
 
@@ -115,14 +115,14 @@ Prerequisites:
 - A Rust toolchain (`rustc`, `cargo`, `rustfmt`, `clippy`; `cargo-audit` and `cargo-deny` for supply-chain checks).
 - For `T9` only: a disposable Linux host with `sudo` and a loadable `wireguard` kernel module (`HARNESS_HOST_MODULE_CONTROL=1`).
 
-1. **Harness E2E suite (`T1..T8`, `T10..T20` on macOS/non-host-module environments, or `all` with `T9` on disposable Linux):**
+1. **Harness E2E suite (`T1..T8`, `T10..T22` on macOS/non-host-module environments, or `all` with `T9` on disposable Linux):**
 
    ```sh
    docker build -f docker/Dockerfile -t vpn-sidecar:dev .
-   cargo run -p harness --locked -- t1 t2 t3 t4 t5 t6 t7 t8 t10 t11 t12 t13 t14 t15 t16 t17 t18 t19 t20
+   cargo run -p harness --locked -- t1 t2 t3 t4 t5 t6 t7 t8 t10 t11 t12 t13 t14 t15 t16 t17 t18 t19 t20 t21 t22
    ```
 
-   - `cargo run -p harness --locked -- list` prints all 20 tests (`t1..t20`).
+   - `cargo run -p harness --locked -- list` prints all 22 tests (`t1..t22`).
    - `SIDECAR_IMAGE` selects the image under test (default `vpn-sidecar:dev`).
    - Output is one line per test: `T<n> PASS` or `T<n> FAIL: <reason>`.
    - Measured idle memory and multi-arch binary sizes: see [docs/footprint.md](docs/footprint.md).
