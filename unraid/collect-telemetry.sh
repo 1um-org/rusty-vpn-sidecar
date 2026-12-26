@@ -220,7 +220,7 @@ transitions=$(timeout 60 docker logs --timestamps --until "$now" "$name" 2>&1 |
             open_outage(ts); next
         }
         is_top=(index(msg, "vpn-sidecar: error:") > 0 || msg ~ /^error:/)
-        if (index(msg, "no WireGuard handshake after") > 0 && index(msg, "re-establish attempts") > 0) {
+        if ((index(msg, "no WireGuard handshake after") > 0 && index(msg, "re-establish attempts") > 0) || index(msg, "tunnel flapping (") > 0 || index(msg, "tunnel data plane dead") > 0) {
             if (!is_top || !exh_latched) { if (in_win) exhausted++ }
             exh_latched=1; open_outage(ts); next
         }

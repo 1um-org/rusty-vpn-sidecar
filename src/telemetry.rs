@@ -218,7 +218,10 @@ pub fn parse_log_event(line: &str) -> Option<TelemetryEvent> {
     } else {
         ExitSource::Watchdog
     };
-    if line.contains("no WireGuard handshake after") && line.contains("re-establish attempts") {
+    if (line.contains("no WireGuard handshake after") && line.contains("re-establish attempts"))
+        || line.contains("tunnel flapping (")
+        || line.contains("tunnel data plane dead")
+    {
         Some(E::ExhaustedRetries(src))
     } else if line.contains("PIA port forwarding firewall rollback failed") {
         Some(E::PfRollbackFailure(src))
@@ -550,5 +553,34 @@ Inter-|   Receive                                                |  Transmit
             })
         );
         assert_eq!(parse_proc_net_dev(sample, "wg1"), None);
+    }
+
+    #[test]
+    fn parses_flapping_and_data_plane_dead_exits_with_dedup() {
+        let mut t = TransitionTracker::new(1000);
+        for (ts, line) in [
+            (
+                1100,
+                "vpn-sidecar: tunnel flapping (4 stale episodes in 30m); exiting so a restart can start a fresh session",
+            ),
+            (
+                1100,
+                "vpn-sidecar: error: tunnel flapping (4 stale episodes in 30m); exiting so a restart can start a fresh session",
+            ),
+            (1110, "vpn-sidecar: startup complete"),
+            (
+                1300,
+                "vpn-sidecar: PIA port forwarding unreachable for 180s (tunnel data plane dead); exiting so a restart can start a fresh session",
+            ),
+            (
+                1300,
+                "vpn-sidecar: error: PIA port forwarding unreachable for 180s (tunnel data plane dead); exiting so a restart can start a fresh session",
+            ),
+        ] {
+            t.record(ts, parse_log_event(line).expect("parsed exit event"));
+        }
+        let s = t.finish(1310);
+        assert_eq!(s.exhausted_retries, 2);
+        assert!(s.open_outage);
     }
 }

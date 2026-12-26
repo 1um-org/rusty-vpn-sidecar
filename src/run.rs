@@ -10,6 +10,8 @@
 //! removes the port file, deletes `wg0`, applies `drop_all` and exits with an
 //! error, so a restart policy can start a fresh PIA session.
 
+#[cfg(any(target_os = "linux", test))]
+use std::collections::VecDeque;
 #[cfg(target_os = "linux")]
 use std::net::Ipv4Addr;
 use std::time::Duration;
@@ -38,6 +40,26 @@ pub const RECONNECT_AFTER: Duration = Duration::from_secs(180);
 /// when no handshake ever succeeded). PIA mode only: a static config without
 /// `PersistentKeepalive` may stay idle, and a restart would not change it.
 pub const MAX_REESTABLISH: u32 = 3;
+
+/// Sliding window for post-handshake stale-episode flap detection.
+pub const FLAP_WINDOW: Duration = Duration::from_secs(30 * 60);
+
+/// Distinct post-handshake stale episodes within [`FLAP_WINDOW`] that trigger
+/// a fail-closed give-up in PIA mode, even when fleeting handshakes keep
+/// resetting [`MAX_REESTABLISH`].
+pub const MAX_FLAPS_IN_WINDOW: usize = 4;
+
+/// Consecutive in-tunnel PIA PF transport failures before marking the tunnel
+/// data plane degraded for `vpn-sidecar health`.
+pub const PF_DEGRADED_FAILURES: u32 = 2;
+
+/// Minimum consecutive in-tunnel PIA PF transport failures before giving up.
+pub const PF_GIVE_UP_MIN_FAILURES: u32 = 6;
+
+/// Continuous duration of in-tunnel PIA PF transport failures (alongside
+/// [`PF_GIVE_UP_MIN_FAILURES`]) before giving up so a restart can pick a fresh
+/// PIA server.
+pub const PF_GIVE_UP_AFTER: Duration = Duration::from_secs(180);
 
 /// What the loop does for the tunnel on one tick.
 #[cfg(any(target_os = "linux", test))]
@@ -275,6 +297,15 @@ impl OutageTracker {
         self.close(OutageOutcome::RecreateFailed, now_mono)
     }
 
+    fn on_pf_give_up(&mut self, now_mono: Instant) -> Option<String> {
+        if let Some(out) = self.active.as_mut() {
+            if self.pf_enabled {
+                out.pf_lease = PfLeaseStatus::Lost;
+            }
+        }
+        self.close(OutageOutcome::GaveUp, now_mono)
+    }
+
     fn on_pf_step(
         &mut self,
         prev_port: Option<u16>,
@@ -334,6 +365,66 @@ impl OutageTracker {
     }
 }
 
+/// Tracks consecutive in-tunnel PIA PF transport failures so a zombie tunnel
+/// (fresh WireGuard handshakes, blackholed data plane) is detected and exited.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PfHealthAction {
+    Ok,
+    Degraded,
+    GiveUp,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone)]
+struct PfWatchdog {
+    give_up: bool,
+    first_failure_at: Option<Instant>,
+    consecutive_failures: u32,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl PfWatchdog {
+    fn new(give_up: bool) -> Self {
+        Self {
+            give_up,
+            first_failure_at: None,
+            consecutive_failures: 0,
+        }
+    }
+
+    fn on_success(&mut self) -> PfHealthAction {
+        self.first_failure_at = None;
+        self.consecutive_failures = 0;
+        PfHealthAction::Ok
+    }
+
+    fn on_failure(
+        &mut self,
+        now_mono: Instant,
+        is_data_plane_err: bool,
+        handshake_fresh: bool,
+    ) -> PfHealthAction {
+        if !is_data_plane_err {
+            // Receiving an HTTP status from PIA proves the tunnel data plane is alive.
+            return self.on_success();
+        }
+        let first = *self.first_failure_at.get_or_insert(now_mono);
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.give_up
+            && handshake_fresh
+            && self.consecutive_failures >= PF_GIVE_UP_MIN_FAILURES
+            && now_mono.saturating_duration_since(first) >= PF_GIVE_UP_AFTER
+        {
+            PfHealthAction::GiveUp
+        } else if self.consecutive_failures >= PF_DEGRADED_FAILURES {
+            PfHealthAction::Degraded
+        } else {
+            PfHealthAction::Ok
+        }
+    }
+}
+
 /// Tracks both wall-clock and monotonic handshake progress to avoid NTP clock
 /// jump stalls and to enable fast initial reconnects.
 #[cfg(any(target_os = "linux", test))]
@@ -346,6 +437,8 @@ struct Watchdog {
     failed_reestablish: u32,
     give_up: bool,
     in_outage: bool,
+    recent_stale_episodes: VecDeque<Instant>,
+    flapping: bool,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -359,6 +452,8 @@ impl Watchdog {
             failed_reestablish: 0,
             give_up: true,
             in_outage: false,
+            recent_stale_episodes: VecDeque::new(),
+            flapping: false,
         }
     }
 
@@ -374,6 +469,23 @@ impl Watchdog {
         self.last_progress_at = None;
         self.last_reset = now;
         self.failed_reestablish = 0;
+    }
+
+    fn record_stale_episode(&mut self, now_mono: Instant) -> bool {
+        while let Some(&front) = self.recent_stale_episodes.front() {
+            if now_mono.saturating_duration_since(front) > FLAP_WINDOW {
+                self.recent_stale_episodes.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.recent_stale_episodes.push_back(now_mono);
+        self.give_up && self.recent_stale_episodes.len() >= MAX_FLAPS_IN_WINDOW
+    }
+
+    #[cfg(target_os = "linux")]
+    fn gave_up_due_to_flapping(&self) -> bool {
+        self.flapping
     }
 
     /// Counts one more re-establish; past [`MAX_REESTABLISH`] it is time to give up.
@@ -436,8 +548,12 @@ impl Watchdog {
                     }
                     TunnelAction::Nothing
                 } else {
+                    let entered_mono_stale = !self.in_outage && self.seen_handshake && !mono_fresh;
                     self.in_outage = true;
-                    if now_mono.saturating_duration_since(self.last_reset)
+                    if entered_mono_stale && self.record_stale_episode(now_mono) {
+                        self.flapping = true;
+                        TunnelAction::GiveUp
+                    } else if now_mono.saturating_duration_since(self.last_reset)
                         >= self.reconnect_threshold()
                     {
                         self.next_reestablish(now_mono)
@@ -552,15 +668,27 @@ async fn step_pf(
     mgr: &mut crate::pia::pf::PfManager,
     tunnel: &mut crate::tunnel::KernelTunnel,
     outage: &mut OutageTracker,
+    pf_watchdog: &mut PfWatchdog,
+    handshake_fresh: bool,
+    degraded_marker_set: &mut bool,
     log: &mut dyn FnMut(&str),
 ) -> Result<tokio::time::Instant, String> {
+    let mut sync_marker = |want: bool| {
+        if *degraded_marker_set != want {
+            crate::health::set_data_plane_degraded(want);
+            *degraded_marker_set = want;
+        }
+    };
     let prev_port = mgr.active_port();
     let res = mgr.step().await;
     let cur_port = mgr.active_port();
+    let now_mono = Instant::now();
     let (should_log, transition) =
-        outage.on_pf_step(prev_port, &res, cur_port, SystemTime::now(), Instant::now());
+        outage.on_pf_step(prev_port, &res, cur_port, SystemTime::now(), now_mono);
     match res {
         Ok(port) => {
+            pf_watchdog.on_success();
+            sync_marker(false);
             if port != prev_port && port.is_some() {
                 log(format_pf_active());
             }
@@ -601,6 +729,24 @@ async fn step_pf(
                     ));
                 }
             }
+            let is_dp_err = crate::pia::pf::is_data_plane_pf_error(&failure.cause);
+            match pf_watchdog.on_failure(now_mono, is_dp_err, handshake_fresh) {
+                PfHealthAction::Ok => sync_marker(false),
+                PfHealthAction::Degraded => sync_marker(true),
+                PfHealthAction::GiveUp => {
+                    let msg = format!(
+                        "PIA port forwarding unreachable for {}s (tunnel data plane dead); \
+                         exiting so a restart can start a fresh session",
+                        PF_GIVE_UP_AFTER.as_secs()
+                    );
+                    log(&msg);
+                    if let Some(line) = outage.on_pf_give_up(now_mono) {
+                        log(&line);
+                    }
+                    emergency_fail_closed(tunnel, Some(mgr), log).await;
+                    return Err(msg);
+                }
+            }
         }
     }
     Ok(tokio::time::Instant::now() + mgr.next_interval())
@@ -628,9 +774,22 @@ pub async fn run(
     let mut refreshed_once = false;
     let mut watchdog = Watchdog::new(Instant::now()).with_give_up(give_up);
     let mut outage = OutageTracker::new(pf.is_some());
+    let mut pf_watchdog = PfWatchdog::new(give_up);
+    let mut degraded_marker_set = false;
     let mut pf_mgr = pf.map(crate::pia::pf::PfManager::new);
     let mut next_pf_at = match pf_mgr.as_mut() {
-        Some(mgr) => Some(step_pf(mgr, &mut tunnel, &mut outage, log).await?),
+        Some(mgr) => Some(
+            step_pf(
+                mgr,
+                &mut tunnel,
+                &mut outage,
+                &mut pf_watchdog,
+                false,
+                &mut degraded_marker_set,
+                log,
+            )
+            .await?,
+        ),
         None => None,
     };
 
@@ -658,7 +817,19 @@ pub async fn run(
         match event {
             Event::PfTick => {
                 if let Some(mgr) = pf_mgr.as_mut() {
-                    next_pf_at = Some(step_pf(mgr, &mut tunnel, &mut outage, log).await?);
+                    let hs_fresh = !watchdog.in_outage && watchdog.seen_handshake;
+                    next_pf_at = Some(
+                        step_pf(
+                            mgr,
+                            &mut tunnel,
+                            &mut outage,
+                            &mut pf_watchdog,
+                            hs_fresh,
+                            &mut degraded_marker_set,
+                            log,
+                        )
+                        .await?,
+                    );
                 }
             }
             Event::WatchdogTick => {
@@ -698,10 +869,18 @@ pub async fn run(
                         }
                     }
                     TunnelAction::GiveUp => {
-                        let msg = format!(
-                            "no WireGuard handshake after {MAX_REESTABLISH} re-establish attempts; \
-                             exiting so a restart can start a fresh session"
-                        );
+                        let msg = if watchdog.gave_up_due_to_flapping() {
+                            format!(
+                                "tunnel flapping ({MAX_FLAPS_IN_WINDOW} stale episodes in {}m); \
+                                 exiting so a restart can start a fresh session",
+                                FLAP_WINDOW.as_secs() / 60
+                            )
+                        } else {
+                            format!(
+                                "no WireGuard handshake after {MAX_REESTABLISH} re-establish attempts; \
+                                 exiting so a restart can start a fresh session"
+                            )
+                        };
                         log(&msg);
                         emergency_fail_closed(&mut tunnel, pf_mgr.as_mut(), log).await;
                         return Err(msg);
@@ -719,7 +898,18 @@ pub async fn run(
                         watchdog.mark_recreated(Instant::now());
                         log("wg0 recreated");
                         if let Some(mgr) = pf_mgr.as_mut() {
-                            next_pf_at = Some(step_pf(mgr, &mut tunnel, &mut outage, log).await?);
+                            next_pf_at = Some(
+                                step_pf(
+                                    mgr,
+                                    &mut tunnel,
+                                    &mut outage,
+                                    &mut pf_watchdog,
+                                    false,
+                                    &mut degraded_marker_set,
+                                    log,
+                                )
+                                .await?,
+                            );
                         }
                     }
                 }
@@ -1202,5 +1392,129 @@ mod tests {
         assert_eq!(v3["outcome"], "gave_up");
         assert_eq!(v3["pf_lease"], "lost");
         assert_eq!(v3["handshake_fresh"], false);
+    }
+
+    #[test]
+    fn flapping_stale_episodes_within_window_trigger_give_up() {
+        let m0 = Instant::now();
+        let s0 = SystemTime::now();
+        let mut wd = Watchdog::new(m0);
+
+        // Initial fresh handshake.
+        let mut t = m0 + Duration::from_secs(5);
+        let mut hs = s0 + Duration::from_secs(5);
+        assert_eq!(
+            wd.plan(HandshakeStatus::At(hs), hs, t).tunnel,
+            TunnelAction::Nothing
+        );
+
+        // First MAX_FLAPS_IN_WINDOW - 1 stale->fresh flaps do not give up.
+        for _ in 0..(MAX_FLAPS_IN_WINDOW - 1) {
+            t += RECONNECT_AFTER + Duration::from_secs(5);
+            let now_sys = s0 + (t - m0);
+            assert_eq!(
+                wd.plan(HandshakeStatus::At(hs), now_sys, t).tunnel,
+                TunnelAction::Reestablish
+            );
+            // Brief handshake recovers the tunnel.
+            t += Duration::from_secs(10);
+            hs = s0 + (t - m0);
+            let rec = wd.plan(HandshakeStatus::At(hs), hs, t);
+            assert_eq!(rec.tunnel, TunnelAction::Nothing);
+            assert!(rec.recovered);
+        }
+
+        // The 4th stale episode within FLAP_WINDOW gives up immediately.
+        t += RECONNECT_AFTER + Duration::from_secs(5);
+        let now_sys = s0 + (t - m0);
+        assert_eq!(
+            wd.plan(HandshakeStatus::At(hs), now_sys, t).tunnel,
+            TunnelAction::GiveUp
+        );
+        assert!(wd.flapping);
+    }
+
+    #[test]
+    fn stale_episodes_outside_flap_window_expire() {
+        let m0 = Instant::now();
+        let s0 = SystemTime::now();
+        let mut wd = Watchdog::new(m0);
+
+        let mut t = m0 + Duration::from_secs(5);
+        let mut hs = s0 + Duration::from_secs(5);
+        assert_eq!(
+            wd.plan(HandshakeStatus::At(hs), hs, t).tunnel,
+            TunnelAction::Nothing
+        );
+
+        // 5 episodes spaced > FLAP_WINDOW apart never trigger flap give-up.
+        for _ in 0..5 {
+            t += FLAP_WINDOW + Duration::from_secs(60);
+            let now_sys = s0 + (t - m0);
+            assert_eq!(
+                wd.plan(HandshakeStatus::At(hs), now_sys, t).tunnel,
+                TunnelAction::Reestablish
+            );
+            t += Duration::from_secs(10);
+            hs = s0 + (t - m0);
+            assert_eq!(
+                wd.plan(HandshakeStatus::At(hs), hs, t).tunnel,
+                TunnelAction::Nothing
+            );
+        }
+        assert!(!wd.flapping);
+    }
+
+    #[test]
+    fn pf_watchdog_marks_degraded_and_gives_up_on_sustained_data_plane_timeouts() {
+        let m0 = Instant::now();
+        let mut pw = PfWatchdog::new(true);
+
+        // 1st failure: still Ok (brief blip).
+        assert_eq!(pw.on_failure(m0, true, true), PfHealthAction::Ok);
+        // 2nd failure: Degraded.
+        assert_eq!(
+            pw.on_failure(m0 + Duration::from_secs(25), true, true),
+            PfHealthAction::Degraded
+        );
+        // Non-data-plane error (e.g. HTTP 4xx/5xx reply over wg0) resets watchdog.
+        assert_eq!(
+            pw.on_failure(m0 + Duration::from_secs(50), false, true),
+            PfHealthAction::Ok
+        );
+
+        // Sustained data-plane timeouts: Degraded until >=6 failures AND >=180s AND fresh handshake.
+        let t0 = m0 + Duration::from_secs(100);
+        for i in 0..5u64 {
+            let act = pw.on_failure(t0 + Duration::from_secs(i * 25), true, true);
+            let expected = if i + 1 >= u64::from(PF_DEGRADED_FAILURES) {
+                PfHealthAction::Degraded
+            } else {
+                PfHealthAction::Ok
+            };
+            assert_eq!(act, expected);
+        }
+        // 6th failure at 125s (< 180s): still Degraded, not GiveUp yet.
+        assert_eq!(
+            pw.on_failure(t0 + Duration::from_secs(125), true, true),
+            PfHealthAction::Degraded
+        );
+        // At >= 180s but handshake NOT fresh: still Degraded (don't preempt handshake watchdog).
+        assert_eq!(
+            pw.on_failure(t0 + PF_GIVE_UP_AFTER, true, false),
+            PfHealthAction::Degraded
+        );
+        // Next failure at >= 180s with fresh handshake (zombie tunnel): GiveUp!
+        assert_eq!(
+            pw.on_failure(t0 + PF_GIVE_UP_AFTER + Duration::from_secs(25), true, true),
+            PfHealthAction::GiveUp
+        );
+
+        // Static mode (give_up=false) never gives up, only marks Degraded.
+        let mut pw_static = PfWatchdog::new(false);
+        for i in 0..10 {
+            let act = pw_static.on_failure(t0 + Duration::from_secs(i * 30), true, true);
+            assert_ne!(act, PfHealthAction::GiveUp);
+        }
     }
 }

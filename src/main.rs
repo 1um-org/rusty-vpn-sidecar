@@ -9,8 +9,9 @@ async fn shutdown_cleanup(
     netns_path: Option<&std::path::Path>,
 ) {
     use vpn_sidecar::tunnel::KernelTunnel;
-    use vpn_sidecar::{firewall, netns, pia};
+    use vpn_sidecar::{firewall, health, netns, pia};
 
+    health::set_data_plane_degraded(false);
     if let Some(path) = netns_path {
         if let Err(e) = netns::remove(path) {
             eprintln!("vpn-sidecar: {prefix}: netns file remove failed: {e}");
@@ -81,6 +82,9 @@ async fn main() -> std::process::ExitCode {
             return ExitCode::from(1);
         }
     };
+
+    // Clear any stale data-plane marker left by a killed previous process.
+    health::set_data_plane_degraded(false);
 
     // Published before PIA login so a file left by a killed sidecar never outlives a slow or failing
     // startup. Only PIA mode gives up on a dead tunnel: a restart there brings a fresh session.

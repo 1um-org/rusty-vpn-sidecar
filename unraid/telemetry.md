@@ -35,9 +35,10 @@ cron fragment and run `update_cron`. No container change is needed.
   - `unhealthy_secs_total` and `longest_outage_secs`: total and longest
     unhealthy seconds within the window, including any still-open outage up to
     capture time (`open_outage: true`).
-  - `handshake_read_errors`, `missing_interface`, `exhausted_retries`, and
-    `pf_rollback_failures`: each fatal exit is counted once even when both the
-    watchdog and top-level error handler log it.
+  - `handshake_read_errors`, `missing_interface`, `exhausted_retries` (includes
+    consecutive re-establish exhaustion, flap-loop give-up, and zombie
+    data-plane give-up), and `pf_rollback_failures`: each fatal exit is counted
+    once even when both the watchdog and top-level error handler log it.
   - `partial_log_coverage`: `true` when container creation, log rotation, empty
     logs, or unparseable timestamps shorten retained log coverage inside the
     window.

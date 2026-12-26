@@ -409,17 +409,26 @@ pub fn remove_port_file(dest: &Path) -> Result<(), String> {
     crate::runfile::remove_regular(dest, "port file")
 }
 
-fn is_transient_pf_error(err: &PfError) -> bool {
-    match err {
+/// True when a PF failure indicates the in-tunnel transport/data plane to the
+/// PIA gateway is unreachable (as opposed to an HTTP status reply from PIA).
+pub(crate) fn is_data_plane_pf_error(err: &PfError) -> bool {
+    matches!(
+        err,
         PfError::Http(
             http::HttpError::TimedOut
-            | http::HttpError::Connect(_)
-            | http::HttpError::TlsHandshake(_)
-            | http::HttpError::Io(_),
-        ) => true,
-        PfError::Http(http::HttpError::UnexpectedStatus(code)) => (500..600).contains(code),
-        _ => false,
-    }
+                | http::HttpError::Connect(_)
+                | http::HttpError::TlsHandshake(_)
+                | http::HttpError::Io(_),
+        )
+    )
+}
+
+fn is_transient_pf_error(err: &PfError) -> bool {
+    is_data_plane_pf_error(err)
+        || matches!(
+            err,
+            PfError::Http(http::HttpError::UnexpectedStatus(code)) if (500..600).contains(code)
+        )
 }
 
 /// Stateful PIA port-forwarding lifecycle manager.
