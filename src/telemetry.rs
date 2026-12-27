@@ -2,7 +2,7 @@
 
 use crate::health::{is_fresh, MAX_CLOCK_SKEW, MAX_HANDSHAKE_AGE};
 use crate::tunnel::HandshakeStatus;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
@@ -12,7 +12,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{error::Error, fmt};
 
 /// Current telemetry snapshot schema version.
-pub const SCHEMA_VERSION: u64 = 2;
+pub const SCHEMA_VERSION: u64 = 3;
+pub const WINDOW_S: u64 = 86_400;
 
 /// Classified WireGuard handshake health state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +60,11 @@ pub enum TelemetryEvent {
     FreshRecovery,
     StaleLog,
     Reapply,
+    Reestablish,
+    ReestablishFailed,
+    PfTransient,
+    PfClosed,
+    Outage(OutageEvent),
     HandshakeReadError,
     MissingInterface,
     ExhaustedRetries(ExitSource),
@@ -66,7 +72,8 @@ pub enum TelemetryEvent {
 }
 
 /// Aggregated state-transition metrics over a telemetry window.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TransitionSummary {
     pub stale_episodes: u64,
     pub fresh_recoveries: u64,
@@ -77,7 +84,58 @@ pub struct TransitionSummary {
     pub missing_interface: u64,
     pub exhausted_retries: u64,
     pub pf_rollback_failures: u64,
+    pub reestablish_attempts: u64,
+    pub reestablish_failures: u64,
+    pub pf_transient_failures: u64,
+    pub pf_closed_failures: u64,
     pub partial_log_coverage: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Trigger {
+    StaleHandshake,
+    NeverHandshake,
+    MissingWg0,
+    RxStall,
+    PfTransient,
+    PfClosed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Outcome {
+    Recovered,
+    GaveUp,
+    RecreateFailed,
+    PfRollbackFailed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub struct OutageEvent {
+    started_unix_s: u64,
+    duration_s: u64,
+    #[serde(default)]
+    detection_delay_s: u64,
+    trigger: Trigger,
+    outcome: Outcome,
+    #[serde(default)]
+    reestablishes: u64,
+    #[serde(default)]
+    recreates: u64,
+    #[serde(default)]
+    reestablish_failures: u64,
+    #[serde(default)]
+    pf_failures: u64,
+    pf_transient_failures: Option<u64>,
+    pf_closed_failures: Option<u64>,
+}
+
+impl OutageEvent {
+    fn detected(self) -> u64 {
+        self.started_unix_s
+            .saturating_add(self.detection_delay_s.min(self.duration_s))
+    }
 }
 
 /// Errors from telemetry validation or atomic snapshot persistence.
@@ -171,41 +229,84 @@ pub fn snapshot_with_process(
     now: SystemTime,
     pm: ProcessMetrics,
 ) -> Value {
+    snapshot_with_health(status, now, pm, !crate::health::is_data_plane_degraded())
+}
+
+pub(crate) fn snapshot_with_health(
+    status: HandshakeStatus,
+    now: SystemTime,
+    pm: ProcessMetrics,
+    data_plane_healthy: bool,
+) -> Value {
     let (state, age) = classify_handshake(status, now);
+    let fresh = state == HandshakeState::Fresh;
     json!({
         "schema_version": SCHEMA_VERSION,
         "captured_unix_s": now.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs()),
         "handshake_state": state.as_str(),
         "handshake_age_s": age,
-        "healthy": state == HandshakeState::Fresh,
+        "healthy": fresh && data_plane_healthy,
+        "handshake_fresh": fresh,
+        "data_plane_healthy": data_plane_healthy,
+        "pf_enabled": null,
+        "pf_lease_valid": null,
+        "port_file_present": null,
+        "daemon_port_match": null,
+        "revision": revision(),
+        "active_outage_started_unix_s": null,
+        "wg_rx_bytes": null,
+        "wg_tx_bytes": null,
+        "generation": null,
+        "cumulative_rx_bytes": null,
+        "cumulative_tx_bytes": null,
+        "last_rx_bytes": null,
+        "last_tx_bytes": null,
+        "transitions": TransitionSummary { partial_log_coverage: true, ..TransitionSummary::default() },
         "process_rss_kib": pm.rss_kib,
         "process_fd_count": pm.fd_count,
     })
 }
 
-/// Builds an allowlisted local health snapshot using `/proc/self` process metrics.
-#[must_use]
-pub fn snapshot(status: HandshakeStatus, now: SystemTime) -> Value {
-    let rss_kib = fs::read_to_string("/proc/self/status")
+pub fn revision() -> &'static str {
+    option_env!("VPN_SIDECAR_REVISION")
+        .filter(|s| valid_revision(s))
+        .unwrap_or("unknown")
+}
+
+fn valid_revision(s: &str) -> bool {
+    s == "unknown"
+        || (s.len() == 40
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')))
+}
+
+pub fn process_metrics(proc_dir: &Path) -> ProcessMetrics {
+    let rss_kib = fs::read_to_string(proc_dir.join("status"))
         .ok()
         .and_then(|s| parse_vm_rss_kib(&s));
-    let fd_count = fs::read_dir("/proc/self/fd")
+    let fd_count = fs::read_dir(proc_dir.join("fd"))
         .ok()
         .map(|d| d.filter(Result::is_ok).count() as u64);
-    snapshot_with_process(status, now, ProcessMetrics { rss_kib, fd_count })
+    ProcessMetrics { rss_kib, fd_count }
 }
 
 /// Parses a sidecar log line into a state-transition event.
 #[must_use]
 pub fn parse_log_event(line: &str) -> Option<TelemetryEvent> {
     use TelemetryEvent as E;
-    const SIMPLE: [(&str, E); 9] = [
+    if let Some((_, payload)) = line.split_once("outage_transition ") {
+        return serde_json::from_str(payload).ok().map(E::Outage);
+    }
+    const SIMPLE: [(&str, E); 12] = [
         ("delete stale wg0", E::Startup),
         ("apply drop-all firewall", E::Startup),
         ("startup complete", E::Startup),
         ("handshake fresh, tunnel recovered", E::FreshRecovery),
+        ("re-establishing tunnel", E::Reestablish),
         ("handshake stale", E::StaleLog),
-        ("re-establish failed", E::Reapply),
+        ("re-establish failed", E::ReestablishFailed),
+        ("PIA port forwarding transient failure", E::PfTransient),
+        ("PIA port forwarding failed (closed)", E::PfClosed),
         ("wg0 recreated", E::Reapply),
         ("handshake check failed", E::HandshakeReadError),
         ("wg0 missing", E::MissingInterface),
@@ -239,6 +340,9 @@ pub struct TransitionTracker {
     exhausted_latched: bool,
     pf_rollback_latched: bool,
     summary: TransitionSummary,
+    events: Vec<(u64, TelemetryEvent)>,
+    intervals: Vec<(u64, u64)>,
+    active_start: Option<u64>,
 }
 
 impl TransitionTracker {
@@ -259,8 +363,17 @@ impl TransitionTracker {
         }
     }
 
+    /// Supplies the watchdog's current outage start, including detection delay.
+    pub fn mark_open(&mut self, started_s: u64) {
+        self.active_start = Some(started_s);
+    }
+
     /// Records one timestamped event (seconds since UNIX epoch).
     pub fn record(&mut self, ts_s: u64, event: TelemetryEvent) {
+        self.events.push((ts_s, event));
+    }
+
+    fn record_ordinary(&mut self, ts_s: u64, event: TelemetryEvent) {
         use TelemetryEvent as E;
         let in_win = ts_s >= self.window_start_s;
         let inc = |n: &mut u64| {
@@ -277,6 +390,10 @@ impl TransitionTracker {
         };
         match event {
             E::Startup => {
+                if let Some(start) = self.outage_start_s.take() {
+                    self.intervals.push((start, ts_s));
+                }
+                self.in_stale_episode = false;
                 self.exhausted_latched = false;
                 self.pf_rollback_latched = false;
             }
@@ -295,7 +412,14 @@ impl TransitionTracker {
             }
             E::FreshRecovery => self.close_outage(ts_s, in_win),
             E::StaleLog => open_stale(self),
-            E::Reapply => {}
+            E::Reestablish => {
+                open_stale(self);
+                inc(&mut self.summary.reestablish_attempts);
+            }
+            E::ReestablishFailed => inc(&mut self.summary.reestablish_failures),
+            E::PfTransient => inc(&mut self.summary.pf_transient_failures),
+            E::PfClosed => inc(&mut self.summary.pf_closed_failures),
+            E::Reapply | E::Outage(_) => {}
             E::HandshakeReadError => inc(&mut self.summary.handshake_read_errors),
             E::MissingInterface => {
                 inc(&mut self.summary.missing_interface);
@@ -304,9 +428,9 @@ impl TransitionTracker {
             E::ExhaustedRetries(src) => {
                 if src == ExitSource::Watchdog || !self.exhausted_latched {
                     inc(&mut self.summary.exhausted_retries);
+                    self.outage_start_s.get_or_insert(ts_s);
                 }
                 self.exhausted_latched = true;
-                self.outage_start_s.get_or_insert(ts_s);
             }
             E::PfRollbackFailure(src) => {
                 if src == ExitSource::Watchdog || !self.pf_rollback_latched {
@@ -320,23 +444,149 @@ impl TransitionTracker {
     /// Finalizes the summary at `now_s`, counting any still-open outage up to `now_s`.
     #[must_use]
     pub fn finish(&self, now_s: u64) -> TransitionSummary {
-        let mut out = self.summary.clone();
-        if let Some(start) = self.outage_start_s {
-            out.open_outage = true;
-            let dur = now_s.saturating_sub(start.max(self.window_start_s));
-            out.unhealthy_secs_total = out.unhealthy_secs_total.saturating_add(dur);
-            out.longest_outage_secs = out.longest_outage_secs.max(dur);
+        use TelemetryEvent as E;
+        let mut structured: Vec<_> = self
+            .events
+            .iter()
+            .filter_map(|&(ts, e)| match e {
+                E::Outage(o) if o.detected() <= ts && ts <= now_s => Some((ts, o)),
+                _ => None,
+            })
+            .collect();
+        structured.sort_unstable_by_key(|(end, o)| (*end, o.started_unix_s));
+        structured.dedup();
+        let mut counts = vec![[0_u64; 9]; structured.len()];
+        let mut tracker = Self::new(self.window_start_s);
+        tracker.summary.partial_log_coverage = self.summary.partial_log_coverage;
+        let mut ordinary = self.events.clone();
+        ordinary.sort_by_key(|(ts, _)| *ts);
+        for (ts, event) in ordinary.into_iter().filter(|(ts, _)| *ts <= now_s) {
+            let slot = match event {
+                E::Reestablish => Some(0),
+                E::ReestablishFailed => Some(1),
+                E::PfTransient => Some(2),
+                E::PfClosed => Some(3),
+                E::ExhaustedRetries(_) => Some(4),
+                E::PfRollbackFailure(_) => Some(5),
+                E::StaleLog => Some(6),
+                E::FreshRecovery => Some(7),
+                E::MissingInterface => Some(8),
+                _ => None,
+            };
+            if let Some(slot) = slot {
+                let matching = structured.iter().position(|&(end, o)| {
+                    ts >= o.detected().saturating_sub(1)
+                        && (ts <= end || (matches!(slot, 4 | 5) && ts <= end.saturating_add(1)))
+                        && (slot != 4 || o.outcome == Outcome::GaveUp)
+                        && (slot != 5 || o.outcome == Outcome::PfRollbackFailed)
+                });
+                if let Some(index) = matching {
+                    counts[index][slot] += u64::from(ts >= self.window_start_s);
+                    if slot == 4 {
+                        tracker.exhausted_latched = true;
+                    }
+                    if slot == 5 {
+                        tracker.pf_rollback_latched = true;
+                    }
+                    continue;
+                }
+            }
+            tracker.record_ordinary(ts, event);
         }
+        for ((end, event), counts) in structured.into_iter().zip(counts) {
+            if end < self.window_start_s {
+                continue;
+            }
+            let whole = event.detected() >= self.window_start_s;
+            let covered_count = |actual: u64, observed: u64| {
+                if whole {
+                    actual.max(observed)
+                } else {
+                    observed
+                }
+            };
+            tracker.intervals.push((
+                event.started_unix_s,
+                end.min(event.started_unix_s.saturating_add(event.duration_s)),
+            ));
+            let out = &mut tracker.summary;
+            out.stale_episodes += u64::from(
+                (whole && matches!(event.trigger, Trigger::StaleHandshake | Trigger::RxStall))
+                    || counts[0] > 0
+                    || counts[6] > 0,
+            );
+            out.fresh_recoveries += u64::from(event.outcome == Outcome::Recovered || counts[7] > 0);
+            out.exhausted_retries += u64::from(event.outcome == Outcome::GaveUp);
+            out.pf_rollback_failures += u64::from(event.outcome == Outcome::PfRollbackFailed);
+            out.missing_interface = out
+                .missing_interface
+                .saturating_add(covered_count(event.recreates, counts[8]));
+            out.reestablish_attempts = out
+                .reestablish_attempts
+                .saturating_add(covered_count(event.reestablishes, counts[0]));
+            out.reestablish_failures = out
+                .reestablish_failures
+                .saturating_add(covered_count(event.reestablish_failures, counts[1]));
+            let unseen_pf = event.pf_failures.saturating_sub(counts[2] + counts[3]);
+            let transient = event.pf_transient_failures.unwrap_or(
+                counts[2]
+                    + if event.trigger == Trigger::PfTransient {
+                        unseen_pf
+                    } else {
+                        0
+                    },
+            );
+            let closed = event.pf_closed_failures.unwrap_or(
+                counts[3]
+                    + if event.trigger == Trigger::PfClosed {
+                        unseen_pf
+                    } else {
+                        0
+                    },
+            );
+            out.pf_transient_failures = out
+                .pf_transient_failures
+                .saturating_add(covered_count(transient, counts[2]));
+            out.pf_closed_failures = out
+                .pf_closed_failures
+                .saturating_add(covered_count(closed, counts[3]));
+        }
+        let mut out = tracker.summary;
+        if let Some(start) = self
+            .active_start
+            .or(tracker.outage_start_s)
+            .filter(|t| *t <= now_s)
+        {
+            out.open_outage = true;
+            tracker.intervals.push((start, now_s));
+        }
+        tracker.intervals.sort_unstable();
+        let (mut merged_start, mut merged_end) = (self.window_start_s, self.window_start_s);
+        let mut add_interval = |start: u64, end: u64| {
+            let duration = end.saturating_sub(start);
+            out.longest_outage_secs = out.longest_outage_secs.max(duration);
+            out.unhealthy_secs_total += duration;
+        };
+        for (start, stop) in tracker.intervals {
+            let start = start.max(self.window_start_s);
+            let stop = stop.min(now_s);
+            if stop <= start {
+                continue;
+            }
+            if start > merged_end {
+                add_interval(merged_start, merged_end);
+                merged_start = start;
+            }
+            merged_end = merged_end.max(stop);
+        }
+        add_interval(merged_start, merged_end);
         out
     }
 
     fn close_outage(&mut self, ts_s: u64, in_win: bool) {
         if let Some(start) = self.outage_start_s.take() {
             if in_win {
-                let dur = ts_s.saturating_sub(start.max(self.window_start_s));
-                self.summary.unhealthy_secs_total =
-                    self.summary.unhealthy_secs_total.saturating_add(dur);
-                self.summary.longest_outage_secs = self.summary.longest_outage_secs.max(dur);
+                self.intervals.push((start, ts_s));
                 self.summary.fresh_recoveries = self.summary.fresh_recoveries.saturating_add(1);
             }
         }
@@ -350,16 +600,14 @@ impl TransitionTracker {
 pub fn validate_snapshot(value: &Value) -> Result<(), TelemetryError> {
     let err = TelemetryError::InvalidSnapshot;
     let obj = value.as_object().ok_or(err("root must be object"))?;
-    let keys = [
-        "captured_unix_s",
-        "handshake_age_s",
-        "handshake_state",
-        "healthy",
-        "process_fd_count",
-        "process_rss_kib",
-        "schema_version",
-    ];
-    if obj.len() != keys.len() || !keys.iter().all(|k| obj.contains_key(*k)) {
+    let template = snapshot_with_process(
+        HandshakeStatus::Missing,
+        UNIX_EPOCH,
+        ProcessMetrics::default(),
+    );
+    if obj.len() != template.as_object().unwrap().len()
+        || !obj.keys().all(|k| template.get(k).is_some())
+    {
         return Err(err("unexpected snapshot keys"));
     }
     if obj["schema_version"].as_u64() != Some(SCHEMA_VERSION) {
@@ -367,19 +615,75 @@ pub fn validate_snapshot(value: &Value) -> Result<(), TelemetryError> {
     }
     let st = obj["handshake_state"].as_str().ok_or(err("state"))?;
     let healthy = obj["healthy"].as_bool().ok_or(err("healthy"))?;
+    let fresh = obj["handshake_fresh"]
+        .as_bool()
+        .ok_or(err("handshake_fresh"))?;
+    let plane = obj["data_plane_healthy"]
+        .as_bool()
+        .ok_or(err("data_plane_healthy"))?;
     let age = match &obj["handshake_age_s"] {
         Value::Null => None,
         v => Some(v.as_u64().ok_or(err("age"))?),
     };
-    let nums_ok = ["captured_unix_s", "process_rss_kib", "process_fd_count"]
-        .iter()
-        .all(|k| obj[*k].is_null() || obj[*k].as_u64().is_some());
+    let nums_ok = [
+        "captured_unix_s",
+        "active_outage_started_unix_s",
+        "process_rss_kib",
+        "process_fd_count",
+        "wg_rx_bytes",
+        "wg_tx_bytes",
+        "generation",
+        "cumulative_rx_bytes",
+        "cumulative_tx_bytes",
+        "last_rx_bytes",
+        "last_tx_bytes",
+    ]
+    .iter()
+    .all(|k| obj[*k].is_null() || obj[*k].as_u64().is_some());
+    let pf_ok = [
+        "pf_enabled",
+        "pf_lease_valid",
+        "port_file_present",
+        "daemon_port_match",
+    ]
+    .iter()
+    .all(|k| obj[*k].is_null() || obj[*k].is_boolean());
     let state_ok = match st {
-        "fresh" => healthy && age.is_some_and(|a| a <= MAX_HANDSHAKE_AGE.as_secs()),
-        "stale" => !healthy && age.is_some_and(|a| a > MAX_HANDSHAKE_AGE.as_secs()),
-        "never" | "missing" | "clock_skew" => !healthy && age.is_none(),
+        "fresh" => fresh && age.is_some_and(|a| a <= MAX_HANDSHAKE_AGE.as_secs()),
+        "stale" => !fresh && age.is_some_and(|a| a > MAX_HANDSHAKE_AGE.as_secs()),
+        "never" | "missing" | "clock_skew" => !fresh && age.is_none(),
         _ => false,
     };
+    let summary: TransitionSummary =
+        serde_json::from_value(obj["transitions"].clone()).map_err(|_| err("transitions"))?;
+    let pf_ok = pf_ok
+        && (obj["pf_enabled"] != false
+            || ["pf_lease_valid", "port_file_present", "daemon_port_match"]
+                .iter()
+                .all(|k| obj[*k].is_null()));
+    let counters = [
+        "generation",
+        "last_rx_bytes",
+        "last_tx_bytes",
+        "cumulative_rx_bytes",
+        "cumulative_tx_bytes",
+    ];
+    let counters_ok = counters.iter().all(|k| obj[*k].is_null())
+        || (counters.iter().all(|k| obj[*k].as_u64().is_some())
+            && obj["generation"].as_u64() > Some(0)
+            && obj["cumulative_rx_bytes"].as_u64() >= obj["last_rx_bytes"].as_u64()
+            && obj["cumulative_tx_bytes"].as_u64() >= obj["last_tx_bytes"].as_u64());
+    let state_ok = state_ok
+        && healthy == (fresh && plane)
+        && pf_ok
+        && counters_ok
+        && obj["wg_rx_bytes"].is_null() == obj["wg_tx_bytes"].is_null()
+        && obj["active_outage_started_unix_s"]
+            .as_u64()
+            .is_none_or(|v| obj["captured_unix_s"].as_u64().is_some_and(|now| v <= now))
+        && obj["revision"].as_str().is_some_and(valid_revision)
+        && summary.longest_outage_secs <= summary.unhealthy_secs_total
+        && summary.unhealthy_secs_total <= WINDOW_S;
     (nums_ok && state_ok)
         .then_some(())
         .ok_or(err("inconsistent snapshot fields"))
@@ -502,6 +806,10 @@ mod tests {
                 missing_interface: 1,
                 exhausted_retries: 1,
                 pf_rollback_failures: 1,
+                reestablish_attempts: 2,
+                reestablish_failures: 1,
+                pf_transient_failures: 0,
+                pf_closed_failures: 0,
                 partial_log_coverage: false,
             }
         );
@@ -582,5 +890,99 @@ Inter-|   Receive                                                |  Transmit
         let s = t.finish(1310);
         assert_eq!(s.exhausted_retries, 2);
         assert!(s.open_outage);
+    }
+
+    #[test]
+    fn restart_closes_an_orphaned_outage_at_startup() {
+        let mut tracker = TransitionTracker::new(1000);
+        tracker.record(1100, TelemetryEvent::Reestablish);
+        assert!(tracker.finish(1150).open_outage);
+        tracker.record(1200, TelemetryEvent::Startup);
+        tracker.record(
+            1300,
+            TelemetryEvent::Handshake(HandshakeStatus::At(ts(1300))),
+        );
+
+        let summary = tracker.finish(2000);
+        assert!(!summary.open_outage);
+        assert_eq!(summary.unhealthy_secs_total, 100);
+        assert_eq!(summary.longest_outage_secs, 100);
+        assert_eq!(summary.fresh_recoveries, 0);
+    }
+
+    #[test]
+    fn outage_json_reconciles_individual_events_and_backfills_rotation() {
+        let data = r#"vpn-sidecar: outage_transition {"started_unix_s":1000,"duration_s":70,"detection_delay_s":30,"trigger":"rx_stall","outcome":"recovered","reestablishes":2,"reestablish_failures":1,"pf_failures":3,"pf_transient_failures":2,"pf_closed_failures":1}"#;
+        for retained in [false, true] {
+            let mut tracker = TransitionTracker::new(990);
+            if retained {
+                for (ts, line) in [
+                    (
+                        1030,
+                        "wg0 RX stalled while TX active, re-establishing tunnel",
+                    ),
+                    (1031, "re-establish failed"),
+                    (1032, "PIA port forwarding transient failure"),
+                    (1045, "PIA port forwarding failed (closed)"),
+                    (1060, "handshake stale, re-establishing tunnel"),
+                    (1070, "handshake fresh, tunnel recovered"),
+                ] {
+                    tracker.record(ts, parse_log_event(line).unwrap());
+                }
+            }
+            for _ in 0..2 {
+                tracker.record(1070, parse_log_event(data).unwrap());
+            }
+            let summary = tracker.finish(1080);
+            assert_eq!(summary.stale_episodes, 1);
+            assert_eq!(summary.fresh_recoveries, 1);
+            assert_eq!(summary.unhealthy_secs_total, 70);
+            assert_eq!(summary.longest_outage_secs, 70);
+            assert_eq!(summary.reestablish_attempts, 2);
+            assert_eq!(summary.reestablish_failures, 1);
+            assert_eq!(summary.pf_transient_failures, 2);
+            assert_eq!(summary.pf_closed_failures, 1);
+            assert!(!summary.open_outage);
+        }
+    }
+
+    #[test]
+    fn overlapping_backdated_outages_count_window_seconds_once() {
+        let mut tracker = TransitionTracker::new(1040);
+        for (end, start) in [(1070, 1000), (1080, 1030)] {
+            let line = format!(
+                "outage_transition {}",
+                json!({
+                    "started_unix_s": start, "duration_s": end - start,
+                    "trigger": "stale_handshake", "outcome": "recovered",
+                })
+            );
+            tracker.record(end, parse_log_event(&line).unwrap());
+        }
+        tracker.mark_open(1050);
+        let summary = tracker.finish(1090);
+        assert_eq!(summary.unhealthy_secs_total, 50);
+        assert_eq!(summary.longest_outage_secs, 50);
+        assert!(summary.open_outage);
+    }
+
+    #[test]
+    fn fresh_handshake_can_be_unhealthy_with_independent_pf_checks() {
+        let mut snap = snapshot_with_health(
+            HandshakeStatus::At(ts(1000)),
+            ts(1010),
+            ProcessMetrics::default(),
+            false,
+        );
+        assert_eq!(snap["handshake_fresh"], true);
+        assert_eq!(snap["data_plane_healthy"], false);
+        assert_eq!(snap["healthy"], false);
+        snap["pf_enabled"] = true.into();
+        snap["pf_lease_valid"] = true.into();
+        snap["port_file_present"] = false.into();
+        snap["daemon_port_match"] = false.into();
+        assert!(validate_snapshot(&snap).is_ok());
+        snap["healthy"] = true.into();
+        assert!(validate_snapshot(&snap).is_err());
     }
 }

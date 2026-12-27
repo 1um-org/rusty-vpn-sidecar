@@ -1,53 +1,122 @@
 # Daily VPN diagnostics
 
-Tower runs `/bin/bash /boot/config/custom/rusty-vpn-telemetry.sh` at 23:00
-local time via `/boot/config/plugins/dynamix/rusty-vpn-telemetry.cron`.
-The installed copy comes from [collect-telemetry.sh](collect-telemetry.sh).
-This runs on the host, so it works with older sidecar images too. Run the
-same command manually to refresh today's file. Output is validated against the
-schema and allowlist before an atomic `0600` rename replaces today's JSON; any
-failed or malformed collection leaves the last good snapshot untouched.
-Failures go to syslog under `rusty-vpn-telemetry`.
+Tower runs the [host collector](collect-telemetry.sh) at 23:00 local time through
+the Unraid cron fragment rusty-vpn-telemetry.cron. Run the installed script
+manually to refresh today's snapshot in /mnt/user/appdata/rusty-vpn-telemetry.
+The collector atomically replaces validated snapshots with mode 0600. A failed
+collection leaves the previous file in place.
 
-Files are local to `/mnt/user/appdata/rusty-vpn-telemetry/YYYY-MM-DD.json`
-(mode `0600`). There is no automatic deletion or external upload. Avoid
-exposing appdata as a public share. To disable collection, remove just the
-cron fragment and run `update_cron`. No container change is needed.
+## Schema 3
 
-- **Capture-time observations** (`schema_version: 2`): `status`, `health`,
-  `uptime_s`, `docker_restart_count`, `handshake_state`, `handshake_age_s`,
-  `healthy`, `wg_rx_bytes`, `wg_tx_bytes`, `pf_enabled`, `port_file_present`,
-  `transmission_same_netns`, `process_rss_kib` (from `/proc/<pid>/status`
-  `VmRSS`), and `process_fd_count` (from `/proc/<pid>/fd`). A `null` reading
-  means unavailable or not applicable (for example, `port_file_present` is
-  `null` when `pf_enabled` is `false`, and WireGuard readings are `null` if
-  `nsenter` or `wg` is absent). Handshake freshness matches `src/health.rs`:
-  fresh `<= 180s` (including future skew `<= 5s`), stale `>= 181s`, future skew
-  `> 5s` reported as `clock_skew` (`healthy: false`). Byte counts reset with
-  the WireGuard interface.
-- **State-transition metrics** (`transitions`, covering the previous 86,400 s):
-  - `stale_episodes`: transitions into a stale/skewed outage (normal startup
-    `"delete stale wg0"` is ignored, and repeated re-establish logs within one
-    outage do not double-count).
-  - `fresh_recoveries`: outages closed by a fresh handshake (`<= 180s`, not
-    future-skewed `> 5s`); reapply or `wg0` recreate alone never closes an
-    outage.
-  - `unhealthy_secs_total` and `longest_outage_secs`: total and longest
-    unhealthy seconds within the window, including any still-open outage up to
-    capture time (`open_outage: true`).
-  - `handshake_read_errors`, `missing_interface`, `exhausted_retries` (includes
-    consecutive re-establish exhaustion, flap-loop give-up, and zombie
-    data-plane give-up), and `pf_rollback_failures`: each fatal exit is counted
-    once even when both the watchdog and top-level error handler log it.
-  - `partial_log_coverage`: `true` when container creation, log rotation, empty
-    logs, or unparseable timestamps shorten retained log coverage inside the
-    window.
-- **Redaction and allowlist**: the collector only persists aggregate allowlisted
-  measurements and normal sidecar logs redact VPN endpoint IPs/hostnames and
-  forwarded port numbers. No keys, IP addresses, hostnames, port values, peer
-  identities, credentials, or raw log messages are stored.
-- Builds with native telemetry also support
-  `docker exec rusty-vpn-sidecar vpn-sidecar telemetry`. This reads `wg0` and
-  `/proc/self` RSS/FD counts and prints one JSON object. Check the `healthy`
-  field for tunnel state. A nonzero exit means the measurement failed. No HTTP
-  listener is involved.
+- handshake_fresh is true for ages up to 180 seconds and future skew up to
+  five seconds. handshake_state also distinguishes stale, never, missing,
+  and clock_skew. healthy requires both handshake_fresh and data_plane_healthy,
+  matching the health check. The data plane can degrade after consecutive
+  PF transport errors or when outbound traffic continues for at least
+  30 seconds and at least 4 KiB is transmitted without RX progress.
+- pf_enabled, pf_lease_valid, and port_file_present are independent PF
+  observations. daemon_port_match compares the published port file with the
+  sidecar supervisor's active PF port. Unavailable lease or port comparisons
+  are null.
+- wg_rx_bytes and wg_tx_bytes are raw byte counters. generation increases
+  when recreation is observed or either counter drops. last_rx_bytes and
+  last_tx_bytes are the latest samples. cumulative_rx_bytes and
+  cumulative_tx_bytes add byte deltas across generations.
+- transitions covers the previous 86,400 seconds by default. It includes
+  stale episodes, recovered and open outages, unhealthy seconds, the longest
+  outage, handshake read errors, missing-interface observations, exhausted
+  retries, and PF rollback failures. It separately counts re-establish
+  attempts, re-establish failures, transient PF failures, and closed PF
+  failures. Structured transitions fill log gaps and reconcile with ordinary
+  lines. Older structured records may lack a PF breakdown. Backdated outages
+  are clipped to the capture window and overlapping seconds count once.
+  partial_log_coverage remains true when neither logs nor the journal cover
+  the requested window.
+- Structured events include detection_delay_s, last_rx_age_s, a redacted
+  server ID, and wan_reachable. Recent RX or a new handshake confirms
+  reachability. An unusable next-hop neighbour indicates failure when there
+  is no recent traffic evidence. A usable cached neighbour alone leaves
+  reachability unknown. Events and snapshots omit raw addresses, hostnames,
+  and forwarded ports.
+
+Run docker exec rusty-vpn-sidecar vpn-sidecar telemetry for the supervisor's
+RSS and FD count, recent watchdog state, and build revision. The supervisor
+uses /var/lib/vpn-sidecar for telemetry.sock, supervisor.pid, and the health
+marker, all mode 0600. When that directory is unwritable, it uses the parent
+of PIA_PORT_FILE, which defaults to /run/vpn. VPN_TELEMETRY_RUNTIME_DIR
+overrides both locations. If the socket is unavailable or its snapshot is
+more than 30 seconds old, the CLI finds the supervisor through /proc and
+combines its process metrics with wg0 counters and persisted history. The
+fallback exits nonzero if it cannot find the supervisor or wg0.
+
+The supervisor stores telemetry-events.jsonl and wg-counters.json beside
+PIA_PORT_FILE (by default under /run/vpn). The files are mode 0600. The
+journal retains one rotated .1 backup with a 64 KiB limit per file.
+Set VPN_TELEMETRY_DIR to use a different state directory. When the preferred
+directory is absent or unwritable, the supervisor uses its runtime directory.
+History across container recreates requires a volume mounted at the selected
+state directory. The Unraid collector reads through the running container's
+/proc/<pid>/root by default. Set TELEMETRY_STATE_DIR to read the same state
+from a host path, including when the container is stopped.
+
+## Mock collector test
+
+Run from the worktree root to exercise log rotation, deduplication, counter
+resets, degraded data-plane health, and a restart during an outage.
+
+```bash
+set -euo pipefail
+fixture=$(python3 ../ai-docs/bin/tmpdir.py new telemetry-collector-test)
+trap 'python3 ../ai-docs/bin/tmpdir.py rm "$fixture"' EXIT
+mkdir -p "$fixture/bin" "$fixture/proc/42/"{net,ns,fd,root/run/vpn} "$fixture/proc/self/ns"
+ln -s net42 "$fixture/proc/42/ns/net"
+ln -s net0 "$fixture/proc/self/ns/net"
+printf 'VmRSS:\t2048 kB\n' > "$fixture/proc/42/status"
+printf '  wg0: 5 0 0 0 0 0 0 0 9 0 0 0 0 0 0 0\n' > "$fixture/proc/42/net/dev"
+state="$fixture/proc/42/root/run/vpn"
+printf '%s\n' '{"generation":2,"last_rx_bytes":30,"last_tx_bytes":50,"cumulative_rx_bytes":100,"cumulative_tx_bytes":150}' > "$state/wg-counters.json"
+event='outage_transition {"started_unix_s":1100,"duration_s":80,"detection_delay_s":30,"trigger":"rx_stall","outcome":"recovered","reestablishes":2,"reestablish_failures":1,"pf_transient_failures":1,"pf_closed_failures":1}'
+jq -cn --arg event "$event" '{ts:900,event:"coverage"}, {ts:1130,event:"re-establishing tunnel"}, {ts:1180,event:$event}' > "$state/telemetry-events.jsonl.1"
+printf '1970-01-01T00:19:20Z vpn-sidecar: wg0 RX stalled while TX active, re-establishing tunnel\n1970-01-01T00:19:40Z vpn-sidecar: handshake fresh, tunnel recovered\n1970-01-01T00:19:40Z vpn-sidecar: %s\n' "$event" > "$fixture/logs"
+printf '#!/bin/bash\nexit 0\n' > "$fixture/bin/flock"
+cp "$fixture/bin/flock" "$fixture/bin/mountpoint"
+printf '#!/bin/bash\nshift\nexec "$@"\n' > "$fixture/bin/timeout"
+printf '#!/bin/bash\nprintf "redacted-key 1270\\n"\n' > "$fixture/bin/nsenter"
+cp "$fixture/bin/flock" "$fixture/bin/wg"
+printf '%s\n' '{"schema_version":3,"handshake_fresh":true,"data_plane_healthy":false,"pf_enabled":true,"pf_lease_valid":true,"port_file_present":true,"daemon_port_match":false,"active_outage_started_unix_s":1260,"revision":"unknown"}' > "$fixture/live.json"
+cat > "$fixture/bin/docker" <<'MOCK'
+#!/bin/bash
+case "$1:$2" in
+  logs:*) cat "$FIXTURE/logs" ;;
+  exec:*) cat "$FIXTURE/live.json" ;;
+  inspect:-f)
+    case "$3" in
+      *State.Status*) printf '42 running unhealthy 1 1970-01-01T00:18:20Z 1970-01-01T00:18:20Z unknown\n' ;;
+      *Config.Env*) printf 'VPN_MODE=pia\n' ;;
+      *) [[ "$4" != rusty-transmission ]] && printf '42\n' ;;
+    esac ;;
+esac
+MOCK
+chmod +x "$fixture/bin/"*
+collect() {
+  FIXTURE="$fixture" TELEMETRY_PATH="$fixture/bin:$PATH" TELEMETRY_PROC="$fixture/proc" \
+    TELEMETRY_ROOT="$fixture/$1" TELEMETRY_MOUNT="$fixture" TELEMETRY_APPDATA="$fixture" \
+    TELEMETRY_LOCK="$fixture/lock" TELEMETRY_NOW=1280 TELEMETRY_WINDOW_S=280 TELEMETRY_DAY=1970-01-01 \
+    bash unraid/collect-telemetry.sh
+}
+collect output
+jq -e '.schema_version == 3 and .handshake_fresh and (.healthy|not) and .pf_lease_valid
+  and .port_file_present and (.daemon_port_match|not) and .process_rss_kib == 2048
+  and .generation == 3 and .cumulative_rx_bytes == 105 and .cumulative_tx_bytes == 159
+  and (.transitions | (.partial_log_coverage|not) and .stale_episodes == 1 and .fresh_recoveries == 1
+    and .open_outage and .reestablish_attempts == 2 and .reestablish_failures == 1
+    and .pf_transient_failures == 1 and .pf_closed_failures == 1
+    and .unhealthy_secs_total == 100 and .longest_outage_secs == 80)' "$fixture/output/1970-01-01.json"
+printf '1970-01-01T00:20:00Z vpn-sidecar: handshake stale, re-establishing tunnel\n1970-01-01T00:20:30Z vpn-sidecar: startup complete\n' >> "$fixture/logs"
+jq '.data_plane_healthy = true | .active_outage_started_unix_s = null' "$fixture/live.json" > "$fixture/restarted.json"
+mv "$fixture/restarted.json" "$fixture/live.json"
+collect restart-output
+jq -e '.healthy and (.transitions | (.open_outage|not) and .stale_episodes == 2
+  and .fresh_recoveries == 1 and .unhealthy_secs_total == 110 and .longest_outage_secs == 80)' \
+  "$fixture/restart-output/1970-01-01.json"
+```

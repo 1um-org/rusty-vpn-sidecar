@@ -83,7 +83,12 @@ mod tests {
             path_beside(Path::new("/run/vpn/forwarded_port")),
             Some(PathBuf::from("/run/vpn/netns"))
         );
+        assert_eq!(
+            path_beside(Path::new("/forwarded_port")),
+            Some(PathBuf::from("/netns"))
+        );
         assert_eq!(path_beside(Path::new("forwarded_port")), None);
+        assert_eq!(path_beside(Path::new("")), None);
     }
 
     #[test]
@@ -117,6 +122,9 @@ mod tests {
         let dest = dir.join(FILE_NAME);
         assert!(write(&dest, "").is_err());
         assert!(write(&dest, "net:[1]\nx").is_err());
+        assert!(write(&dest, "net:[1]\rx").is_err());
+        assert!(write(&dest, "net:[1]\0x").is_err());
+        assert!(write(&dest, "net:[1]\tx").is_err());
         assert!(write(&dest, &"x".repeat(MAX_ID_LEN + 1)).is_err());
         let target = dir.join("target");
         std::fs::write(&target, "untouched\n").unwrap();
@@ -124,7 +132,15 @@ mod tests {
         assert!(write(&dest, "net:[1]").is_err());
         assert!(remove(&dest).is_err());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched\n");
+
+        let subdir = temp_dir("reject-dir");
+        let dest_dir = subdir.join(FILE_NAME);
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        assert!(write(&dest_dir, "net:[1]").is_err());
+        assert!(remove(&dest_dir).is_err());
+        assert!(dest_dir.is_dir());
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&subdir);
     }
 
     #[cfg(target_os = "linux")]

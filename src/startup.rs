@@ -548,6 +548,7 @@ pub struct LinuxSteps {
     next_hop: Option<std::net::Ipv4Addr>,
     pf_config: Option<crate::pia::pf::PfConfig>,
     port_file: Option<std::path::PathBuf>,
+    server_id: crate::run::ServerId,
 }
 
 #[cfg(target_os = "linux")]
@@ -562,6 +563,7 @@ impl LinuxSteps {
             next_hop: None,
             pf_config: None,
             port_file: None,
+            server_id: crate::run::ServerId::static_mode(),
         }
     }
 
@@ -591,6 +593,10 @@ impl LinuxSteps {
     /// Path to `PIA_PORT_FILE` if PIA port forwarding was enabled during `startup`.
     pub fn port_file(&self) -> Option<&Path> {
         self.port_file.as_deref()
+    }
+
+    pub fn server_id(&self) -> crate::run::ServerId {
+        self.server_id.clone()
     }
 
     async fn drop_all(&mut self) -> Result<(), String> {
@@ -722,6 +728,7 @@ impl LinuxSteps {
         cfg: &WgConfig,
         env: &SidecarEnv,
     ) -> Result<(), String> {
+        self.server_id = crate::run::ServerId::pia(&servers.server_cn);
         if !pia.pf_enabled {
             self.pf_config = None;
             self.port_file = None;

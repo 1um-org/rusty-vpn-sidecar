@@ -1,7 +1,7 @@
 //! Tunnel health: fresh when the last WireGuard handshake is recent enough
 //! and the in-tunnel data plane is not marked degraded.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 /// Maximum age of the last handshake before the tunnel counts as unhealthy.
@@ -15,30 +15,57 @@ pub const MAX_CLOCK_SKEW: Duration = Duration::from_secs(5);
 pub const DATA_PLANE_DEGRADED_PATH: &str = "/var/lib/vpn-sidecar/data-plane-degraded";
 
 /// Best-effort marker update for in-tunnel data-plane degradation.
-/// Ignored on read-only root filesystems (e.g. static `--read-only` mode).
 pub fn set_data_plane_degraded(degraded: bool) {
-    set_data_plane_degraded_at(Path::new(DATA_PLANE_DEGRADED_PATH), degraded);
+    update_markers(marker_paths(), degraded);
 }
 
-pub(crate) fn set_data_plane_degraded_at(path: &Path, degraded: bool) {
-    if degraded {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+fn update_markers(paths: impl IntoIterator<Item = PathBuf>, degraded: bool) {
+    for path in paths {
+        if degraded {
+            if write_marker(&path) {
+                break;
+            }
+        } else {
+            let _ = crate::runfile::remove_regular(&path, "data-plane health marker");
         }
-        let _ = crate::runfile::write_atomic(path, b"1\n", "data-plane health marker");
-    } else {
-        let _ = crate::runfile::remove_regular(path, "data-plane health marker");
     }
+}
+
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn write_marker(path: &Path) -> bool {
+    path.parent()
+        .is_some_and(|p| std::fs::create_dir_all(p).is_ok())
+        && crate::telemetry_persist::atomic_private(path, b"1\n").is_ok()
+}
+
+#[cfg(not(any(target_os = "linux", all(unix, test))))]
+fn write_marker(path: &Path) -> bool {
+    crate::runfile::write_atomic(path, b"1\n", "data-plane health marker").is_ok()
 }
 
 /// True when the daemon has marked the in-tunnel data plane as degraded.
 #[must_use]
 pub fn is_data_plane_degraded() -> bool {
-    is_data_plane_degraded_at(Path::new(DATA_PLANE_DEGRADED_PATH))
+    any_marker(marker_paths())
 }
 
-pub(crate) fn is_data_plane_degraded_at(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn marker_paths() -> impl Iterator<Item = PathBuf> {
+    crate::telemetry_persist::runtime_dirs().map(|dir| dir.join("data-plane-degraded"))
+}
+
+#[cfg(not(any(target_os = "linux", all(unix, test))))]
+fn marker_paths() -> impl Iterator<Item = PathBuf> {
+    std::iter::once(std::env::var_os("VPN_TELEMETRY_RUNTIME_DIR").map_or_else(
+        || DATA_PLANE_DEGRADED_PATH.into(),
+        |dir| Path::new(&dir).join("data-plane-degraded"),
+    ))
+}
+
+fn any_marker(paths: impl IntoIterator<Item = PathBuf>) -> bool {
+    paths
+        .into_iter()
+        .any(|path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()))
 }
 
 /// True when `last` is present and no older than `max` relative to `now`.
@@ -69,7 +96,7 @@ pub async fn check() -> Result<(), String> {
             let now = SystemTime::now();
             if is_fresh(Some(t), now, MAX_HANDSHAKE_AGE) {
                 if is_data_plane_degraded() {
-                    Err("tunnel data plane degraded (PIA gateway unreachable)".to_string())
+                    Err("tunnel data plane degraded".to_string())
                 } else {
                     Ok(())
                 }
@@ -154,11 +181,38 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("vpn-sidecar-health-test-{}", std::process::id()));
         let marker = dir.join("sub").join("data-plane-degraded");
-        assert!(!is_data_plane_degraded_at(&marker));
-        set_data_plane_degraded_at(&marker, true);
-        assert!(is_data_plane_degraded_at(&marker));
-        set_data_plane_degraded_at(&marker, false);
-        assert!(!is_data_plane_degraded_at(&marker));
+        let paths = || [marker.clone()];
+        assert!(!any_marker(paths()));
+        update_markers(paths(), true);
+        assert!(any_marker(paths()));
+        update_markers(paths(), false);
+        assert!(!any_marker(paths()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn falls_back_to_private_marker_when_preferred_directory_is_unusable() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "vpn-sidecar-health-fallback-{}",
+            std::process::id()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let blocked = dir.join("blocked");
+        fs::write(&blocked, b"not a directory").unwrap();
+        let fallback = dir.join("run").join("data-plane-degraded");
+        let paths = || [blocked.join("data-plane-degraded"), fallback.clone()];
+        update_markers(paths(), true);
+        assert!(any_marker(paths()));
+        assert_eq!(
+            fs::metadata(&fallback).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        update_markers(paths(), false);
+        assert!(!any_marker(paths()));
+        fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -46,15 +46,11 @@ async fn main() -> std::process::ExitCode {
     match args.as_slice() {
         [] => {}
         [arg] if arg == "telemetry" => {
-            let tunnel = vpn_sidecar::tunnel::KernelTunnel::new("wg0");
-            let Ok(status) = tunnel.handshake_status().await else {
-                eprintln!("vpn-sidecar: unable to read WireGuard telemetry");
+            let Some(snapshot) = vpn_sidecar::telemetry_persist::snapshot().await else {
+                eprintln!("vpn-sidecar: supervisor or WireGuard telemetry unavailable");
                 return ExitCode::FAILURE;
             };
-            println!(
-                "{}",
-                vpn_sidecar::telemetry::snapshot(status, std::time::SystemTime::now())
-            );
+            println!("{snapshot}");
             return ExitCode::SUCCESS;
         }
         [arg] if arg == "health" => {
@@ -115,7 +111,16 @@ async fn main() -> std::process::ExitCode {
             .outer_iface()
             .ok_or_else(|| "no outer interface recorded".to_string())?
             .to_string();
-        run::run(&cfg, next_hop, &outer_iface, pf_cfg, give_up, &mut log).await
+        run::run_with_server(
+            &cfg,
+            next_hop,
+            &outer_iface,
+            pf_cfg,
+            give_up,
+            steps.server_id(),
+            &mut log,
+        )
+        .await
     };
 
     let outcome = tokio::select! {

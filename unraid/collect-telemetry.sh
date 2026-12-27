@@ -12,6 +12,7 @@ proc_root="${TELEMETRY_PROC:-/proc}"
 name="${TELEMETRY_CONTAINER:-rusty-vpn-sidecar}"
 companion="${TELEMETRY_COMPANION:-rusty-transmission}"
 window_s="${TELEMETRY_WINDOW_S:-86400}"
+SCHEMA_VERSION=3
 
 for tool in docker jq awk flock mountpoint timeout readlink mktemp chmod mv; do
     command -v "$tool" >/dev/null 2>&1 || { printf 'rusty-vpn-telemetry: missing required tool: %s\n' "$tool" >&2; exit 1; }
@@ -59,6 +60,9 @@ created_s=$(parse_rfc3339 "$created")
 
 pf_enabled=null
 port_file=/run/vpn/forwarded_port
+configured_state_dir=""
+runtime_dir=/var/lib/vpn-sidecar
+runtime_dir_set=0
 if env_lines=$(inspect '{{range .Config.Env}}{{println .}}{{end}}' "$name" 2>/dev/null); then
     has_pia=0; vpn_mode=""; pf_flag=""
     while IFS= read -r kv; do
@@ -66,6 +70,8 @@ if env_lines=$(inspect '{{range .Config.Env}}{{println .}}{{end}}' "$name" 2>/de
             VPN_MODE=*) vpn_mode=${kv#VPN_MODE=} ;;
             PIA_PF_ENABLED=*) pf_flag=${kv#PIA_PF_ENABLED=}; has_pia=1 ;;
             PIA_PORT_FILE=*) pf_path=${kv#PIA_PORT_FILE=}; [[ $pf_path == /* && $pf_path != *..* ]] && port_file=$pf_path; has_pia=1 ;;
+            VPN_TELEMETRY_DIR=*) configured_state_dir=${kv#VPN_TELEMETRY_DIR=} ;;
+            VPN_TELEMETRY_RUNTIME_DIR=*) runtime_dir=${kv#VPN_TELEMETRY_RUNTIME_DIR=}; runtime_dir_set=1 ;;
             PIA_*=*) has_pia=1 ;;
         esac
     done <<< "$env_lines"
@@ -84,7 +90,10 @@ if command -v nsenter >/dev/null 2>&1 && command -v wg >/dev/null 2>&1; then
     have_wg_tools=1
 fi
 
-uptime=null hs_state=null hs_age=null healthy=null rx=null tx=null
+uptime=null hs_state=null hs_age=null healthy=false rx=null tx=null
+handshake_fresh=false data_plane_healthy=true pf_lease_valid=null daemon_port_match=null
+state_dir="${TELEMETRY_STATE_DIR:-}"
+active_start=null
 shared=null port=null rss_kib=null fd_count=null
 hs_latest=0 live_state_raw="" live_read_err=0
 
@@ -153,13 +162,136 @@ if [[ $status == running && $pid -gt 0 ]]; then
         shared=false
         if [[ $(readlink "$proc_root/$other/ns/net" 2>/dev/null || true) == "$ns" ]]; then shared=true; fi
     fi
+    container_root="$proc_root/$pid/root"
+    if [[ $runtime_dir != /* || $runtime_dir == *..* ]]; then
+        runtime_dir=/var/lib/vpn-sidecar
+        runtime_dir_set=0
+    fi
+    for marker_dir in "$runtime_dir" $([[ $runtime_dir_set -eq 0 && -n ${port_file%/*} ]] && printf '%s\n' "${port_file%/*}"); do
+        marker="$container_root$marker_dir/data-plane-degraded"
+        if [[ -f $marker && ! -L $marker ]]; then
+            data_plane_healthy=false
+            break
+        fi
+    done
+    if [[ -z $state_dir ]]; then
+        if [[ $configured_state_dir != /* || $configured_state_dir == *..* ]]; then
+            configured_state_dir=${port_file%/*}
+        fi
+        state_dir="$container_root$configured_state_dir"
+        fallback="$container_root$runtime_dir"
+        if [[ "$fallback/telemetry-events.jsonl" -nt "$state_dir/telemetry-events.jsonl" ||
+              ( ! -f "$state_dir/telemetry-events.jsonl" && ! -f "$state_dir/wg-counters.json" ) ]]; then
+            state_dir="$container_root$runtime_dir"
+        fi
+    fi
+    if native=$(timeout 10 docker exec "$name" vpn-sidecar telemetry 2>/dev/null) &&
+        live=$(jq -er --argjson schema "$SCHEMA_VERSION" '
+            def b: . == null or type == "boolean";
+            select(.schema_version == $schema and (.handshake_fresh | type == "boolean")
+                and (.data_plane_healthy | type == "boolean")
+                and (.pf_enabled | b) and (.pf_lease_valid | b)
+                and (.port_file_present | b) and (.daemon_port_match | b)
+                and (.active_outage_started_unix_s | . == null or (type == "number" and . >= 0 and floor == .))
+                and (.revision | type == "string" and (. == "unknown" or test("^[a-f0-9]{40}$"))))
+            | [.data_plane_healthy,.pf_enabled,.pf_lease_valid,.port_file_present,
+                .daemon_port_match,.active_outage_started_unix_s,.revision] | map(tostring) | join(" ")
+        ' <<< "$native" 2>/dev/null); then
+        read -r data_plane_healthy native_pf pf_lease_valid native_port daemon_port_match active_start native_rev <<< "$live"
+        if [[ $pf_enabled == null || $native_pf != null ]]; then pf_enabled=$native_pf; fi
+        if [[ $port == null || $native_port != null ]]; then port=$native_port; fi
+        if [[ $rev == unknown ]]; then rev=$native_rev; fi
+        if [[ $active_start != null && $active_start -gt $now ]]; then active_start=$now; fi
+        if [[ $hs_state == null ]] && wireguard=$(jq -er '
+            def age: type == "number" and . >= 0 and floor == .;
+            select(
+                (.handshake_fresh and .handshake_state == "fresh" and (.handshake_age_s | age and . <= 180))
+                or ((.handshake_fresh|not) and .handshake_state == "stale" and (.handshake_age_s | age and . > 180))
+                or ((.handshake_fresh|not) and (.handshake_state | IN("never","missing","clock_skew")) and .handshake_age_s == null)
+            )
+            | [.handshake_state,.handshake_age_s] | map(tostring) | join(" ")
+        ' <<< "$native"); then
+            read -r live_state_raw hs_age <<< "$wireguard"
+            hs_state="\"$live_state_raw\""
+            live_read_err=0
+            if [[ $hs_age != null && $hs_age -le $now ]]; then hs_latest=$((now - hs_age)); fi
+        fi
+    fi
     [[ $(inspect '{{.State.Pid}}' "$name") == "$pid" ]] || exit 1
 fi
 
+if [[ $hs_state == '"fresh"' ]]; then handshake_fresh=true; fi
+healthy=false
+if [[ $handshake_fresh == true && $data_plane_healthy == true ]]; then healthy=true; fi
+
+read_safe_state() {
+    local file=$1
+    [[ -f $file && ! -L $file ]] || return 0
+    # Bound consumption even if a writer appends while the file is read.
+    head -c 65536 "$file"
+}
+
+counter_state='{}'
+if [[ -n $state_dir ]]; then
+    counter_state=$(read_safe_state "$state_dir/wg-counters.json" |
+        jq -ce 'select(type == "object" and (keys | sort) ==
+            ["cumulative_rx_bytes","cumulative_tx_bytes","generation","last_rx_bytes","last_tx_bytes"]
+            and all(.[]; type == "number" and . >= 0 and floor == .))' 2>/dev/null) || counter_state='{}'
+fi
+counter_state=$(jq -cn --argjson saved "$counter_state" --argjson rx "$rx" --argjson tx "$tx" '
+    if $rx == null or $tx == null then $saved
+    elif $saved.generation == null then
+        {generation:1,cumulative_rx_bytes:$rx,cumulative_tx_bytes:$tx,last_rx_bytes:$rx,last_tx_bytes:$tx}
+    else
+        ($rx < $saved.last_rx_bytes or $tx < $saved.last_tx_bytes) as $reset
+        | {generation:($saved.generation + (if $reset then 1 else 0 end)),
+           cumulative_rx_bytes:($saved.cumulative_rx_bytes + (if $reset then $rx else $rx - $saved.last_rx_bytes end)),
+           cumulative_tx_bytes:($saved.cumulative_tx_bytes + (if $reset then $tx else $tx - $saved.last_tx_bytes end)),
+           last_rx_bytes:$rx,last_tx_bytes:$tx}
+    end')
+
 window_start=$(( now > window_s ? now - window_s : 0 ))
-transitions=$(timeout 60 docker logs --timestamps --until "$now" "$name" 2>&1 |
-    awk -v now="$now" -v wstart="$window_start" -v created="$created_s" \
-        -v live_state="$live_state_raw" -v live_latest="$hs_latest" -v live_err="$live_read_err" '
+transition_rows() {
+    if [[ -n $state_dir ]]; then
+        for journal in "$state_dir/telemetry-events.jsonl.1" "$state_dir/telemetry-events.jsonl"; do
+            read_safe_state "$journal" | sed 's/^/P /'
+        done
+    fi
+    # Read the retained window (including the prefix used to infer already open outages).
+    if ! timeout 60 docker logs --timestamps --until "$now" "$name" 2>&1 | sed 's/^/L /'; then
+        printf 'L invalid\n'
+    fi
+}
+
+transitions=$(transition_rows | jq -Rrc '
+    def nnint: type == "number" and . >= 0 and floor == .;
+    def counts: . == null or nnint;
+    def row($source; $stamp; $event):
+        if ($event | startswith("outage_transition ")) then
+            ($event | ltrimstr("outage_transition ") | try fromjson catch null) as $o
+            | if ($o | type == "object"
+                 and (.started_unix_s | nnint) and (.duration_s | nnint)
+                 and (.detection_delay_s | counts)
+                 and (.trigger | IN("stale_handshake","never_handshake","missing_wg0","rx_stall","pf_transient","pf_closed"))
+                 and (.outcome | IN("recovered","gave_up","recreate_failed","pf_rollback_failed"))
+                 and ([.reestablishes,.reestablish_failures,.pf_failures,.pf_transient_failures,.pf_closed_failures,.recreates] | all(.[]; counts)))
+              then [$source,$stamp,"S",$o.started_unix_s,$o.duration_s,($o.detection_delay_s // 0),
+                    $o.trigger,$o.outcome,($o.reestablishes // 0),($o.reestablish_failures // 0),
+                    ($o.pf_failures // 0),($o.pf_transient_failures // -1),($o.pf_closed_failures // -1),($o.recreates // 0)] | @tsv
+              else [$source,$stamp,"bad"] | @tsv end
+        else [$source,$stamp,"O",$event] | @tsv end;
+    if startswith("P ") then
+        (.[2:] | try fromjson catch null) as $r
+        | if ($r | type == "object" and (.ts | nnint) and (.event | type == "string"))
+          then row("P"; $r.ts; $r.event) else "P	-1	bad" end
+    elif startswith("L ") then
+        (.[2:] | capture("^(?<stamp>[^ ]+) *(?<event>.*)$")) as $r
+        | row("L"; $r.stamp; ($r.event | sub("^vpn-sidecar: "; "")))
+    else empty end
+' |
+    awk -F '	' -v now="$now" -v wstart="$window_start" -v created="$created_s" \
+        -v live_state="$live_state_raw" -v live_latest="$hs_latest" -v live_err="$live_read_err" \
+        -v healthy="$healthy" -v active="$active_start" '
     function parse_ts(ts,    y,mo,d,hh,mm,ss,tz,sign,oh,om,era,yoe,doy,doe,days) {
         if (ts !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9](\.[0-9]+)?(Z|[+-][0-9][0-9]:[0-9][0-9])$/) return -1
         y=substr(ts,1,4)+0; mo=substr(ts,6,2)+0; d=substr(ts,9,2)+0
@@ -175,84 +307,151 @@ transitions=$(timeout 60 docker logs --timestamps --until "$now" "$name" 2>&1 |
         days=era*146097+doe-719468
         return days*86400+hh*3600+mm*60+ss-sign*(oh*3600+om*60)
     }
-    function open_outage(ts) { if (!outage_open) { outage_open=1; outage_start=ts } }
-    function close_outage(ts, in_win,    eff, dur) {
-        if (outage_open) {
-            if (in_win) {
-                eff=(outage_start>wstart)?outage_start:wstart
-                dur=(ts>eff)?(ts-eff):0
-                unhealthy_total+=dur
-                if (dur>longest) longest=dur
-                fresh_recoveries++
+    function interval(start, stop,    i, lo, hi) {
+        lo=(start>wstart)?start:wstart
+        hi=(stop<now)?stop:now
+        if (hi<=lo) return
+        for (i in starts) {
+            if (kept[i] && starts[i]<=hi && stops[i]>=lo) {
+                if (starts[i]<lo) lo=starts[i]
+                if (stops[i]>hi) hi=stops[i]
+                kept[i]=0
             }
-            outage_open=0; outage_start=0
         }
-        in_stale=0; exh_latched=0; pf_latched=0
+        starts[++intervals]=lo; stops[intervals]=hi; kept[intervals]=1
     }
+    function open_outage(ts) {
+        if (!outage_open) { outage_open=1; outage_start=ts }
+    }
+    function close_outage(ts, in_win) {
+        if (outage_open && in_win) {
+            interval(outage_start, ts)
+            fresh_recoveries++
+        }
+        outage_open=0; in_stale=0; exh_latched=0; pf_latched=0
+    }
+    function ordinary(ts, msg,    in_win,is_top,event,i,matched) {
+        in_win=(ts>=wstart)
+        if (msg=="coverage") return
+        if (msg ~ /delete stale wg0|apply drop-all firewall|startup complete/) {
+            if (outage_open) interval(outage_start, ts)
+            outage_open=0; outage_start=0; in_stale=0; exh_latched=0; pf_latched=0
+            return
+        }
+        if (msg ~ /handshake fresh, tunnel recovered/) event="recover"
+        else if (msg ~ /re-establishing tunnel/) event="attempt"
+        else if (msg ~ /handshake stale/) event="stale"
+        else if (msg ~ /re-establish failed/) event="failure"
+        else if (msg ~ /handshake check failed/) { if (in_win) read_errors++; return }
+        else if (msg ~ /wg0 missing/) event="missing"
+        else if (msg ~ /tunnel flapping [(]|tunnel data plane dead|no WireGuard handshake after.*re-establish attempts/) event="exhausted"
+        else if (msg ~ /PIA port forwarding firewall rollback failed/) event="rollback"
+        else if (msg ~ /PIA port forwarding transient failure/) event="transient"
+        else if (msg ~ /PIA port forwarding failed [(]closed[)]/) event="closed"
+        else return
+        for (i=1; i<=n; i++) {
+            if (ts<detected[i]-1 || ts>ends[i]+(event=="rollback"||event=="exhausted")) continue
+            if (event=="exhausted" && outcome[i]!="gave_up") continue
+            if (event=="rollback" && outcome[i]!="pf_rollback_failed") continue
+            if (!matched || ends[i]<ends[matched]) matched=i
+        }
+        if (matched) {
+            if (in_win) seen[matched,event]++
+            if (event=="exhausted") exh_latched=1
+            if (event=="rollback") pf_latched=1
+            return
+        }
+        if (event=="recover") close_outage(ts, in_win)
+        if (event=="attempt" || event=="stale") {
+            if (!in_stale && in_win) stale_episodes++
+            in_stale=1; open_outage(ts)
+        }
+        if (event=="attempt" && in_win) attempts++
+        if (event=="failure" && in_win) failures++
+        if (event=="transient" && in_win) transient++
+        if (event=="closed" && in_win) closed++
+        if (event=="missing") { if (in_win) missing_iface++; open_outage(ts) }
+        is_top=(msg ~ /^error:/)
+        if (event=="exhausted") {
+            if (!is_top || !exh_latched) { if (in_win) exhausted++; open_outage(ts) }
+            exh_latched=1
+        }
+        if (event=="rollback") {
+            if ((!is_top || !pf_latched) && in_win) pf_rollback++
+            pf_latched=1
+        }
+    }
+    function max(a,b){return a>b?a:b}
     {
-        if (NF == 0) next
-        ts=parse_ts($1)
-        if (ts < 0) { bad_ts=1; next }
-        if (!have_earliest || ts < earliest) { earliest=ts; have_earliest=1 }
-        msg=$0; sub(/^[^ ]+ +/, "", msg)
-        in_win=(ts >= wstart)
-        if (index(msg, "delete stale wg0") > 0) {
-            exh_latched=0; pf_latched=0; next
-        }
-        if (index(msg, "apply drop-all firewall") > 0 || index(msg, "startup complete") > 0) {
-            exh_latched=0; pf_latched=0; next
-        }
-        if (index(msg, "handshake fresh, tunnel recovered") > 0) {
-            close_outage(ts, in_win); next
-        }
-        if (index(msg, "handshake stale") > 0) {
-            if (!in_stale) { in_stale=1; if (in_win) stale_episodes++ }
-            open_outage(ts); next
-        }
-        if (index(msg, "re-establish failed") > 0 || index(msg, "wg0 recreated") > 0) {
-            next
-        }
-        if (index(msg, "handshake check failed") > 0) {
-            if (in_win) read_errors++; next
-        }
-        if (index(msg, "wg0 missing") > 0) {
-            if (in_win) missing_iface++
-            open_outage(ts); next
-        }
-        is_top=(index(msg, "vpn-sidecar: error:") > 0 || msg ~ /^error:/)
-        if ((index(msg, "no WireGuard handshake after") > 0 && index(msg, "re-establish attempts") > 0) || index(msg, "tunnel flapping (") > 0 || index(msg, "tunnel data plane dead") > 0) {
-            if (!is_top || !exh_latched) { if (in_win) exhausted++ }
-            exh_latched=1; open_outage(ts); next
-        }
-        if (index(msg, "PIA port forwarding firewall rollback failed") > 0) {
-            if (!is_top || !pf_latched) { if (in_win) pf_rollback++ }
-            pf_latched=1; next
+        ts=($1=="P") ? $2+0 : parse_ts($2)
+        if (ts<0 || $3=="bad") { if ($1=="P") bad_p=1; else bad_l=1; next }
+        if (ts>now) next
+        if ($1=="P" && ts>persisted_latest) persisted_latest=ts
+        if ($1=="L" && (!have_earliest || ts<earliest)) { have_earliest=1; earliest=ts }
+        if ($3=="O") {
+            if ($1=="P" && $4=="coverage" && (!have_coverage || ts<coverage)) {have_coverage=1; coverage=ts}
+            if ($4 ~ /delete stale wg0|apply drop-all firewall|startup complete|handshake|re-establish|wg0 missing|tunnel flapping|PIA port forwarding/) {
+                count++; source[count]=$1; stamps[count]=ts; msg[count]=$4
+            }
+        } else {
+            delay=($6<$5)?$6:$5
+            if ($4+delay>ts) next
+            id=$4 SUBSEP $5 SUBSEP $7 SUBSEP $8 SUBSEP $9 SUBSEP $11
+            if (id in unique) next
+            unique[id]=1
+            starts_at[++n]=$4; ends[n]=ts; duration[n]=$5; detected[n]=$4+delay
+            trigger[n]=$7; outcome[n]=$8; a[n]=$9; f[n]=$10; pf[n]=$11; pt[n]=$12; pc[n]=$13; recreated[n]=$14
         }
     }
     END {
+        for (i=1; i<=count; i++) {
+            if (source[i]=="P" && have_earliest && stamps[i]>=earliest) continue
+            ordinary(stamps[i],msg[i])
+        }
+        for (i=1; i<=n; i++) {
+            if (ends[i]<wstart) continue
+            whole=(detected[i]>=wstart)
+            interval(starts_at[i], (ends[i]<starts_at[i]+duration[i])?ends[i]:starts_at[i]+duration[i])
+            if ((whole && (trigger[i]=="stale_handshake" || trigger[i]=="rx_stall")) || seen[i,"attempt"] || seen[i,"stale"]) stale_episodes++
+            if (outcome[i]=="recovered" || seen[i,"recover"]) fresh_recoveries++
+            if (outcome[i]=="gave_up") exhausted++
+            if (outcome[i]=="pf_rollback_failed") pf_rollback++
+            missing_iface+=max(whole*recreated[i], seen[i,"missing"])
+            attempts+=max(whole*a[i], seen[i,"attempt"])
+            failures+=max(whole*f[i], seen[i,"failure"])
+            unseen=max(0,pf[i]-seen[i,"transient"]-seen[i,"closed"])
+            if (pt[i]<0) pt[i]=seen[i,"transient"]+((trigger[i]=="pf_transient")?unseen:0)
+            if (pc[i]<0) pc[i]=seen[i,"closed"]+((trigger[i]=="pf_closed")?unseen:0)
+            transient+=max(whole*pt[i], seen[i,"transient"])
+            closed+=max(whole*pc[i], seen[i,"closed"])
+        }
         if (live_err+0 > 0) read_errors++
-        if (live_state == "fresh") {
+        if (active!="null") {
+            outage_open=1; outage_start=active+0
+        } else if (healthy=="true") {
             if (outage_open) {
-                close_ts=(live_latest+0 >= outage_start && live_latest+0 <= now) ? live_latest+0 : now
+                close_ts=(live_latest+0>=outage_start && live_latest+0<=now)?live_latest+0:now
                 close_outage(close_ts, 1)
             }
-        } else if (live_state == "stale" || live_state == "clock_skew") {
-            if (!in_stale) { stale_episodes++; in_stale=1 }
+        } else if (live_state=="stale" || live_state=="clock_skew") {
+            if (!in_stale) stale_episodes++
             open_outage(now)
-        } else if (live_state == "missing") {
-            if (!outage_open) { missing_iface++; open_outage(now) }
-        }
-        if (outage_open) {
-            eff=(outage_start>wstart)?outage_start:wstart
-            dur=(now>eff)?(now-eff):0
+        } else if (live_state=="missing") {
+            if (!outage_open) missing_iface++
+            open_outage(now)
+        } else if (live_state=="never" || live_state=="fresh") open_outage(now)
+        if (outage_open) interval(outage_start, now)
+        for (i in starts) {
+            if (!kept[i]) continue
+            dur=stops[i]-starts[i]
             unhealthy_total+=dur
             if (dur>longest) longest=dur
         }
-        partial=(bad_ts || created+0 < 0 || created+0 > wstart || !have_earliest || earliest > wstart) ? "true" : "false"
-        printf "{\"stale_episodes\":%.0f,\"fresh_recoveries\":%.0f,\"unhealthy_secs_total\":%.0f,\"longest_outage_secs\":%.0f,\"open_outage\":%s,\"handshake_read_errors\":%.0f,\"missing_interface\":%.0f,\"exhausted_retries\":%.0f,\"pf_rollback_failures\":%.0f,\"partial_log_coverage\":%s}\n",
-            stale_episodes+0, fresh_recoveries+0, unhealthy_total+0, longest+0,
-            (outage_open?"true":"false"), read_errors+0, missing_iface+0,
-            exhausted+0, pf_rollback+0, partial
+        partial=((bad_l || created+0<0 || created+0>wstart || !have_earliest || earliest>wstart) &&
+            (bad_p || !have_coverage || coverage>wstart || now-persisted_latest>120)) ? "true" : "false"
+        printf "{\"stale_episodes\":%.0f,\"fresh_recoveries\":%.0f,\"unhealthy_secs_total\":%.0f,\"longest_outage_secs\":%.0f,\"open_outage\":%s,\"handshake_read_errors\":%.0f,\"missing_interface\":%.0f,\"exhausted_retries\":%.0f,\"pf_rollback_failures\":%.0f,\"reestablish_attempts\":%.0f,\"reestablish_failures\":%.0f,\"pf_transient_failures\":%.0f,\"pf_closed_failures\":%.0f,\"partial_log_coverage\":%s}\n",
+            stale_episodes+0, fresh_recoveries+0, unhealthy_total+0, longest+0, (outage_open?"true":"false"),
+            read_errors+0, missing_iface+0, exhausted+0, pf_rollback+0, attempts+0, failures+0, transient+0, closed+0, partial
     }')
 
 jq -n --arg revision "$rev" --arg status "$status" --arg health "$health" \
@@ -261,10 +460,19 @@ jq -n --arg revision "$rev" --arg status "$status" --arg health "$health" \
     --argjson healthy "$healthy" --argjson rx "$rx" --argjson tx "$tx" \
     --argjson pf_enabled "$pf_enabled" --argjson port "$port" --argjson shared "$shared" \
     --argjson rss_kib "$rss_kib" --argjson fd_count "$fd_count" \
+    --argjson schema "$SCHEMA_VERSION" --argjson handshake_fresh "$handshake_fresh" \
+    --argjson data_plane_healthy "$data_plane_healthy" --argjson pf_lease "$pf_lease_valid" \
+    --argjson daemon_match "$daemon_port_match" --argjson counters "$counter_state" \
+    --argjson active_start "$active_start" \
     --argjson transitions "$transitions" '{
-    schema_version:2,captured_unix_s:$now,window_s:$window,revision:$revision,
+    schema_version:$schema,captured_unix_s:$now,window_s:$window,revision:$revision,
     status:$status,health:$health,uptime_s:$uptime,docker_restart_count:$restarts,
     handshake_state:$hs_state,handshake_age_s:$age,healthy:$healthy,
+    handshake_fresh:$handshake_fresh,data_plane_healthy:$data_plane_healthy,
+    active_outage_started_unix_s:$active_start,
+    pf_lease_valid:$pf_lease,daemon_port_match:$daemon_match,
+    generation:$counters.generation,cumulative_rx_bytes:$counters.cumulative_rx_bytes,
+    cumulative_tx_bytes:$counters.cumulative_tx_bytes,last_rx_bytes:$counters.last_rx_bytes,last_tx_bytes:$counters.last_tx_bytes,
     wg_rx_bytes:$rx,wg_tx_bytes:$tx,pf_enabled:$pf_enabled,port_file_present:$port,
     transmission_same_netns:$shared,process_rss_kib:$rss_kib,process_fd_count:$fd_count,
     transitions:$transitions}' > "$tmp"
@@ -275,37 +483,52 @@ jq -e '
     def bool_or_null: (. == null or type == "boolean");
     type == "object"
     and (keys | sort) == [
-        "captured_unix_s","docker_restart_count","handshake_age_s","handshake_state",
-        "health","healthy","pf_enabled","port_file_present","process_fd_count",
+        "active_outage_started_unix_s","captured_unix_s","cumulative_rx_bytes","cumulative_tx_bytes","daemon_port_match",
+        "data_plane_healthy","docker_restart_count","generation","handshake_age_s",
+        "handshake_fresh","handshake_state","health","healthy","last_rx_bytes","last_tx_bytes",
+        "pf_enabled","pf_lease_valid","port_file_present","process_fd_count",
         "process_rss_kib","revision","schema_version","status","transitions",
         "transmission_same_netns","uptime_s","wg_rx_bytes","wg_tx_bytes","window_s"
     ]
-    and .schema_version == 2
+    and .schema_version == $schema
     and (.captured_unix_s | nnint and . > 0)
     and (.window_s | nnint and . > 0)
-    and (.status | type == "string" and length > 0)
-    and (.health | type == "string" and length > 0)
+    and (.status | IN("created","restarting","running","removing","paused","exited","dead"))
+    and (.health | IN("starting","healthy","unhealthy","unknown"))
     and (.revision | type == "string" and (. == "unknown" or test("^[a-f0-9]{40}$")))
     and (.docker_restart_count | nnint)
     and (.uptime_s | nnint_or_null)
     and (.wg_rx_bytes | nnint_or_null)
     and (.wg_tx_bytes | nnint_or_null)
+    and ((.wg_rx_bytes == null) == (.wg_tx_bytes == null))
+    and (([.generation,.last_rx_bytes,.last_tx_bytes,.cumulative_rx_bytes,.cumulative_tx_bytes] | all(.[]; . == null))
+        or (([.generation,.last_rx_bytes,.last_tx_bytes,.cumulative_rx_bytes,.cumulative_tx_bytes] | all(.[]; nnint))
+            and .generation > 0 and .cumulative_rx_bytes >= .last_rx_bytes and .cumulative_tx_bytes >= .last_tx_bytes))
+    and (.active_outage_started_unix_s | nnint_or_null)
+    and (.active_outage_started_unix_s == null or .active_outage_started_unix_s <= .captured_unix_s)
+    and (.pf_lease_valid | bool_or_null)
+    and (.daemon_port_match | bool_or_null)
+    and (.data_plane_healthy | type == "boolean")
+    and (.handshake_fresh == (.handshake_state == "fresh"))
+    and (.healthy == (.handshake_fresh and .data_plane_healthy))
     and (.process_rss_kib | nnint_or_null)
     and (.process_fd_count | nnint_or_null)
     and (.pf_enabled | bool_or_null)
-    and ((.pf_enabled == false and .port_file_present == null) or (.pf_enabled != false and (.port_file_present | bool_or_null)))
+    and (.port_file_present | bool_or_null)
+    and (.pf_enabled != false or ([.pf_lease_valid,.port_file_present,.daemon_port_match] | all(.[]; . == null)))
     and (.transmission_same_netns | bool_or_null)
     and (
-        (.handshake_state == null and .handshake_age_s == null and .healthy == null)
-        or (.handshake_state == "fresh" and .healthy == true and (.handshake_age_s | nnint and . <= 180))
-        or (.handshake_state == "stale" and .healthy == false and (.handshake_age_s | nnint and . >= 181))
-        or ((.handshake_state == "never" or .handshake_state == "missing" or .handshake_state == "clock_skew") and .healthy == false and .handshake_age_s == null)
+        (.handshake_state == null and .handshake_age_s == null)
+        or (.handshake_state == "fresh" and (.handshake_age_s | nnint and . <= 180))
+        or (.handshake_state == "stale" and (.handshake_age_s | nnint and . >= 181))
+        or ((.handshake_state == "never" or .handshake_state == "missing" or .handshake_state == "clock_skew") and .handshake_age_s == null)
     )
     and (.transitions | type == "object"
         and (keys | sort) == [
             "exhausted_retries","fresh_recoveries","handshake_read_errors",
             "longest_outage_secs","missing_interface","open_outage",
-            "partial_log_coverage","pf_rollback_failures","stale_episodes",
+            "partial_log_coverage","pf_closed_failures","pf_rollback_failures","pf_transient_failures",
+            "reestablish_attempts","reestablish_failures","stale_episodes",
             "unhealthy_secs_total"
         ]
         and (.stale_episodes | nnint)
@@ -317,12 +540,13 @@ jq -e '
         and (.missing_interface | nnint)
         and (.exhausted_retries | nnint)
         and (.pf_rollback_failures | nnint)
+        and ([.pf_closed_failures,.pf_transient_failures,.reestablish_attempts,.reestablish_failures] | all(.[]; nnint))
         and (.partial_log_coverage | type == "boolean")
         and .longest_outage_secs <= .unhealthy_secs_total
         and .unhealthy_secs_total <= $window_cap
     )
     and ([.. | strings | test("[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+")] | any | not)
-' --argjson window_cap "$window_s" "$tmp" >/dev/null
+' --argjson schema "$SCHEMA_VERSION" --argjson window_cap "$window_s" "$tmp" >/dev/null
 
 chmod 0600 "$tmp"
 mv -f "$tmp" "$root/$day.json"

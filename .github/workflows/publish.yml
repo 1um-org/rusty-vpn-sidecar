@@ -23,7 +23,7 @@ jobs:
       - name: Build product image
         run: |
           set -o pipefail
-          docker buildx build --platform linux/${{ matrix.arch }} -f docker/Dockerfile -t vpn-sidecar:ci-${{ matrix.arch }} --load . 2>&1 | tee build.txt
+          docker buildx build --platform linux/${{ matrix.arch }} --build-arg "VCS_REF=$GITHUB_SHA" -f docker/Dockerfile -t vpn-sidecar:ci-${{ matrix.arch }} --load . 2>&1 | tee build.txt
       - name: Inspect image
         env:
           ARCH: ${{ matrix.arch }}
@@ -84,6 +84,7 @@ jobs:
           context: .
           file: docker/Dockerfile
           platforms: linux/amd64,linux/arm64
+          build-args: VCS_REF=${{ github.sha }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
