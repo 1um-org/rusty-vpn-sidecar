@@ -4,12 +4,7 @@
 //! still read-only) sees the VPN DNS there. Caps and no-new-privileges are
 //! unchanged. T20 keeps covering the `--read-only` default.
 //!
-//! Note on `netns` rejoin vs recreate: `T22` runs in static mode, where
-//! `/run/vpn/netns` is not published (`netns` is PIA-mode only). In PIA mode,
-//! a plain sidecar restart overwrites `/run/vpn/netns` so `rusty-transmission`
-//! detects the mismatch and exits (`netns_rejoin`) to rejoin automatically,
-//! whereas a container recreate/image update (new container ID) requires a
-//! coordinated companion recreate (`--force-recreate` / Unraid Apply).
+//! T22 is static-mode, so `/run/vpn/netns` (PIA mode only) is not published.
 use super::window;
 use crate::docker::{self, Compose};
 use crate::{log, Result};
@@ -143,22 +138,6 @@ fn check_resolv(text: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validates the `netns` rejoin contract:
-/// - `None` (static mode such as `T22`, or absent file) -> `Ok(false)` (no rejoin).
-/// - `Some(id)` -> requires `net:[<inode>]` format and returns `Ok(true)` when
-///   `id != companion_netns` (`netns_rejoin` needed after plain sidecar restart).
-#[allow(dead_code)]
-fn check_netns_alignment(sidecar_netns: Option<&str>, companion_netns: &str) -> Result<bool> {
-    let Some(raw) = sidecar_netns else {
-        return Ok(false);
-    };
-    let id = raw.trim();
-    if !id.starts_with("net:[") || !id.ends_with(']') || id.len() <= 6 {
-        return Err(format!("invalid sidecar netns id: {raw:?}"));
-    }
-    Ok(id != companion_netns)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,23 +166,5 @@ mod tests {
         assert!(check_resolv("nameserver 127.0.0.11\n").is_err());
         assert!(check_resolv("nameserver 10.232.0.10\nnameserver 127.0.0.11\n").is_err());
         assert!(check_resolv(&format!("{good}# vpn-sidecar outer-nameserver 1.1.1.1\n")).is_err());
-    }
-
-    #[test]
-    fn netns_alignment_static_and_pia_modes() {
-        // Static mode (T22) does not publish /run/vpn/netns.
-        assert_eq!(check_netns_alignment(None, "net:[4026532001]"), Ok(false));
-        // PIA mode aligned: no rejoin.
-        assert_eq!(
-            check_netns_alignment(Some("net:[4026532001]\n"), "net:[4026532001]"),
-            Ok(false)
-        );
-        // PIA mode after plain sidecar restart: mismatch triggers netns_rejoin.
-        assert_eq!(
-            check_netns_alignment(Some("net:[4026532999]\n"), "net:[4026532001]"),
-            Ok(true)
-        );
-        // Malformed netns id fails closed.
-        assert!(check_netns_alignment(Some("bad"), "net:[4026532001]").is_err());
     }
 }
