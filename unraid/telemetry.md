@@ -8,6 +8,8 @@ collection leaves the previous file in place.
 
 ## Schema 3
 
+- utc_date is the UTC YYYY-MM-DD date derived from captured_unix_s (distinct
+  from the local-date filename).
 - handshake_fresh is true for ages up to 180 seconds and future skew up to
   five seconds. handshake_state also distinguishes stale, never, missing,
   and clock_skew. healthy requires both handshake_fresh and data_plane_healthy,
@@ -22,13 +24,17 @@ collection leaves the previous file in place.
   when recreation is observed or either counter drops. last_rx_bytes and
   last_tx_bytes are the latest samples. cumulative_rx_bytes and
   cumulative_tx_bytes add byte deltas across generations.
-- transitions covers the previous 86,400 seconds by default. It includes
-  stale episodes, recovered and open outages, unhealthy seconds, the longest
+- transitions covers `[window_start_unix_s, window_end_unix_s]` (the previous
+  86,400 seconds by default), with effective retained coverage bounds
+  `log_coverage_start_unix_s` and `log_coverage_secs`. It includes
+  stale episodes, recovered and open outages (plus `last_outage_started_unix_s`
+  and `last_outage_ended_unix_s`), unhealthy seconds, the longest
   outage, handshake read errors, missing-interface observations, exhausted
   retries, and PF rollback failures. It separately counts re-establish
   attempts, re-establish failures, transient PF failures, and closed PF
   failures. Structured transitions fill log gaps and reconcile with ordinary
-  lines. Older structured records may lack a PF breakdown. Backdated outages
+  lines (including `"handshake fresh, tunnel established"` after restarts).
+  Older structured records may lack a PF breakdown. Backdated outages
   are clipped to the capture window and overlapping seconds count once.
   partial_log_coverage remains true when neither logs nor the journal cover
   the requested window.

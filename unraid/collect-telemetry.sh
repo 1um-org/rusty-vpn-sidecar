@@ -28,6 +28,15 @@ flock -n 9 || exit 0
 now="${TELEMETRY_NOW:-$(date +%s)}"
 day="${TELEMETRY_DAY:-$(date +%F)}"
 [[ $now =~ ^[1-9][0-9]*$ && $day =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || exit 1
+utc_date=$(awk -v ts="$now" 'BEGIN {
+    days=int(ts/86400); z=days+719468
+    era=int(z/146097); doe=z-era*146097
+    yoe=int((doe-int(doe/1460)+int(doe/36524)-int(doe/146096))/365)
+    y=yoe+era*400; doy=doe-(365*yoe+int(yoe/4)-int(yoe/100))
+    mp=int((5*doy+2)/153); d=doy-int((153*mp+2)/5)+1
+    m=mp+(mp<10?3:-9); if (m<=2) y++
+    printf "%04d-%02d-%02d", y, m, d
+}')
 [[ ! -L "$root/$day.json" ]] || exit 1
 
 tmp=$(mktemp "$root/.snapshot.XXXXXXXX")
@@ -338,7 +347,7 @@ transitions=$(transition_rows | jq -Rrc '
             outage_open=0; outage_start=0; in_stale=0; exh_latched=0; pf_latched=0
             return
         }
-        if (msg ~ /handshake fresh, tunnel recovered/) event="recover"
+        if (msg ~ /handshake fresh, tunnel recovered|handshake fresh, tunnel established/) event="recover"
         else if (msg ~ /re-establishing tunnel/) event="attempt"
         else if (msg ~ /handshake stale/) event="stale"
         else if (msg ~ /re-establish failed/) event="failure"
@@ -431,11 +440,14 @@ transitions=$(transition_rows | jq -Rrc '
         } else if (healthy=="true") {
             if (outage_open) {
                 close_ts=(live_latest+0>=outage_start && live_latest+0<=now)?live_latest+0:now
-                close_outage(close_ts, 1)
+                close_outage(close_ts, (close_ts>=wstart)?1:0)
             }
         } else if (live_state=="stale" || live_state=="clock_skew") {
             if (!in_stale) stale_episodes++
-            open_outage(now)
+            if (!outage_open) {
+                stale_at=(live_latest+0>0 && live_latest+181<=now)?live_latest+181:now
+                open_outage(stale_at)
+            }
         } else if (live_state=="missing") {
             if (!outage_open) missing_iface++
             open_outage(now)
@@ -446,15 +458,47 @@ transitions=$(transition_rows | jq -Rrc '
             dur=stops[i]-starts[i]
             unhealthy_total+=dur
             if (dur>longest) longest=dur
+            if (!have_last_interval || stops[i]>last_int_end) {
+                have_last_interval=1; last_int_start=starts[i]; last_int_end=stops[i]
+            }
+        }
+        have_cov=0
+        if (!bad_l && created+0>=0 && have_earliest) {
+            d_cov=max(wstart, max(created+0, earliest))
+            have_cov=1; cov_start=d_cov
+        }
+        if (!bad_p && have_coverage && now-persisted_latest<=120) {
+            p_cov=max(wstart, coverage)
+            if (!have_cov || p_cov<cov_start) { have_cov=1; cov_start=p_cov }
+        }
+        if (have_cov) {
+            if (cov_start>now) cov_start=now
+            cov_secs=now-cov_start
+            cov_start_json=sprintf("%.0f", cov_start)
+        } else {
+            cov_secs=0
+            cov_start_json="null"
+        }
+        if (outage_open) {
+            last_start_json=sprintf("%.0f", outage_start)
+            last_end_json="null"
+        } else if (have_last_interval) {
+            last_start_json=sprintf("%.0f", last_int_start)
+            last_end_json=sprintf("%.0f", last_int_end)
+        } else {
+            last_start_json="null"
+            last_end_json="null"
         }
         partial=((bad_l || created+0<0 || created+0>wstart || !have_earliest || earliest>wstart) &&
             (bad_p || !have_coverage || coverage>wstart || now-persisted_latest>120)) ? "true" : "false"
-        printf "{\"stale_episodes\":%.0f,\"fresh_recoveries\":%.0f,\"unhealthy_secs_total\":%.0f,\"longest_outage_secs\":%.0f,\"open_outage\":%s,\"handshake_read_errors\":%.0f,\"missing_interface\":%.0f,\"exhausted_retries\":%.0f,\"pf_rollback_failures\":%.0f,\"reestablish_attempts\":%.0f,\"reestablish_failures\":%.0f,\"pf_transient_failures\":%.0f,\"pf_closed_failures\":%.0f,\"partial_log_coverage\":%s}\n",
+        printf "{\"window_start_unix_s\":%.0f,\"window_end_unix_s\":%.0f,\"log_coverage_start_unix_s\":%s,\"log_coverage_secs\":%.0f,\"stale_episodes\":%.0f,\"fresh_recoveries\":%.0f,\"unhealthy_secs_total\":%.0f,\"longest_outage_secs\":%.0f,\"open_outage\":%s,\"last_outage_started_unix_s\":%s,\"last_outage_ended_unix_s\":%s,\"handshake_read_errors\":%.0f,\"missing_interface\":%.0f,\"exhausted_retries\":%.0f,\"pf_rollback_failures\":%.0f,\"reestablish_attempts\":%.0f,\"reestablish_failures\":%.0f,\"pf_transient_failures\":%.0f,\"pf_closed_failures\":%.0f,\"partial_log_coverage\":%s}\n",
+            wstart+0, now+0, cov_start_json, cov_secs+0,
             stale_episodes+0, fresh_recoveries+0, unhealthy_total+0, longest+0, (outage_open?"true":"false"),
+            last_start_json, last_end_json,
             read_errors+0, missing_iface+0, exhausted+0, pf_rollback+0, attempts+0, failures+0, transient+0, closed+0, partial
     }')
 
-jq -n --arg revision "$rev" --arg status "$status" --arg health "$health" \
+jq -n --arg revision "$rev" --arg status "$status" --arg health "$health" --arg utc_date "$utc_date" \
     --argjson now "$now" --argjson window "$window_s" --argjson restarts "$restarts" \
     --argjson uptime "$uptime" --argjson hs_state "$hs_state" --argjson age "$hs_age" \
     --argjson healthy "$healthy" --argjson rx "$rx" --argjson tx "$tx" \
@@ -465,7 +509,7 @@ jq -n --arg revision "$rev" --arg status "$status" --arg health "$health" \
     --argjson daemon_match "$daemon_port_match" --argjson counters "$counter_state" \
     --argjson active_start "$active_start" \
     --argjson transitions "$transitions" '{
-    schema_version:$schema,captured_unix_s:$now,window_s:$window,revision:$revision,
+    schema_version:$schema,captured_unix_s:$now,utc_date:$utc_date,window_s:$window,revision:$revision,
     status:$status,health:$health,uptime_s:$uptime,docker_restart_count:$restarts,
     handshake_state:$hs_state,handshake_age_s:$age,healthy:$healthy,
     handshake_fresh:$handshake_fresh,data_plane_healthy:$data_plane_healthy,
@@ -488,10 +532,11 @@ jq -e '
         "handshake_fresh","handshake_state","health","healthy","last_rx_bytes","last_tx_bytes",
         "pf_enabled","pf_lease_valid","port_file_present","process_fd_count",
         "process_rss_kib","revision","schema_version","status","transitions",
-        "transmission_same_netns","uptime_s","wg_rx_bytes","wg_tx_bytes","window_s"
+        "transmission_same_netns","uptime_s","utc_date","wg_rx_bytes","wg_tx_bytes","window_s"
     ]
     and .schema_version == $schema
     and (.captured_unix_s | nnint and . > 0)
+    and (.utc_date | type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$"))
     and (.window_s | nnint and . > 0)
     and (.status | IN("created","restarting","running","removing","paused","exited","dead"))
     and (.health | IN("starting","healthy","unhealthy","unknown"))
@@ -526,11 +571,20 @@ jq -e '
     and (.transitions | type == "object"
         and (keys | sort) == [
             "exhausted_retries","fresh_recoveries","handshake_read_errors",
+            "last_outage_ended_unix_s","last_outage_started_unix_s",
+            "log_coverage_secs","log_coverage_start_unix_s",
             "longest_outage_secs","missing_interface","open_outage",
             "partial_log_coverage","pf_closed_failures","pf_rollback_failures","pf_transient_failures",
             "reestablish_attempts","reestablish_failures","stale_episodes",
-            "unhealthy_secs_total"
+            "unhealthy_secs_total","window_end_unix_s","window_start_unix_s"
         ]
+        and (.window_start_unix_s | nnint)
+        and (.window_end_unix_s | nnint and . >= 0)
+        and .window_start_unix_s <= .window_end_unix_s
+        and (.log_coverage_start_unix_s | nnint_or_null)
+        and (.log_coverage_secs | nnint and . <= $window_cap)
+        and (.last_outage_started_unix_s | nnint_or_null)
+        and (.last_outage_ended_unix_s | nnint_or_null)
         and (.stale_episodes | nnint)
         and (.fresh_recoveries | nnint)
         and (.unhealthy_secs_total | nnint)

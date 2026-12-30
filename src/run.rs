@@ -1107,6 +1107,7 @@ pub async fn run_with_server(
                     watchdog
                         .rx
                         .observe(counters, now_mono, watchdog.seen_handshake || hs_fresh);
+                    let had_seen_handshake = watchdog.seen_handshake;
                     let plan = watchdog.plan(status, now_sys, now_mono);
                     let neighbour = if plan.refresh_neighbour {
                         do_refresh(&mut nl, outer_iface, next_hop, &mut refreshed_once, log).await
@@ -1177,6 +1178,8 @@ pub async fn run_with_server(
                     );
                     if plan.recovered {
                         log("handshake fresh, tunnel recovered");
+                    } else if !had_seen_handshake && watchdog.seen_handshake {
+                        log("handshake fresh, tunnel established");
                     }
                     if let Some(line) = transition {
                         log(&line);

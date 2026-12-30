@@ -604,7 +604,9 @@ pub(crate) mod ipc {
             assert!(snapshot["process_fd_count"].as_u64().unwrap() > 0);
         }
         let mut stale = snapshot;
-        stale["captured_unix_s"] = epoch(now - Duration::from_secs(31)).into();
+        let stale_at = now - Duration::from_secs(31);
+        stale["captured_unix_s"] = epoch(stale_at).into();
+        stale["utc_date"] = telemetry::format_utc_date(stale_at).into();
         server.publish(stale);
         assert!(query_at(&dir).await.is_none());
         drop(server);

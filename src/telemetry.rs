@@ -75,11 +75,17 @@ pub enum TelemetryEvent {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TransitionSummary {
+    pub window_start_unix_s: u64,
+    pub window_end_unix_s: u64,
+    pub log_coverage_start_unix_s: Option<u64>,
+    pub log_coverage_secs: u64,
     pub stale_episodes: u64,
     pub fresh_recoveries: u64,
     pub unhealthy_secs_total: u64,
     pub longest_outage_secs: u64,
     pub open_outage: bool,
+    pub last_outage_started_unix_s: Option<u64>,
+    pub last_outage_ended_unix_s: Option<u64>,
     pub handshake_read_errors: u64,
     pub missing_interface: u64,
     pub exhausted_retries: u64,
@@ -222,6 +228,26 @@ pub fn parse_vm_rss_kib(status_text: &str) -> Option<u64> {
     rest.split_whitespace().next()?.parse().ok()
 }
 
+/// Formats `t` as a UTC `YYYY-MM-DD` date string.
+#[must_use]
+pub fn format_utc_date(t: SystemTime) -> Option<String> {
+    let secs = t.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    let days = (secs / 86_400) as i64;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    if m <= 2 {
+        y += 1;
+    }
+    Some(format!("{y:04}-{m:02}-{d:02}"))
+}
+
 /// Builds an allowlisted local health snapshot (using explicit or `/proc/self` process metrics).
 #[must_use]
 pub fn snapshot_with_process(
@@ -243,6 +269,7 @@ pub(crate) fn snapshot_with_health(
     json!({
         "schema_version": SCHEMA_VERSION,
         "captured_unix_s": now.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs()),
+        "utc_date": format_utc_date(now),
         "handshake_state": state.as_str(),
         "handshake_age_s": age,
         "healthy": fresh && data_plane_healthy,
@@ -297,11 +324,12 @@ pub fn parse_log_event(line: &str) -> Option<TelemetryEvent> {
     if let Some((_, payload)) = line.split_once("outage_transition ") {
         return serde_json::from_str(payload).ok().map(E::Outage);
     }
-    const SIMPLE: [(&str, E); 12] = [
+    const SIMPLE: [(&str, E); 13] = [
         ("delete stale wg0", E::Startup),
         ("apply drop-all firewall", E::Startup),
         ("startup complete", E::Startup),
         ("handshake fresh, tunnel recovered", E::FreshRecovery),
+        ("handshake fresh, tunnel established", E::FreshRecovery),
         ("re-establishing tunnel", E::Reestablish),
         ("handshake stale", E::StaleLog),
         ("re-establish failed", E::ReestablishFailed),
@@ -350,12 +378,21 @@ impl TransitionTracker {
     pub fn new(window_start_s: u64) -> Self {
         Self {
             window_start_s,
+            summary: TransitionSummary {
+                window_start_unix_s: window_start_s,
+                ..TransitionSummary::default()
+            },
             ..Self::default()
         }
     }
 
     /// Marks partial log coverage if the container or retained logs start after `window_start_s`.
     pub fn evaluate_log_coverage(&mut self, created_s: Option<u64>, earliest_log_s: Option<u64>) {
+        if let (Some(c), Some(e)) = (created_s, earliest_log_s) {
+            self.summary.log_coverage_start_unix_s = Some(self.window_start_s.max(c).max(e));
+        } else {
+            self.summary.log_coverage_start_unix_s = None;
+        }
         if created_s.is_none_or(|c| c > self.window_start_s)
             || earliest_log_s.is_none_or(|e| e > self.window_start_s)
         {
@@ -458,6 +495,7 @@ impl TransitionTracker {
         let mut counts = vec![[0_u64; 9]; structured.len()];
         let mut tracker = Self::new(self.window_start_s);
         tracker.summary.partial_log_coverage = self.summary.partial_log_coverage;
+        tracker.summary.log_coverage_start_unix_s = self.summary.log_coverage_start_unix_s;
         let mut ordinary = self.events.clone();
         ordinary.sort_by_key(|(ts, _)| *ts);
         for (ts, event) in ordinary.into_iter().filter(|(ts, _)| *ts <= now_s) {
@@ -552,20 +590,33 @@ impl TransitionTracker {
                 .saturating_add(covered_count(closed, counts[3]));
         }
         let mut out = tracker.summary;
-        if let Some(start) = self
+        out.window_start_unix_s = self.window_start_s;
+        out.window_end_unix_s = now_s;
+        if let Some(cov_start) = out.log_coverage_start_unix_s {
+            let clamped = cov_start.min(now_s);
+            out.log_coverage_start_unix_s = Some(clamped);
+            out.log_coverage_secs = now_s.saturating_sub(clamped);
+        } else {
+            out.log_coverage_secs = 0;
+        }
+        let open_start = self
             .active_start
             .or(tracker.outage_start_s)
-            .filter(|t| *t <= now_s)
-        {
+            .filter(|t| *t <= now_s);
+        if let Some(start) = open_start {
             out.open_outage = true;
             tracker.intervals.push((start, now_s));
         }
         tracker.intervals.sort_unstable();
         let (mut merged_start, mut merged_end) = (self.window_start_s, self.window_start_s);
+        let mut last_interval: Option<(u64, u64)> = None;
         let mut add_interval = |start: u64, end: u64| {
             let duration = end.saturating_sub(start);
-            out.longest_outage_secs = out.longest_outage_secs.max(duration);
-            out.unhealthy_secs_total += duration;
+            if duration > 0 {
+                out.longest_outage_secs = out.longest_outage_secs.max(duration);
+                out.unhealthy_secs_total += duration;
+                last_interval = Some((start, end));
+            }
         };
         for (start, stop) in tracker.intervals {
             let start = start.max(self.window_start_s);
@@ -580,6 +631,13 @@ impl TransitionTracker {
             merged_end = merged_end.max(stop);
         }
         add_interval(merged_start, merged_end);
+        if let Some(start) = open_start {
+            out.last_outage_started_unix_s = Some(start);
+            out.last_outage_ended_unix_s = None;
+        } else if let Some((start, end)) = last_interval {
+            out.last_outage_started_unix_s = Some(start);
+            out.last_outage_ended_unix_s = Some(end);
+        }
         out
     }
 
@@ -673,7 +731,15 @@ pub fn validate_snapshot(value: &Value) -> Result<(), TelemetryError> {
             && obj["generation"].as_u64() > Some(0)
             && obj["cumulative_rx_bytes"].as_u64() >= obj["last_rx_bytes"].as_u64()
             && obj["cumulative_tx_bytes"].as_u64() >= obj["last_tx_bytes"].as_u64());
+    let utc_ok = match obj["captured_unix_s"].as_u64() {
+        Some(cap) => {
+            obj["utc_date"].as_str()
+                == format_utc_date(UNIX_EPOCH + Duration::from_secs(cap)).as_deref()
+        }
+        None => obj["utc_date"].is_null(),
+    };
     let state_ok = state_ok
+        && utc_ok
         && healthy == (fresh && plane)
         && pf_ok
         && counters_ok
@@ -682,6 +748,8 @@ pub fn validate_snapshot(value: &Value) -> Result<(), TelemetryError> {
             .as_u64()
             .is_none_or(|v| obj["captured_unix_s"].as_u64().is_some_and(|now| v <= now))
         && obj["revision"].as_str().is_some_and(valid_revision)
+        && summary.window_start_unix_s <= summary.window_end_unix_s
+        && summary.log_coverage_secs <= WINDOW_S
         && summary.longest_outage_secs <= summary.unhealthy_secs_total
         && summary.unhealthy_secs_total <= WINDOW_S;
     (nums_ok && state_ok)
@@ -797,11 +865,17 @@ mod tests {
         assert_eq!(
             s,
             TransitionSummary {
+                window_start_unix_s: 1000,
+                window_end_unix_s: 1700,
+                log_coverage_start_unix_s: Some(1000),
+                log_coverage_secs: 700,
                 stale_episodes: 1,
                 fresh_recoveries: 2,
                 unhealthy_secs_total: 450,
                 longest_outage_secs: 300,
                 open_outage: true,
+                last_outage_started_unix_s: Some(1600),
+                last_outage_ended_unix_s: None,
                 handshake_read_errors: 1,
                 missing_interface: 1,
                 exhausted_retries: 1,
@@ -816,7 +890,10 @@ mod tests {
 
         let mut rot = TransitionTracker::new(1000);
         rot.evaluate_log_coverage(Some(500), Some(1500));
-        assert!(rot.finish(2000).partial_log_coverage);
+        let rot_summary = rot.finish(2000);
+        assert!(rot_summary.partial_log_coverage);
+        assert_eq!(rot_summary.log_coverage_start_unix_s, Some(1500));
+        assert_eq!(rot_summary.log_coverage_secs, 500);
 
         let dir = std::env::temp_dir().join(format!("telemetry-atomic-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -984,5 +1061,26 @@ Inter-|   Receive                                                |  Transmit
         assert!(validate_snapshot(&snap).is_ok());
         snap["healthy"] = true.into();
         assert!(validate_snapshot(&snap).is_err());
+    }
+
+    #[test]
+    fn utc_date_and_tunnel_established_recovery() {
+        assert_eq!(format_utc_date(ts(0)).as_deref(), Some("1970-01-01"));
+        assert_eq!(
+            format_utc_date(ts(1_798_675_200)).as_deref(),
+            Some("2026-12-31")
+        );
+        let mut tr = TransitionTracker::new(1000);
+        tr.record(1100, parse_log_event("handshake stale").unwrap());
+        tr.record(
+            1160,
+            parse_log_event("handshake fresh, tunnel established").unwrap(),
+        );
+        let s = tr.finish(1200);
+        assert_eq!(s.stale_episodes, 1);
+        assert_eq!(s.fresh_recoveries, 1);
+        assert!(!s.open_outage);
+        assert_eq!(s.last_outage_started_unix_s, Some(1100));
+        assert_eq!(s.last_outage_ended_unix_s, Some(1160));
     }
 }
