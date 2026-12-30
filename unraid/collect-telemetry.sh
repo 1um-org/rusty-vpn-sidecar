@@ -99,9 +99,30 @@ if command -v nsenter >/dev/null 2>&1 && command -v wg >/dev/null 2>&1; then
     have_wg_tools=1
 fi
 
+read_safe_state() {
+    local file=$1
+    [[ -f $file && ! -L $file ]] || return 0
+    # Bound consumption even if a writer appends while the file is read.
+    head -c 65536 "$file"
+}
+
+read_counter_state() {
+    local dir=$1
+    if [[ -n $dir ]]; then
+        read_safe_state "$dir/wg-counters.json" |
+            jq -ce 'select(type == "object" and (keys | sort) ==
+                ["cumulative_rx_bytes","cumulative_tx_bytes","generation","last_rx_bytes","last_tx_bytes"]
+                and all(.[]; type == "number" and . >= 0 and floor == .))' 2>/dev/null || printf '{}'
+    else
+        printf '{}'
+    fi
+}
+
 uptime=null hs_state=null hs_age=null healthy=false rx=null tx=null
 handshake_fresh=false data_plane_healthy=true pf_lease_valid=null daemon_port_match=null
 state_dir="${TELEMETRY_STATE_DIR:-}"
+counter_state='{}'
+counter_state_read=0
 active_start=null
 shared=null port=null rss_kib=null fd_count=null
 hs_latest=0 live_state_raw="" live_read_err=0
@@ -149,6 +170,26 @@ if [[ $status == running && $pid -gt 0 ]]; then
             fi
         fi
     fi
+    container_root="$proc_root/$pid/root"
+    if [[ $runtime_dir != /* || $runtime_dir == *..* ]]; then
+        runtime_dir=/var/lib/vpn-sidecar
+        runtime_dir_set=0
+    fi
+    if [[ -z $state_dir ]]; then
+        if [[ $configured_state_dir != /* || $configured_state_dir == *..* ]]; then
+            configured_state_dir=${port_file%/*}
+        fi
+        state_dir="$container_root$configured_state_dir"
+        fallback="$container_root$runtime_dir"
+        if [[ "$fallback/telemetry-events.jsonl" -nt "$state_dir/telemetry-events.jsonl" ||
+              ( ! -f "$state_dir/telemetry-events.jsonl" && ! -f "$state_dir/wg-counters.json" ) ]]; then
+            state_dir="$container_root$runtime_dir"
+        fi
+    fi
+    # Read persisted wg-counters.json before live /proc/<pid>/net/dev so a
+    # concurrent supervisor checkpoint between the two reads cannot look like a reset.
+    counter_state=$(read_counter_state "$state_dir")
+    counter_state_read=1
     if [[ -r "$proc_root/$pid/net/dev" ]]; then
         if stats=$(awk '
             {
@@ -171,11 +212,6 @@ if [[ $status == running && $pid -gt 0 ]]; then
         shared=false
         if [[ $(readlink "$proc_root/$other/ns/net" 2>/dev/null || true) == "$ns" ]]; then shared=true; fi
     fi
-    container_root="$proc_root/$pid/root"
-    if [[ $runtime_dir != /* || $runtime_dir == *..* ]]; then
-        runtime_dir=/var/lib/vpn-sidecar
-        runtime_dir_set=0
-    fi
     for marker_dir in "$runtime_dir" $([[ $runtime_dir_set -eq 0 && -n ${port_file%/*} ]] && printf '%s\n' "${port_file%/*}"); do
         marker="$container_root$marker_dir/data-plane-degraded"
         if [[ -f $marker && ! -L $marker ]]; then
@@ -183,17 +219,6 @@ if [[ $status == running && $pid -gt 0 ]]; then
             break
         fi
     done
-    if [[ -z $state_dir ]]; then
-        if [[ $configured_state_dir != /* || $configured_state_dir == *..* ]]; then
-            configured_state_dir=${port_file%/*}
-        fi
-        state_dir="$container_root$configured_state_dir"
-        fallback="$container_root$runtime_dir"
-        if [[ "$fallback/telemetry-events.jsonl" -nt "$state_dir/telemetry-events.jsonl" ||
-              ( ! -f "$state_dir/telemetry-events.jsonl" && ! -f "$state_dir/wg-counters.json" ) ]]; then
-            state_dir="$container_root$runtime_dir"
-        fi
-    fi
     if native=$(timeout 10 docker exec "$name" vpn-sidecar telemetry 2>/dev/null) &&
         live=$(jq -er --argjson schema "$SCHEMA_VERSION" '
             def b: . == null or type == "boolean";
@@ -233,19 +258,8 @@ if [[ $hs_state == '"fresh"' ]]; then handshake_fresh=true; fi
 healthy=false
 if [[ $handshake_fresh == true && $data_plane_healthy == true ]]; then healthy=true; fi
 
-read_safe_state() {
-    local file=$1
-    [[ -f $file && ! -L $file ]] || return 0
-    # Bound consumption even if a writer appends while the file is read.
-    head -c 65536 "$file"
-}
-
-counter_state='{}'
-if [[ -n $state_dir ]]; then
-    counter_state=$(read_safe_state "$state_dir/wg-counters.json" |
-        jq -ce 'select(type == "object" and (keys | sort) ==
-            ["cumulative_rx_bytes","cumulative_tx_bytes","generation","last_rx_bytes","last_tx_bytes"]
-            and all(.[]; type == "number" and . >= 0 and floor == .))' 2>/dev/null) || counter_state='{}'
+if [[ $counter_state_read -eq 0 && -n $state_dir ]]; then
+    counter_state=$(read_counter_state "$state_dir")
 fi
 counter_state=$(jq -cn --argjson saved "$counter_state" --argjson rx "$rx" --argjson tx "$tx" '
     if $rx == null or $tx == null then $saved

@@ -16,14 +16,18 @@ use std::collections::VecDeque;
 use std::net::Ipv4Addr;
 use std::time::Duration;
 #[cfg(any(target_os = "linux", test))]
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime};
 
 #[cfg(any(target_os = "linux", test))]
 use crate::health::MAX_HANDSHAKE_AGE;
 #[cfg(any(target_os = "linux", test))]
-use crate::pia::pf::PfStepFailure;
-#[cfg(any(target_os = "linux", test))]
 use crate::tunnel::HandshakeStatus;
+
+#[cfg(any(target_os = "linux", test))]
+#[path = "run_outage.rs"]
+mod outage;
+#[cfg(any(target_os = "linux", test))]
+use outage::{OutageEvidence, OutageTracker, PfHealthAction, PfWatchdog, RxWatchdog};
 
 /// How often the loop checks the handshake.
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(5);
@@ -95,460 +99,6 @@ fn format_next_hop_refreshed(outer_iface: &str) -> String {
 #[cfg(any(target_os = "linux", test))]
 fn format_pf_active() -> &'static str {
     "PIA port forwarding active"
-}
-
-#[cfg(any(target_os = "linux", test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OutageTrigger {
-    StaleHandshake,
-    RxStall,
-    NeverHandshake,
-    MissingWg0,
-    PfTransient,
-    PfClosed,
-}
-
-#[cfg(any(target_os = "linux", test))]
-impl OutageTrigger {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::StaleHandshake => "stale_handshake",
-            Self::RxStall => "rx_stall",
-            Self::NeverHandshake => "never_handshake",
-            Self::MissingWg0 => "missing_wg0",
-            Self::PfTransient => "pf_transient",
-            Self::PfClosed => "pf_closed",
-        }
-    }
-}
-
-#[cfg(any(target_os = "linux", test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OutageOutcome {
-    Recovered,
-    GaveUp,
-    RecreateFailed,
-    PfRollbackFailed,
-}
-
-#[cfg(any(target_os = "linux", test))]
-impl OutageOutcome {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Recovered => "recovered",
-            Self::GaveUp => "gave_up",
-            Self::RecreateFailed => "recreate_failed",
-            Self::PfRollbackFailed => "pf_rollback_failed",
-        }
-    }
-}
-
-#[cfg(any(target_os = "linux", test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PfLeaseStatus {
-    None,
-    Kept,
-    Lost,
-}
-
-#[cfg(any(target_os = "linux", test))]
-impl PfLeaseStatus {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Kept => "kept",
-            Self::Lost => "lost",
-        }
-    }
-}
-
-#[cfg(any(target_os = "linux", test))]
-#[derive(Debug, Clone)]
-struct ActiveOutage {
-    started_unix_s: u64,
-    started_mono: Instant,
-    trigger: OutageTrigger,
-    handshake_fresh: bool,
-    detection_delay_s: u64,
-    last_rx_age_s: Option<u64>,
-    wan_reachable: Option<bool>,
-    reestablish_failures: u32,
-    pf_transient_failures: u32,
-    pf_closed_failures: u32,
-    reestablishes: u32,
-    recreates: u32,
-    pf_failures: u32,
-    pf_lease: PfLeaseStatus,
-    initial_pf_port: Option<u16>,
-    pf_closed_logged: bool,
-}
-
-/// Emits one structured, redacted `outage_transition` log line per outage,
-/// spanning both tunnel-watchdog and port-forwarding disruptions.
-#[cfg(any(target_os = "linux", test))]
-#[derive(Debug, Clone)]
-struct OutageTracker {
-    server_id: String,
-    evidence: OutageEvidence,
-    pf_enabled: bool,
-    tunnel_in_outage: bool,
-    pf_in_outage: bool,
-    active: Option<ActiveOutage>,
-}
-
-#[cfg(any(target_os = "linux", test))]
-#[derive(Clone, Copy, Debug, Default)]
-struct OutageEvidence {
-    handshake_fresh: bool,
-    rx_stalled: bool,
-    detection_delay_s: u64,
-    last_rx_age_s: Option<u64>,
-    wan_reachable: Option<bool>,
-}
-
-#[cfg(any(target_os = "linux", test))]
-impl OutageTracker {
-    fn new(pf_enabled: bool) -> Self {
-        Self {
-            server_id: "static".to_owned(),
-            evidence: OutageEvidence::default(),
-            pf_enabled,
-            tunnel_in_outage: false,
-            pf_in_outage: false,
-            active: None,
-        }
-    }
-
-    fn ensure_active(
-        &mut self,
-        trigger: OutageTrigger,
-        handshake_fresh: bool,
-        active_pf_port: Option<u16>,
-        now_sys: SystemTime,
-        now_mono: Instant,
-    ) -> &mut ActiveOutage {
-        let pf_enabled = self.pf_enabled;
-        let evidence = self.evidence;
-        let detection_delay_s = match trigger {
-            OutageTrigger::PfTransient | OutageTrigger::PfClosed => 0,
-            _ => evidence.detection_delay_s,
-        };
-        self.active.get_or_insert_with(|| ActiveOutage {
-            started_unix_s: now_sys
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs()
-                .saturating_sub(detection_delay_s),
-            started_mono: now_mono,
-            trigger,
-            handshake_fresh,
-            detection_delay_s,
-            last_rx_age_s: evidence.last_rx_age_s,
-            wan_reachable: evidence.wan_reachable,
-            reestablish_failures: 0,
-            pf_transient_failures: 0,
-            pf_closed_failures: 0,
-            reestablishes: 0,
-            recreates: 0,
-            pf_failures: 0,
-            pf_lease: if !pf_enabled {
-                PfLeaseStatus::None
-            } else if active_pf_port.is_some() {
-                PfLeaseStatus::Kept
-            } else {
-                PfLeaseStatus::Lost
-            },
-            initial_pf_port: active_pf_port,
-            pf_closed_logged: false,
-        })
-    }
-
-    fn close(&mut self, outcome: OutageOutcome, now_mono: Instant) -> Option<String> {
-        let out = self.active.take()?;
-        let duration_s = now_mono
-            .saturating_duration_since(out.started_mono)
-            .as_secs()
-            .saturating_add(out.detection_delay_s);
-        let line = serde_json::json!({
-            "started_unix_s": out.started_unix_s,
-            "duration_s": duration_s,
-            "trigger": out.trigger.as_str(),
-            "server_id": self.server_id,
-            "detection_delay_s": out.detection_delay_s,
-            "last_rx_age_s": out.last_rx_age_s,
-            "wan_reachable": out.wan_reachable,
-            "reestablish_failures": out.reestablish_failures,
-            "pf_transient_failures": out.pf_transient_failures,
-            "pf_closed_failures": out.pf_closed_failures,
-            "handshake_fresh": out.handshake_fresh,
-            "reestablishes": out.reestablishes,
-            "recreates": out.recreates,
-            "pf_failures": out.pf_failures,
-            "pf_lease": out.pf_lease.as_str(),
-            "outcome": outcome.as_str(),
-        });
-        Some(format!("outage_transition {line}"))
-    }
-
-    fn on_watchdog_tick(
-        &mut self,
-        status: HandshakeStatus,
-        plan: TickPlan,
-        watchdog_in_outage: bool,
-        active_pf_port: Option<u16>,
-        now_sys: SystemTime,
-        now_mono: Instant,
-    ) -> Option<String> {
-        if watchdog_in_outage {
-            self.tunnel_in_outage = true;
-            let evidence = self.evidence;
-            let trigger = match status {
-                _ if evidence.rx_stalled => OutageTrigger::RxStall,
-                HandshakeStatus::Missing => OutageTrigger::MissingWg0,
-                HandshakeStatus::Never => OutageTrigger::NeverHandshake,
-                HandshakeStatus::At(_) => OutageTrigger::StaleHandshake,
-            };
-            let pf_enabled = self.pf_enabled;
-            let handshake_fresh = matches!(status, HandshakeStatus::At(t)
-                if crate::health::is_fresh(Some(t), now_sys, MAX_HANDSHAKE_AGE));
-            let out =
-                self.ensure_active(trigger, handshake_fresh, active_pf_port, now_sys, now_mono);
-            out.handshake_fresh &= handshake_fresh;
-            match plan.tunnel {
-                TunnelAction::Reestablish => {
-                    out.reestablishes = out.reestablishes.saturating_add(1);
-                }
-                TunnelAction::Recreate => {
-                    out.recreates = out.recreates.saturating_add(1);
-                }
-                TunnelAction::GiveUp => {
-                    if pf_enabled {
-                        out.pf_lease = PfLeaseStatus::Lost;
-                    }
-                    return self.close(OutageOutcome::GaveUp, now_mono);
-                }
-                TunnelAction::Nothing => {}
-            }
-            None
-        } else {
-            self.tunnel_in_outage = false;
-            if self.active.is_some() && !self.pf_in_outage {
-                self.close(OutageOutcome::Recovered, now_mono)
-            } else {
-                None
-            }
-        }
-    }
-
-    fn on_recreate_failed(&mut self, now_mono: Instant) -> Option<String> {
-        if let Some(out) = self.active.as_mut() {
-            if self.pf_enabled {
-                out.pf_lease = PfLeaseStatus::Lost;
-            }
-        }
-        self.close(OutageOutcome::RecreateFailed, now_mono)
-    }
-
-    fn on_pf_give_up(&mut self, now_mono: Instant) -> Option<String> {
-        if let Some(out) = self.active.as_mut() {
-            if self.pf_enabled {
-                out.pf_lease = PfLeaseStatus::Lost;
-            }
-        }
-        self.close(OutageOutcome::GaveUp, now_mono)
-    }
-
-    fn on_pf_step(
-        &mut self,
-        prev_port: Option<u16>,
-        res: &Result<Option<u16>, PfStepFailure>,
-        cur_port: Option<u16>,
-        now_sys: SystemTime,
-        now_mono: Instant,
-    ) -> (bool, Option<String>) {
-        match res {
-            Ok(port) => {
-                self.pf_in_outage = false;
-                if let Some(out) = self.active.as_mut() {
-                    if self.pf_enabled
-                        && (port.is_none()
-                            || (out.initial_pf_port.is_some() && *port != out.initial_pf_port))
-                    {
-                        out.pf_lease = PfLeaseStatus::Lost;
-                    }
-                }
-                if !self.tunnel_in_outage {
-                    (false, self.close(OutageOutcome::Recovered, now_mono))
-                } else {
-                    (false, None)
-                }
-            }
-            Err(failure) => {
-                let first_pf_fail = !self.pf_in_outage;
-                self.pf_in_outage = true;
-                let trigger = if cur_port.is_some() {
-                    OutageTrigger::PfTransient
-                } else {
-                    OutageTrigger::PfClosed
-                };
-                let handshake_fresh = self.evidence.handshake_fresh;
-                let pf_enabled = self.pf_enabled;
-                let out =
-                    self.ensure_active(trigger, handshake_fresh, prev_port, now_sys, now_mono);
-                out.pf_failures = out.pf_failures.saturating_add(1);
-                if cur_port.is_some() {
-                    out.pf_transient_failures = out.pf_transient_failures.saturating_add(1);
-                } else {
-                    out.pf_closed_failures = out.pf_closed_failures.saturating_add(1);
-                }
-                let should_log_closed = cur_port.is_none() && !out.pf_closed_logged;
-                if cur_port.is_none() || failure.fw_err.is_some() {
-                    if pf_enabled {
-                        out.pf_lease = PfLeaseStatus::Lost;
-                    }
-                    if cur_port.is_none() {
-                        out.pf_closed_logged = true;
-                    }
-                }
-                if failure.fw_err.is_some() {
-                    return (
-                        first_pf_fail || should_log_closed,
-                        self.close(OutageOutcome::PfRollbackFailed, now_mono),
-                    );
-                }
-                (first_pf_fail || should_log_closed, None)
-            }
-        }
-    }
-}
-
-/// Tracks consecutive in-tunnel PIA PF transport failures so a zombie tunnel
-/// (fresh WireGuard handshakes, blackholed data plane) is detected and exited.
-#[cfg(any(target_os = "linux", test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PfHealthAction {
-    Ok,
-    Degraded,
-    GiveUp,
-}
-
-#[cfg(any(target_os = "linux", test))]
-#[derive(Debug, Clone)]
-struct PfWatchdog {
-    give_up: bool,
-    first_failure_at: Option<Instant>,
-    consecutive_failures: u32,
-}
-
-#[cfg(any(target_os = "linux", test))]
-impl PfWatchdog {
-    fn new(give_up: bool) -> Self {
-        Self {
-            give_up,
-            first_failure_at: None,
-            consecutive_failures: 0,
-        }
-    }
-
-    fn on_success(&mut self) -> PfHealthAction {
-        self.first_failure_at = None;
-        self.consecutive_failures = 0;
-        PfHealthAction::Ok
-    }
-
-    fn on_failure(
-        &mut self,
-        now_mono: Instant,
-        is_data_plane_err: bool,
-        handshake_fresh: bool,
-    ) -> PfHealthAction {
-        if !is_data_plane_err {
-            // Receiving an HTTP status from PIA proves the tunnel data plane is alive.
-            return self.on_success();
-        }
-        let first = *self.first_failure_at.get_or_insert(now_mono);
-        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-        if self.give_up
-            && handshake_fresh
-            && self.consecutive_failures >= PF_GIVE_UP_MIN_FAILURES
-            && now_mono.saturating_duration_since(first) >= PF_GIVE_UP_AFTER
-        {
-            PfHealthAction::GiveUp
-        } else if self.consecutive_failures >= PF_DEGRADED_FAILURES {
-            PfHealthAction::Degraded
-        } else {
-            PfHealthAction::Ok
-        }
-    }
-}
-
-#[cfg(any(target_os = "linux", test))]
-#[derive(Clone, Debug, Default)]
-struct RxWatchdog {
-    previous: Option<crate::telemetry::InterfaceCounters>,
-    last_rx_at: Option<Instant>,
-    first_tx_at: Option<Instant>,
-    last_tx_at: Option<Instant>,
-    tx_since_rx: u64,
-    stalled: bool,
-}
-
-#[cfg(any(target_os = "linux", test))]
-impl RxWatchdog {
-    fn rearm(&mut self) {
-        self.stalled = false;
-        self.first_tx_at = None;
-        self.tx_since_rx = 0;
-        self.last_tx_at = None;
-    }
-
-    fn observe(
-        &mut self,
-        sample: Option<crate::telemetry::InterfaceCounters>,
-        now: Instant,
-        seen_handshake: bool,
-    ) {
-        let previous = std::mem::replace(&mut self.previous, sample);
-        let Some(sample) = sample else {
-            self.first_tx_at = None;
-            self.tx_since_rx = 0;
-            return;
-        };
-        let Some(prev) = previous else {
-            if sample.rx_bytes > 0 {
-                self.last_rx_at = Some(now);
-                self.stalled = false;
-            }
-            return;
-        };
-        if sample.rx_bytes != prev.rx_bytes || sample.tx_bytes < prev.tx_bytes {
-            self.first_tx_at = None;
-            self.tx_since_rx = 0;
-            if sample.rx_bytes > prev.rx_bytes
-                || (sample.rx_bytes < prev.rx_bytes && sample.rx_bytes > 0)
-            {
-                self.last_rx_at = Some(now);
-                self.stalled = false;
-            }
-            return;
-        }
-        let delta = sample.tx_bytes - prev.tx_bytes;
-        if delta == 0 || !(seen_handshake || self.last_rx_at.is_some()) {
-            return;
-        }
-        if self
-            .last_tx_at
-            .is_some_and(|t| now.saturating_duration_since(t) > 2 * CHECK_INTERVAL)
-        {
-            self.first_tx_at = None;
-            self.tx_since_rx = 0;
-        }
-        self.last_tx_at = Some(now);
-        let first_tx = *self.first_tx_at.get_or_insert(now);
-        self.tx_since_rx = self.tx_since_rx.saturating_add(delta);
-        self.stalled |= self.tx_since_rx >= RX_STALL_MIN_TX_BYTES
-            && now.saturating_duration_since(first_tx) >= RX_STALL_AFTER;
-    }
 }
 
 /// Tracks both wall-clock and monotonic handshake progress to avoid NTP clock
@@ -809,29 +359,69 @@ async fn recreate_tunnel(
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", all(unix, test)))]
+async fn fail_closed_sequence<F, Fut>(
+    wg_counters: &mut crate::telemetry_counters::CounterRecorder,
+    sample_reader: impl FnOnce() -> Option<crate::telemetry::InterfaceCounters>,
+    remove_port_file: impl FnOnce(&mut dyn FnMut(&str)),
+    tunnel_down: F,
+    apply_drop_all: impl FnOnce(&mut dyn FnMut(&str)),
+    persist_timeout: Duration,
+    log: &mut dyn FnMut(&str),
+) where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    wg_counters.sample_in_memory_with("wg0", false, |_| sample_reader());
+    remove_port_file(log);
+    tunnel_down().await;
+    apply_drop_all(log);
+    wg_counters.persist_unsaved(persist_timeout);
+}
+
 #[cfg(target_os = "linux")]
 async fn emergency_fail_closed(
     tunnel: &mut crate::tunnel::KernelTunnel,
     pf_mgr: Option<&mut crate::pia::pf::PfManager>,
+    wg_counters: &mut crate::telemetry_counters::CounterRecorder,
     log: &mut dyn FnMut(&str),
 ) {
-    if let Some(mgr) = pf_mgr {
-        if let Err(pe) = mgr.clear_and_remove_port_file() {
-            log(&format!("remove PIA port file failed: {pe}"));
-        }
-    }
-    let _ = tunnel.down().await;
-    if let Err(fe) = crate::firewall::apply_drop_all() {
-        log(&format!("drop-all fallback failed: {fe}"));
-    }
+    fail_closed_sequence(
+        wg_counters,
+        || crate::telemetry::read_interface_counters("wg0"),
+        |log| {
+            if let Some(mgr) = pf_mgr {
+                if let Err(pe) = mgr.clear_and_remove_port_file() {
+                    log(&format!("remove PIA port file failed: {pe}"));
+                }
+            }
+        },
+        || async {
+            let _ = tunnel.down().await;
+        },
+        |log| {
+            if let Err(fe) = crate::firewall::apply_drop_all() {
+                log(&format!("drop-all fallback failed: {fe}"));
+            }
+        },
+        crate::telemetry_counters::COUNTER_IO_TIMEOUT,
+        log,
+    )
+    .await;
+}
+
+#[cfg(target_os = "linux")]
+struct PfRuntime {
+    mgr: crate::pia::pf::PfManager,
+    watchdog: PfWatchdog,
 }
 
 #[cfg(target_os = "linux")]
 async fn step_pf(
-    mgr: &mut crate::pia::pf::PfManager,
+    pf: &mut PfRuntime,
     tunnel: &mut crate::tunnel::KernelTunnel,
     outage: &mut OutageTracker,
-    pf_watchdog: &mut PfWatchdog,
+    wg_counters: &mut crate::telemetry_counters::CounterRecorder,
     handshake_fresh: bool,
     data_plane_degraded: &mut bool,
     log: &mut dyn FnMut(&str),
@@ -844,15 +434,15 @@ async fn step_pf(
             *data_plane_degraded = want;
         }
     };
-    let prev_port = mgr.active_port();
-    let res = mgr.step().await;
-    let cur_port = mgr.active_port();
+    let prev_port = pf.mgr.active_port();
+    let res = pf.mgr.step().await;
+    let cur_port = pf.mgr.active_port();
     let now_mono = Instant::now();
     let (should_log, transition) =
         outage.on_pf_step(prev_port, &res, cur_port, SystemTime::now(), now_mono);
     match res {
         Ok(port) => {
-            pf_watchdog.on_success();
+            pf.watchdog.on_success();
             sync_marker(false);
             if port != prev_port && port.is_some() {
                 log(format_pf_active());
@@ -870,7 +460,7 @@ async fn step_pf(
                 if let Some(line) = transition {
                     log(&line);
                 }
-                emergency_fail_closed(tunnel, Some(mgr), log).await;
+                emergency_fail_closed(tunnel, Some(&mut pf.mgr), wg_counters, log).await;
                 return Err(format!(
                     "PIA port forwarding firewall rollback failed ({}): {fw_err}",
                     failure.cause
@@ -895,7 +485,7 @@ async fn step_pf(
                 }
             }
             let is_dp_err = crate::pia::pf::is_data_plane_pf_error(&failure.cause);
-            match pf_watchdog.on_failure(now_mono, is_dp_err, handshake_fresh) {
+            match pf.watchdog.on_failure(now_mono, is_dp_err, handshake_fresh) {
                 PfHealthAction::Ok => sync_marker(false),
                 PfHealthAction::Degraded => sync_marker(true),
                 PfHealthAction::GiveUp => {
@@ -908,13 +498,13 @@ async fn step_pf(
                     if let Some(line) = outage.on_pf_give_up(now_mono) {
                         log(&line);
                     }
-                    emergency_fail_closed(tunnel, Some(mgr), log).await;
+                    emergency_fail_closed(tunnel, Some(&mut pf.mgr), wg_counters, log).await;
                     return Err(msg);
                 }
             }
         }
     }
-    Ok(tokio::time::Instant::now() + mgr.next_interval())
+    Ok(tokio::time::Instant::now() + pf.mgr.next_interval())
 }
 
 #[cfg(target_os = "linux")]
@@ -963,12 +553,13 @@ pub async fn run_with_server(
     log: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
     use crate::telemetry::{self, TelemetryEvent, TransitionTracker, WINDOW_S};
-    use crate::telemetry_persist::{self as persistence, CounterState, StateDir};
+    use crate::telemetry_counters::CounterRecorder;
+    use crate::telemetry_persist::{self as persistence, StateDir};
 
     let now = persistence::epoch(SystemTime::now());
     let state = StateDir::open(now);
     let mut checkpoint = now;
-    let mut generation = state.as_ref().and_then(StateDir::counters);
+    let mut wg_counters = CounterRecorder::open_bounded(state.as_ref());
     let mut recreated = false;
     let port_file = pf.as_ref().map(|cfg| cfg.port_file.clone());
     let event_log = std::cell::RefCell::new(VecDeque::new());
@@ -1000,7 +591,7 @@ pub async fn run_with_server(
         !data_plane_degraded,
     );
     persistence::insert_pf(&mut initial, port_file.as_deref(), Some(None));
-    if let Some(saved) = generation {
+    if let Some(saved) = wg_counters.current() {
         saved.insert(&mut initial);
     }
     if let Some(store) = &state {
@@ -1021,15 +612,17 @@ pub async fn run_with_server(
     let mut watchdog = Watchdog::new(Instant::now()).with_give_up(give_up);
     let mut outage = OutageTracker::new(pf.is_some());
     outage.server_id = server.0;
-    let mut pf_watchdog = PfWatchdog::new(give_up);
-    let mut pf_mgr = pf.map(crate::pia::pf::PfManager::new);
-    let mut next_pf_at = match pf_mgr.as_mut() {
-        Some(mgr) => Some(
+    let mut pf_rt = pf.map(|cfg| PfRuntime {
+        mgr: crate::pia::pf::PfManager::new(cfg),
+        watchdog: PfWatchdog::new(give_up),
+    });
+    let mut next_pf_at = match pf_rt.as_mut() {
+        Some(pf) => Some(
             step_pf(
-                mgr,
+                pf,
                 &mut tunnel,
                 &mut outage,
-                &mut pf_watchdog,
+                &mut wg_counters,
                 false,
                 &mut data_plane_degraded,
                 log,
@@ -1057,19 +650,19 @@ pub async fn run_with_server(
 
         let event = tokio::select! {
             _ = ticker.tick() => Event::WatchdogTick,
-            _ = pf_sleep, if pf_mgr.is_some() => Event::PfTick,
+            _ = pf_sleep, if pf_rt.is_some() => Event::PfTick,
         };
 
         match event {
             Event::PfTick => {
-                if let Some(mgr) = pf_mgr.as_mut() {
+                if let Some(pf) = pf_rt.as_mut() {
                     let hs_fresh = outage.evidence.handshake_fresh;
                     next_pf_at = Some(
                         step_pf(
-                            mgr,
+                            pf,
                             &mut tunnel,
                             &mut outage,
-                            &mut pf_watchdog,
+                            &mut wg_counters,
                             hs_fresh,
                             &mut data_plane_degraded,
                             log,
@@ -1146,28 +739,21 @@ pub async fn run_with_server(
                         last_rx_age_s: rx_age.map(|age| age.as_secs()),
                         wan_reachable,
                     };
-                    let degraded =
-                        plan.rx_stalled || pf_watchdog.consecutive_failures >= PF_DEGRADED_FAILURES;
+                    let pf_degraded = pf_rt
+                        .as_ref()
+                        .is_some_and(|p| p.watchdog.consecutive_failures >= PF_DEGRADED_FAILURES);
+                    let degraded = plan.rx_stalled || pf_degraded;
                     if data_plane_degraded != degraded {
                         crate::health::set_data_plane_degraded(degraded);
                         data_plane_degraded = degraded;
                     }
                     if let Some(sample) = counters {
-                        let next = CounterState::observe(
-                            generation,
-                            sample,
-                            std::mem::take(&mut recreated),
-                        );
-                        if generation != Some(next) {
-                            if let Some(store) = &state {
-                                let _ = store.save_counters(next);
-                            }
-                            generation = Some(next);
-                        }
+                        let _ =
+                            wg_counters.observe(sample, std::mem::take(&mut recreated), now_mono);
                     } else {
                         recreated = true;
                     }
-                    let active_pf_port = pf_mgr.as_ref().and_then(|m| m.active_port());
+                    let active_pf_port = pf_rt.as_ref().and_then(|p| p.mgr.active_port());
                     let transition = outage.on_watchdog_tick(
                         status,
                         plan,
@@ -1214,7 +800,13 @@ pub async fn run_with_server(
                             )
                             };
                             log(&msg);
-                            emergency_fail_closed(&mut tunnel, pf_mgr.as_mut(), log).await;
+                            emergency_fail_closed(
+                                &mut tunnel,
+                                pf_rt.as_mut().map(|p| &mut p.mgr),
+                                &mut wg_counters,
+                                log,
+                            )
+                            .await;
                             return Err(msg);
                         }
                         TunnelAction::Recreate => {
@@ -1224,19 +816,25 @@ pub async fn run_with_server(
                                 if let Some(line) = outage.on_recreate_failed(Instant::now()) {
                                     log(&line);
                                 }
-                                emergency_fail_closed(&mut tunnel, pf_mgr.as_mut(), log).await;
+                                emergency_fail_closed(
+                                    &mut tunnel,
+                                    pf_rt.as_mut().map(|p| &mut p.mgr),
+                                    &mut wg_counters,
+                                    log,
+                                )
+                                .await;
                                 return Err(format!("wg0 recreation failed: {e}"));
                             }
                             recreated = true;
                             watchdog.mark_recreated(Instant::now());
                             log("wg0 recreated");
-                            if let Some(mgr) = pf_mgr.as_mut() {
+                            if let Some(pf) = pf_rt.as_mut() {
                                 next_pf_at = Some(
                                     step_pf(
-                                        mgr,
+                                        pf,
                                         &mut tunnel,
                                         &mut outage,
-                                        &mut pf_watchdog,
+                                        &mut wg_counters,
                                         false,
                                         &mut data_plane_degraded,
                                         log,
@@ -1260,13 +858,13 @@ pub async fn run_with_server(
                     crate::telemetry_persist::insert_pf(
                         &mut snapshot,
                         port_file.as_deref(),
-                        Some(pf_mgr.as_ref().and_then(|mgr| mgr.active_port())),
+                        Some(pf_rt.as_ref().and_then(|p| p.mgr.active_port())),
                     );
                     if let Some(sample) = counters {
                         snapshot["wg_rx_bytes"] = sample.rx_bytes.into();
                         snapshot["wg_tx_bytes"] = sample.tx_bytes.into();
                     }
-                    if let Some(counters) = generation {
+                    if let Some(counters) = wg_counters.current() {
                         counters.insert(&mut snapshot);
                     }
                     let start = now.saturating_sub(WINDOW_S);
@@ -1302,6 +900,8 @@ pub async fn run_with_server(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pia::pf::PfStepFailure;
+    use std::time::UNIX_EPOCH;
 
     #[test]
     fn initial_never_handshake_triggers_fast_reconnect_at_15s() {
@@ -2055,5 +1655,140 @@ mod tests {
             assert_eq!(pf.on_failure(base + stale, false, true), PfHealthAction::Ok);
             assert!(pf.first_failure_at.is_none());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fail_closed_ordering_is_not_delayed_by_stalled_persistence() {
+        use crate::telemetry::InterfaceCounters;
+        use crate::telemetry_counters::CounterRecorder;
+        use std::sync::{Arc, Condvar, Mutex};
+
+        let dir = std::env::temp_dir().join(format!("run-fail-closed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("wg-counters.json");
+
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let gate = Arc::new((Mutex::new(true), Condvar::new()));
+        let events_bg = Arc::clone(&events);
+        let gate_bg = Arc::clone(&gate);
+
+        let mut rec = CounterRecorder::with_persister(state, move |_path, snap| {
+            events_bg
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push("persist_begin".into());
+            let mut g = gate_bg
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while *g {
+                g = gate_bg
+                    .1
+                    .wait(g)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            events_bg
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(format!(
+                    "persist_end:{}:{}",
+                    snap.cumulative_rx_bytes, snap.cumulative_tx_bytes
+                ));
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let t0 = Instant::now();
+            rec.observe(
+                InterfaceCounters {
+                    rx_bytes: 1_000,
+                    tx_bytes: 400,
+                },
+                false,
+                t0,
+            );
+            rec.observe(
+                InterfaceCounters {
+                    rx_bytes: 1_500,
+                    tx_bytes: 600,
+                },
+                false,
+                t0,
+            );
+            assert!(t0.elapsed() < Duration::from_millis(200));
+
+            let ev_fail = Arc::clone(&events);
+            let fc_start = Instant::now();
+            let mut noop_log = |_: &str| {};
+            fail_closed_sequence(
+                &mut rec,
+                || {
+                    ev_fail
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push("sample".into());
+                    Some(InterfaceCounters {
+                        rx_bytes: 2_500,
+                        tx_bytes: 900,
+                    })
+                },
+                |_| {
+                    ev_fail
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push("remove_port_file".into());
+                },
+                || async {
+                    ev_fail
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push("tunnel_down".into());
+                },
+                |_| {
+                    ev_fail
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push("apply_drop_all".into());
+                },
+                Duration::ZERO,
+                &mut noop_log,
+            )
+            .await;
+            assert!(fc_start.elapsed() < Duration::from_millis(200));
+        });
+
+        let log = events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let pos = |name: &str| log.iter().position(|e| e == name).unwrap();
+        assert!(pos("sample") < pos("remove_port_file"));
+        assert!(pos("remove_port_file") < pos("tunnel_down"));
+        assert!(pos("tunnel_down") < pos("apply_drop_all"));
+        assert!(!log.iter().any(|e| e.starts_with("persist_end")));
+
+        {
+            let mut g = gate
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *g = false;
+            gate.1.notify_all();
+        }
+        rec.persist_unsaved(Duration::from_secs(2));
+        let log = events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(log.iter().any(|e| e == "persist_end:2500:900"));
+        let cur = rec.current().unwrap();
+        assert_eq!(cur.cumulative_rx_bytes, 2_500);
+        assert_eq!(cur.cumulative_tx_bytes, 900);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

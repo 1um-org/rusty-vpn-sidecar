@@ -9,8 +9,9 @@ async fn shutdown_cleanup(
     netns_path: Option<&std::path::Path>,
 ) {
     use vpn_sidecar::tunnel::KernelTunnel;
-    use vpn_sidecar::{firewall, health, netns, pia};
+    use vpn_sidecar::{firewall, health, netns, pia, telemetry, telemetry_counters};
 
+    let wg_sample = telemetry::read_interface_counters("wg0");
     health::set_data_plane_degraded(false);
     if let Some(path) = netns_path {
         if let Err(e) = netns::remove(path) {
@@ -31,6 +32,12 @@ async fn shutdown_cleanup(
     match firewall::apply_drop_all() {
         Ok(()) => eprintln!("vpn-sidecar: {prefix}: drop-all firewall applied"),
         Err(e) => eprintln!("vpn-sidecar: {prefix}: drop-all firewall failed: {e}"),
+    }
+    if let Some(sample) = wg_sample {
+        telemetry_counters::persist_sample_best_effort_default(
+            sample,
+            std::time::Duration::from_millis(250),
+        );
     }
 }
 

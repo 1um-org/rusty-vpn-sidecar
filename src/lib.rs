@@ -14,5 +14,7 @@ pub mod runfile;
 pub mod startup;
 pub mod telemetry;
 #[cfg(any(target_os = "linux", all(unix, test)))]
+pub mod telemetry_counters;
+#[cfg(any(target_os = "linux", all(unix, test)))]
 pub mod telemetry_persist;
 pub mod tunnel;

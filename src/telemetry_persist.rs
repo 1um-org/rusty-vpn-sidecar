@@ -82,6 +82,14 @@ fn open_private(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
 }
 
 pub(crate) fn atomic_private(dest: &Path, body: &[u8]) -> io::Result<()> {
+    atomic_private_with_commit(dest, body, |tmp, dst| fs::rename(tmp, dst))
+}
+
+pub(crate) fn atomic_private_with_commit(
+    dest: &Path,
+    body: &[u8],
+    commit: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
     require_regular(dest)?;
@@ -92,7 +100,7 @@ pub(crate) fn atomic_private(dest: &Path, body: &[u8]) -> io::Result<()> {
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
         file.write_all(body)?;
         file.sync_all()?;
-        fs::rename(&temp, dest)
+        commit(&temp, dest)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);
@@ -117,11 +125,11 @@ fn read_private(path: &Path, max: u64) -> io::Result<String> {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CounterState {
-    generation: u64,
-    last_rx_bytes: u64,
-    last_tx_bytes: u64,
-    cumulative_rx_bytes: u64,
-    cumulative_tx_bytes: u64,
+    pub(crate) generation: u64,
+    pub(crate) last_rx_bytes: u64,
+    pub(crate) last_tx_bytes: u64,
+    pub(crate) cumulative_rx_bytes: u64,
+    pub(crate) cumulative_tx_bytes: u64,
 }
 
 impl CounterState {
@@ -164,8 +172,12 @@ impl CounterState {
         }
     }
 
+    pub(crate) fn read_file(path: &Path) -> Option<Self> {
+        serde_json::from_str(&read_private(path, 4096).ok()?).ok()
+    }
+
     fn read(dir: &Path) -> Option<Self> {
-        serde_json::from_str(&read_private(&dir.join(COUNTERS), 4096).ok()?).ok()
+        Self::read_file(&dir.join(COUNTERS))
     }
 }
 
@@ -217,10 +229,17 @@ impl StateDir {
             .map(|(_, dir)| Self(dir))
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn counters_path(&self) -> PathBuf {
+        self.0.join(COUNTERS)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn counters(&self) -> Option<CounterState> {
         CounterState::read(&self.0)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn save_counters(&self, counters: CounterState) -> io::Result<()> {
         atomic_private(&self.0.join(COUNTERS), &serde_json::to_vec(&counters)?)
     }
