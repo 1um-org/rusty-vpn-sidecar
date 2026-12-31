@@ -140,6 +140,7 @@ run_collect() {
         out_dir="$root/snapshots/$utc_date"
         mkdir -p "$out_dir"
         [[ ! -L "$root/snapshots" && ! -L "$out_dir" ]] || return 1
+        # Same-hour reruns overwrite THH.json atomically only after validation passes.
         out_file="$out_dir/${utc_date}T${utc_hour}.json"
     else
         out_dir="$root"
@@ -719,6 +720,10 @@ run_selftest() {
     local pass=0
     local fail=0
 
+    file_mode() {
+        stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"
+    }
+
     setup_vpn_fixture() {
         local fx="$1"
         mkdir -p "$fx/bin" "$fx/proc/42/"{net,ns,fd,root/run/vpn} "$fx/proc/self/ns"
@@ -760,18 +765,24 @@ MOCK
     jq -cn --arg event "$ev1" '{ts:900,event:"coverage"}, {ts:1130,event:"re-establishing tunnel"}, {ts:1180,event:$event}' > "$state1/telemetry-events.jsonl.1"
     printf '1970-01-01T00:19:20Z vpn-sidecar: wg0 RX stalled while TX active, re-establishing tunnel\n1970-01-01T00:19:40Z vpn-sidecar: handshake fresh, tunnel recovered\n1970-01-01T00:19:40Z vpn-sidecar: %s\n' "$ev1" > "$t1/logs"
     printf '%s\n' '{"schema_version":3,"handshake_fresh":true,"data_plane_healthy":false,"pf_enabled":true,"pf_lease_valid":true,"port_file_present":true,"daemon_port_match":false,"active_outage_started_unix_s":1260,"revision":"unknown"}' > "$t1/live.json"
-    if (
+    local rc=0
+    set +e
+    (
+        set -euo pipefail
         export FIXTURE="$t1" TELEMETRY_PATH="$t1/bin:$PATH" TELEMETRY_PROC="$t1/proc"
         export TELEMETRY_ROOT="$t1/out" TELEMETRY_MOUNT="$t1" TELEMETRY_APPDATA="$t1"
         export TELEMETRY_LOCK="$t1/lock" TELEMETRY_NOW=1280 TELEMETRY_WINDOW_S=280 TELEMETRY_DAY=1970-01-01
         MODE="daily"
         run_collect
-    ) && [[ -f "$t1/out/1970-01-01.json" ]] \
-      && [[ "$(stat -f %Lp "$t1/out/1970-01-01.json" 2>/dev/null || stat -c %a "$t1/out/1970-01-01.json")" == "600" ]] \
+    )
+    rc=$?
+    set -e
+    if (( rc == 0 )) && [[ -f "$t1/out/1970-01-01.json" ]] \
+      && [[ "$(file_mode "$t1/out/1970-01-01.json")" == "600" ]] \
       && jq -e '.schema_version == 3 and .window_s == 280 and .generation == 3 and .cumulative_rx_bytes == 105 and .cumulative_tx_bytes == 159 and .transitions.open_outage and .transitions.unhealthy_secs_total == 100' "$t1/out/1970-01-01.json" >/dev/null; then
         pass=$((pass + 1))
     else
-        echo "FAIL [selftest 1]: daily mode assertion failed" >&2
+        echo "FAIL [selftest 1]: daily mode assertion failed (rc=$rc)" >&2
         fail=$((fail + 1))
     fi
 
@@ -786,7 +797,10 @@ MOCK
     printf '1970-01-01T00:00:00Z vpn-sidecar: startup complete\n1970-01-01T00:55:20Z vpn-sidecar: handshake stale, re-establishing tunnel\n' > "$t2/logs"
     printf '%s\n' '{"schema_version":3,"handshake_fresh":true,"data_plane_healthy":false,"pf_enabled":true,"pf_lease_valid":true,"port_file_present":true,"daemon_port_match":true,"active_outage_started_unix_s":3300,"revision":"unknown"}' > "$t2/live.json"
     local h1_ok=0
-    if (
+    rc=0
+    set +e
+    (
+        set -euo pipefail
         export FIXTURE="$t2" TELEMETRY_PATH="$t2/bin:$PATH" TELEMETRY_PROC="$t2/proc"
         export TELEMETRY_ROOT="$t2/out" TELEMETRY_MOUNT="$t2" TELEMETRY_APPDATA="$t2"
         export TELEMETRY_LOCK="$t2/lock" TELEMETRY_NOW=3600 TELEMETRY_DAY=1969-12-31
@@ -794,8 +808,11 @@ MOCK
         unset TELEMETRY_WINDOW_S
         MODE="hourly"
         run_collect
-    ) && [[ -f "$t2/out/snapshots/1970-01-01/1970-01-01T01.json" ]] \
-      && [[ "$(stat -f %Lp "$t2/out/snapshots/1970-01-01/1970-01-01T01.json" 2>/dev/null || stat -c %a "$t2/out/snapshots/1970-01-01/1970-01-01T01.json")" == "600" ]] \
+    )
+    rc=$?
+    set -e
+    if (( rc == 0 )) && [[ -f "$t2/out/snapshots/1970-01-01/1970-01-01T01.json" ]] \
+      && [[ "$(file_mode "$t2/out/snapshots/1970-01-01/1970-01-01T01.json")" == "600" ]] \
       && jq -e '.schema_version == 3 and .utc_date == "1970-01-01" and .window_s == 3600 and .generation == 1 and .cumulative_rx_bytes == 1100 and .cumulative_tx_bytes == 1650 and .transitions.open_outage and .transitions.unhealthy_secs_total == 300 and .transitions.last_outage_started_unix_s == 3300 and .transitions.last_outage_ended_unix_s == null' "$t2/out/snapshots/1970-01-01/1970-01-01T01.json" >/dev/null; then
         h1_ok=1
     fi
@@ -808,7 +825,10 @@ MOCK
     printf '1970-01-01T00:00:00Z vpn-sidecar: startup complete\n1970-01-01T00:55:20Z vpn-sidecar: handshake stale, re-establishing tunnel\n1970-01-01T01:05:00Z vpn-sidecar: handshake fresh, tunnel recovered\n1970-01-01T01:05:00Z vpn-sidecar: %s\n' "$ev2" > "$t2/logs"
     printf '%s\n' '{"schema_version":3,"handshake_fresh":true,"data_plane_healthy":true,"pf_enabled":true,"pf_lease_valid":true,"port_file_present":true,"daemon_port_match":true,"active_outage_started_unix_s":null,"revision":"unknown"}' > "$t2/live.json"
     local h2_ok=0
-    if (
+    rc=0
+    set +e
+    (
+        set -euo pipefail
         export FIXTURE="$t2" TELEMETRY_PATH="$t2/bin:$PATH" TELEMETRY_PROC="$t2/proc"
         export TELEMETRY_ROOT="$t2/out" TELEMETRY_MOUNT="$t2" TELEMETRY_APPDATA="$t2"
         export TELEMETRY_LOCK="$t2/lock" TELEMETRY_NOW=7200 TELEMETRY_DAY=1969-12-31
@@ -816,7 +836,10 @@ MOCK
         unset TELEMETRY_WINDOW_S
         MODE="hourly"
         run_collect
-    ) && [[ -f "$t2/out/snapshots/1970-01-01/1970-01-01T02.json" ]] \
+    )
+    rc=$?
+    set -e
+    if (( rc == 0 )) && [[ -f "$t2/out/snapshots/1970-01-01/1970-01-01T02.json" ]] \
       && jq -e '.schema_version == 3 and .utc_date == "1970-01-01" and .window_s == 3600 and .generation == 2 and .cumulative_rx_bytes == 1180 and .cumulative_tx_bytes == 1750 and (.transitions.open_outage|not) and .transitions.unhealthy_secs_total == 300 and .transitions.last_outage_started_unix_s == 3600 and .transitions.last_outage_ended_unix_s == 3900' "$t2/out/snapshots/1970-01-01/1970-01-01T02.json" >/dev/null; then
         h2_ok=1
     fi
@@ -831,22 +854,50 @@ MOCK
     echo "[selftest 3] preserve-last-good on validation failure + symlink refusal"
     local snap_h2="$t2/out/snapshots/1970-01-01/1970-01-01T02.json"
     local preserve_ok=0
+    local schema_preserve_ok=0
     if [[ -f "$snap_h2" ]]; then
         local before_cksum after_cksum
         before_cksum="$(cksum "$snap_h2" | awk '{print $1":"$2}')"
+        # First force a jq -e schema validation failure (invalid health value) to verify set -e aborts before mv
+        rc=0
+        set +e
+        (
+            set -euo pipefail
+            export FIXTURE="$t2" TELEMETRY_PATH="$t2/bin:$PATH" TELEMETRY_PROC="$t2/proc"
+            export TELEMETRY_ROOT="$t2/out" TELEMETRY_MOUNT="$t2" TELEMETRY_APPDATA="$t2"
+            export TELEMETRY_LOCK="$t2/lock" TELEMETRY_NOW=7200
+            export MOCK_HS_TS=7190 MOCK_HEALTH="bogus_health"
+            MODE="hourly"
+            run_collect
+        ) 2>/dev/null
+        rc=$?
+        set -e
+        if (( rc != 0 )); then
+            after_cksum="$(cksum "$snap_h2" | awk '{print $1":"$2}')"
+            if [[ "$before_cksum" == "$after_cksum" ]]; then
+                schema_preserve_ok=1
+            fi
+        fi
+
         # Force an invalid docker inspect output so collection fails before overwriting snap_h2
         cat > "$t2/bin/docker" <<'MOCK'
 #!/bin/bash
 exit 1
 MOCK
         chmod +x "$t2/bin/docker"
-        if ! (
+        rc=0
+        set +e
+        (
+            set -euo pipefail
             export FIXTURE="$t2" TELEMETRY_PATH="$t2/bin:$PATH" TELEMETRY_PROC="$t2/proc"
             export TELEMETRY_ROOT="$t2/out" TELEMETRY_MOUNT="$t2" TELEMETRY_APPDATA="$t2"
             export TELEMETRY_LOCK="$t2/lock" TELEMETRY_NOW=7200
             MODE="hourly"
             run_collect
-        ) 2>/dev/null; then
+        ) 2>/dev/null
+        rc=$?
+        set -e
+        if (( rc != 0 )); then
             after_cksum="$(cksum "$snap_h2" | awk '{print $1":"$2}')"
             if [[ "$before_cksum" == "$after_cksum" ]]; then
                 preserve_ok=1
@@ -857,19 +908,25 @@ MOCK
     # Symlink target refusal
     ln -s "$t2/symlink_target" "$t2/out/snapshots/1970-01-01/1970-01-01T03.json"
     local symlink_ok=0
-    if ! (
+    rc=0
+    set +e
+    (
+        set -euo pipefail
         export FIXTURE="$t2" TELEMETRY_PATH="$t2/bin:$PATH" TELEMETRY_PROC="$t2/proc"
         export TELEMETRY_ROOT="$t2/out" TELEMETRY_MOUNT="$t2" TELEMETRY_APPDATA="$t2"
         export TELEMETRY_LOCK="$t2/lock" TELEMETRY_NOW=10800
         MODE="hourly"
         run_collect
-    ) 2>/dev/null && [[ ! -e "$t2/symlink_target" ]]; then
+    ) 2>/dev/null
+    rc=$?
+    set -e
+    if (( rc != 0 )) && [[ ! -e "$t2/symlink_target" ]]; then
         symlink_ok=1
     fi
-    if (( preserve_ok == 1 && symlink_ok == 1 )); then
+    if (( schema_preserve_ok == 1 && preserve_ok == 1 && symlink_ok == 1 )); then
         pass=$((pass + 1))
     else
-        echo "FAIL [selftest 3]: preserve_ok=$preserve_ok symlink_ok=$symlink_ok" >&2
+        echo "FAIL [selftest 3]: schema_preserve_ok=$schema_preserve_ok preserve_ok=$preserve_ok symlink_ok=$symlink_ok" >&2
         fail=$((fail + 1))
     fi
 
