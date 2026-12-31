@@ -1,46 +1,58 @@
 #!/bin/bash
-# Host-side daily snapshot. Never persist raw Docker logs, IPs, ports, or WireGuard peer data.
+# Host-side daily/hourly VPN snapshot. Never persist raw Docker logs, IPs, ports, or WireGuard peer data.
 set -euo pipefail
 umask 077
 export PATH="${TELEMETRY_PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
 
-root="${TELEMETRY_ROOT:-/mnt/user/appdata/rusty-vpn-telemetry}"
-mount_root="${TELEMETRY_MOUNT:-/mnt/user}"
-appdata_dir="${TELEMETRY_APPDATA:-/mnt/user/appdata}"
-lock_file="${TELEMETRY_LOCK:-/var/run/rusty-vpn-telemetry.lock}"
-proc_root="${TELEMETRY_PROC:-/proc}"
-name="${TELEMETRY_CONTAINER:-rusty-vpn-sidecar}"
-companion="${TELEMETRY_COMPANION:-rusty-transmission}"
-window_s="${TELEMETRY_WINDOW_S:-86400}"
 SCHEMA_VERSION=3
+MODE="${TELEMETRY_MODE:-daily}"
+SELFTEST_DIR=""
+ACTIVE_TMP=""
 
-for tool in docker jq awk flock mountpoint timeout readlink mktemp chmod mv; do
-    command -v "$tool" >/dev/null 2>&1 || { printf 'rusty-vpn-telemetry: missing required tool: %s\n' "$tool" >&2; exit 1; }
+usage() {
+    cat <<'EOF'
+Usage: collect-telemetry.sh [--mode daily|hourly] [--selftest <tmpdir>]
+EOF
+}
+
+while (( $# > 0 )); do
+    case "$1" in
+        --mode)
+            (( $# >= 2 )) || { printf 'rusty-vpn-telemetry: --mode requires an argument\n' >&2; exit 2; }
+            MODE="$2"
+            shift 2
+            ;;
+        --selftest)
+            (( $# >= 2 )) || { printf 'rusty-vpn-telemetry: --selftest requires a directory argument\n' >&2; exit 2; }
+            SELFTEST_DIR="$2"
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            printf 'rusty-vpn-telemetry: unknown argument: %s\n' "$1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
 done
-[[ $window_s =~ ^[1-9][0-9]*$ ]] || { printf 'rusty-vpn-telemetry: invalid window_s\n' >&2; exit 1; }
 
-mountpoint -q "$mount_root" && [[ -d "$appdata_dir" ]] || exit 1
-mkdir -p "$root"
-[[ ! -L "$root" ]] || exit 1
-exec 9>"$lock_file"
-flock -n 9 || exit 0
+case "$MODE" in
+    daily|hourly) ;;
+    *)
+        printf 'rusty-vpn-telemetry: invalid --mode %s (expected daily or hourly)\n' "$MODE" >&2
+        exit 2
+        ;;
+esac
 
-now="${TELEMETRY_NOW:-$(date +%s)}"
-day="${TELEMETRY_DAY:-$(date +%F)}"
-[[ $now =~ ^[1-9][0-9]*$ && $day =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || exit 1
-utc_date=$(awk -v ts="$now" 'BEGIN {
-    days=int(ts/86400); z=days+719468
-    era=int(z/146097); doe=z-era*146097
-    yoe=int((doe-int(doe/1460)+int(doe/36524)-int(doe/146096))/365)
-    y=yoe+era*400; doy=doe-(365*yoe+int(yoe/4)-int(yoe/100))
-    mp=int((5*doy+2)/153); d=doy-int((153*mp+2)/5)+1
-    m=mp+(mp<10?3:-9); if (m<=2) y++
-    printf "%04d-%02d-%02d", y, m, d
-}')
-[[ ! -L "$root/$day.json" ]] || exit 1
-
-tmp=$(mktemp "$root/.snapshot.XXXXXXXX")
-trap 'unlink "$tmp" 2>/dev/null || true' EXIT
+cleanup_tmp() {
+    if [[ -n "${ACTIVE_TMP:-}" ]]; then
+        unlink "$ACTIVE_TMP" 2>/dev/null || rm -f "$ACTIVE_TMP" 2>/dev/null || true
+        ACTIVE_TMP=""
+    fi
+}
 
 parse_rfc3339() {
     awk -v ts="$1" 'BEGIN {
@@ -59,45 +71,6 @@ parse_rfc3339() {
         printf "%.0f\n", days*86400+hh*3600+mm*60+ss-sign*(oh*3600+om*60)
     }'
 }
-
-inspect() { timeout 15 docker inspect -f "$1" "$2"; }
-info=$(inspect '{{.State.Pid}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}unknown{{end}} {{.RestartCount}} {{.State.StartedAt}} {{.Created}} {{index .Config.Labels "org.opencontainers.image.revision"}}' "$name")
-read -r pid status health restarts start created rev <<< "$info"
-[[ $pid =~ ^[0-9]+$ && $restarts =~ ^[0-9]+$ && -n $status && -n $health ]] || exit 1
-[[ $rev =~ ^[a-f0-9]{40}$ ]] || rev=unknown
-created_s=$(parse_rfc3339 "$created")
-
-pf_enabled=null
-port_file=/run/vpn/forwarded_port
-configured_state_dir=""
-runtime_dir=/var/lib/vpn-sidecar
-runtime_dir_set=0
-if env_lines=$(inspect '{{range .Config.Env}}{{println .}}{{end}}' "$name" 2>/dev/null); then
-    has_pia=0; vpn_mode=""; pf_flag=""
-    while IFS= read -r kv; do
-        case "$kv" in
-            VPN_MODE=*) vpn_mode=${kv#VPN_MODE=} ;;
-            PIA_PF_ENABLED=*) pf_flag=${kv#PIA_PF_ENABLED=}; has_pia=1 ;;
-            PIA_PORT_FILE=*) pf_path=${kv#PIA_PORT_FILE=}; [[ $pf_path == /* && $pf_path != *..* ]] && port_file=$pf_path; has_pia=1 ;;
-            VPN_TELEMETRY_DIR=*) configured_state_dir=${kv#VPN_TELEMETRY_DIR=} ;;
-            VPN_TELEMETRY_RUNTIME_DIR=*) runtime_dir=${kv#VPN_TELEMETRY_RUNTIME_DIR=}; runtime_dir_set=1 ;;
-            PIA_*=*) has_pia=1 ;;
-        esac
-    done <<< "$env_lines"
-    if [[ $vpn_mode == static || ( -z $vpn_mode && $has_pia -eq 0 ) ]]; then
-        pf_enabled=false
-    else
-        case "$pf_flag" in
-            [Ff][Aa][Ll][Ss][Ee]) pf_enabled=false ;;
-            *) pf_enabled=true ;;
-        esac
-    fi
-fi
-
-have_wg_tools=0
-if command -v nsenter >/dev/null 2>&1 && command -v wg >/dev/null 2>&1; then
-    have_wg_tools=1
-fi
 
 read_safe_state() {
     local file=$1
@@ -118,175 +91,284 @@ read_counter_state() {
     fi
 }
 
-uptime=null hs_state=null hs_age=null healthy=false rx=null tx=null
-handshake_fresh=false data_plane_healthy=true pf_lease_valid=null daemon_port_match=null
-state_dir="${TELEMETRY_STATE_DIR:-}"
-counter_state='{}'
-counter_state_read=0
-active_start=null
-shared=null port=null rss_kib=null fd_count=null
-hs_latest=0 live_state_raw="" live_read_err=0
+run_collect() {
+    export PATH="${TELEMETRY_PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
+    local root="${TELEMETRY_ROOT:-/mnt/user/appdata/rusty-vpn-telemetry}"
+    local mount_root="${TELEMETRY_MOUNT:-/mnt/user}"
+    local appdata_dir="${TELEMETRY_APPDATA:-/mnt/user/appdata}"
+    local lock_file="${TELEMETRY_LOCK:-/var/run/rusty-vpn-telemetry.lock}"
+    local proc_root="${TELEMETRY_PROC:-/proc}"
+    local name="${TELEMETRY_CONTAINER:-rusty-vpn-sidecar}"
+    local companion="${TELEMETRY_COMPANION:-rusty-transmission}"
+    local default_window_s=86400
+    if [[ "$MODE" == "hourly" ]]; then
+        default_window_s=3600
+    fi
+    local window_s="${TELEMETRY_WINDOW_S:-$default_window_s}"
 
-if [[ $status == running && $pid -gt 0 ]]; then
-    start_s=$(parse_rfc3339 "$start")
-    if [[ $start_s -ge 0 && $now -ge $start_s ]]; then
-        uptime=$((now - start_s))
-    fi
-    ns=$(readlink "$proc_root/$pid/ns/net")
-    [[ $ns != "$(readlink "$proc_root/self/ns/net")" ]] || exit 1
-
-    if [[ -r "$proc_root/$pid/status" ]]; then
-        if v=$(awk '/^VmRSS:/ {print $2; exit}' "$proc_root/$pid/status") && [[ $v =~ ^[0-9]+$ ]]; then
-            rss_kib=$v
-        fi
-    fi
-    if [[ -d "$proc_root/$pid/fd" && -r "$proc_root/$pid/fd" ]]; then
-        if c=$(find "$proc_root/$pid/fd" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d '[:space:]') && [[ $c =~ ^[0-9]+$ ]]; then
-            fd_count=$c
-        fi
-    fi
-
-    if [[ $have_wg_tools -eq 1 ]]; then
-        if hs_out=$(timeout 10 nsenter -t "$pid" -n wg show wg0 latest-handshakes 2>/dev/null); then
-            hs_latest=$(printf '%s\n' "$hs_out" | awk '$2+0 > latest {latest=$2+0} END {printf "%.0f", latest+0}')
-            if [[ $hs_latest -eq 0 ]]; then
-                live_state_raw=never; hs_state='"never"'; hs_age=null; healthy=false
-            elif (( hs_latest > now + 5 )); then
-                live_state_raw=clock_skew; hs_state='"clock_skew"'; hs_age=null; healthy=false
-            elif (( now - hs_latest <= 180 )); then
-                live_state_raw=fresh; hs_state='"fresh"'
-                hs_age=$(( now > hs_latest ? now - hs_latest : 0 ))
-                healthy=true
-            else
-                live_state_raw=stale; hs_state='"stale"'
-                hs_age=$(( now - hs_latest ))
-                healthy=false
-            fi
-        else
-            if ifaces=$(timeout 10 nsenter -t "$pid" -n wg show interfaces 2>/dev/null) && ! printf '%s\n' "$ifaces" | grep -qw wg0; then
-                live_state_raw=missing; hs_state='"missing"'; hs_age=null; healthy=false
-            else
-                live_read_err=1
-            fi
-        fi
-    fi
-    container_root="$proc_root/$pid/root"
-    if [[ $runtime_dir != /* || $runtime_dir == *..* ]]; then
-        runtime_dir=/var/lib/vpn-sidecar
-        runtime_dir_set=0
-    fi
-    if [[ -z $state_dir ]]; then
-        if [[ $configured_state_dir != /* || $configured_state_dir == *..* ]]; then
-            configured_state_dir=${port_file%/*}
-        fi
-        state_dir="$container_root$configured_state_dir"
-        fallback="$container_root$runtime_dir"
-        if [[ "$fallback/telemetry-events.jsonl" -nt "$state_dir/telemetry-events.jsonl" ||
-              ( ! -f "$state_dir/telemetry-events.jsonl" && ! -f "$state_dir/wg-counters.json" ) ]]; then
-            state_dir="$container_root$runtime_dir"
-        fi
-    fi
-    # Read persisted wg-counters.json before live /proc/<pid>/net/dev so a
-    # concurrent supervisor checkpoint between the two reads cannot look like a reset.
-    counter_state=$(read_counter_state "$state_dir")
-    counter_state_read=1
-    if [[ -r "$proc_root/$pid/net/dev" ]]; then
-        if stats=$(awk '
-            {
-                sub(/^[[:space:]]+/, "")
-                if ($0 ~ /^wg0:/) {
-                    sub(/^wg0:[[:space:]]*/, "")
-                    printf "%.0f %.0f", $1+0, $9+0
-                    exit
-                }
-            }' "$proc_root/$pid/net/dev"); then
-            if [[ -n $stats ]]; then read -r rx tx <<< "$stats"; fi
-        fi
-    fi
-
-    if [[ $pf_enabled == true ]]; then
-        port=false
-        if [[ -s "$proc_root/$pid/root$port_file" ]]; then port=true; fi
-    fi
-    if other=$(inspect '{{.State.Pid}}' "$companion" 2>/dev/null) && [[ $other =~ ^[1-9][0-9]*$ ]]; then
-        shared=false
-        if [[ $(readlink "$proc_root/$other/ns/net" 2>/dev/null || true) == "$ns" ]]; then shared=true; fi
-    fi
-    for marker_dir in "$runtime_dir" $([[ $runtime_dir_set -eq 0 && -n ${port_file%/*} ]] && printf '%s\n' "${port_file%/*}"); do
-        marker="$container_root$marker_dir/data-plane-degraded"
-        if [[ -f $marker && ! -L $marker ]]; then
-            data_plane_healthy=false
-            break
-        fi
+    local tool
+    for tool in docker jq awk flock mountpoint timeout readlink mktemp chmod mv; do
+        command -v "$tool" >/dev/null 2>&1 || { printf 'rusty-vpn-telemetry: missing required tool: %s\n' "$tool" >&2; return 1; }
     done
-    if native=$(timeout 10 docker exec "$name" vpn-sidecar telemetry 2>/dev/null) &&
-        live=$(jq -er --argjson schema "$SCHEMA_VERSION" '
-            def b: . == null or type == "boolean";
-            select(.schema_version == $schema and (.handshake_fresh | type == "boolean")
-                and (.data_plane_healthy | type == "boolean")
-                and (.pf_enabled | b) and (.pf_lease_valid | b)
-                and (.port_file_present | b) and (.daemon_port_match | b)
-                and (.active_outage_started_unix_s | . == null or (type == "number" and . >= 0 and floor == .))
-                and (.revision | type == "string" and (. == "unknown" or test("^[a-f0-9]{40}$"))))
-            | [.data_plane_healthy,.pf_enabled,.pf_lease_valid,.port_file_present,
-                .daemon_port_match,.active_outage_started_unix_s,.revision] | map(tostring) | join(" ")
-        ' <<< "$native" 2>/dev/null); then
-        read -r data_plane_healthy native_pf pf_lease_valid native_port daemon_port_match active_start native_rev <<< "$live"
-        if [[ $pf_enabled == null || $native_pf != null ]]; then pf_enabled=$native_pf; fi
-        if [[ $port == null || $native_port != null ]]; then port=$native_port; fi
-        if [[ $rev == unknown ]]; then rev=$native_rev; fi
-        if [[ $active_start != null && $active_start -gt $now ]]; then active_start=$now; fi
-        if [[ $hs_state == null ]] && wireguard=$(jq -er '
-            def age: type == "number" and . >= 0 and floor == .;
-            select(
-                (.handshake_fresh and .handshake_state == "fresh" and (.handshake_age_s | age and . <= 180))
-                or ((.handshake_fresh|not) and .handshake_state == "stale" and (.handshake_age_s | age and . > 180))
-                or ((.handshake_fresh|not) and (.handshake_state | IN("never","missing","clock_skew")) and .handshake_age_s == null)
-            )
-            | [.handshake_state,.handshake_age_s] | map(tostring) | join(" ")
-        ' <<< "$native"); then
-            read -r live_state_raw hs_age <<< "$wireguard"
-            hs_state="\"$live_state_raw\""
-            live_read_err=0
-            if [[ $hs_age != null && $hs_age -le $now ]]; then hs_latest=$((now - hs_age)); fi
+    [[ $window_s =~ ^[1-9][0-9]*$ ]] || { printf 'rusty-vpn-telemetry: invalid window_s\n' >&2; return 1; }
+
+    mountpoint -q "$mount_root" && [[ -d "$appdata_dir" ]] || return 1
+    mkdir -p "$root"
+    [[ ! -L "$root" ]] || return 1
+    exec 9>"$lock_file"
+    flock -w 30 9 || return 0
+
+    local now="${TELEMETRY_NOW:-$(date +%s)}"
+    local day="${TELEMETRY_DAY:-$(date +%F)}"
+    [[ $now =~ ^[1-9][0-9]*$ && $day =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || return 1
+    local utc_date utc_hour
+    read -r utc_date utc_hour < <(awk -v ts="$now" 'BEGIN {
+        days=int(ts/86400); sec_of_day=ts - days*86400
+        hh=int(sec_of_day/3600)
+        z=days+719468
+        era=int(z/146097); doe=z-era*146097
+        yoe=int((doe-int(doe/1460)+int(doe/36524)-int(doe/146096))/365)
+        y=yoe+era*400; doy=doe-(365*yoe+int(yoe/4)-int(yoe/100))
+        mp=int((5*doy+2)/153); d=doy-int((153*mp+2)/5)+1
+        m=mp+(mp<10?3:-9); if (m<=2) y++
+        printf "%04d-%02d-%02d %02d\n", y, m, d, hh
+    }')
+
+    local out_dir out_file
+    if [[ "$MODE" == "hourly" ]]; then
+        [[ ! -L "$root/snapshots" ]] || return 1
+        out_dir="$root/snapshots/$utc_date"
+        mkdir -p "$out_dir"
+        [[ ! -L "$root/snapshots" && ! -L "$out_dir" ]] || return 1
+        out_file="$out_dir/${utc_date}T${utc_hour}.json"
+    else
+        out_dir="$root"
+        out_file="$root/$day.json"
+    fi
+    [[ ! -L "$out_file" ]] || return 1
+
+    local tmp
+    tmp=$(mktemp "$out_dir/.snapshot.XXXXXXXX")
+    ACTIVE_TMP="$tmp"
+    if [[ -z "$SELFTEST_DIR" ]]; then
+        trap cleanup_tmp EXIT
+    fi
+
+    inspect() { timeout 15 docker inspect -f "$1" "$2"; }
+    local info pid status health restarts start created rev
+    info=$(inspect '{{.State.Pid}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}unknown{{end}} {{.RestartCount}} {{.State.StartedAt}} {{.Created}} {{index .Config.Labels "org.opencontainers.image.revision"}}' "$name")
+    read -r pid status health restarts start created rev <<< "$info"
+    [[ $pid =~ ^[0-9]+$ && $restarts =~ ^[0-9]+$ && -n $status && -n $health ]] || return 1
+    [[ $rev =~ ^[a-f0-9]{40}$ ]] || rev=unknown
+    local created_s
+    created_s=$(parse_rfc3339 "$created")
+
+    local pf_enabled=null
+    local port_file=/run/vpn/forwarded_port
+    local configured_state_dir=""
+    local runtime_dir=/var/lib/vpn-sidecar
+    local runtime_dir_set=0
+    local env_lines has_pia vpn_mode pf_flag kv pf_path
+    if env_lines=$(inspect '{{range .Config.Env}}{{println .}}{{end}}' "$name" 2>/dev/null); then
+        has_pia=0; vpn_mode=""; pf_flag=""
+        while IFS= read -r kv; do
+            case "$kv" in
+                VPN_MODE=*) vpn_mode=${kv#VPN_MODE=} ;;
+                PIA_PF_ENABLED=*) pf_flag=${kv#PIA_PF_ENABLED=}; has_pia=1 ;;
+                PIA_PORT_FILE=*) pf_path=${kv#PIA_PORT_FILE=}; [[ $pf_path == /* && $pf_path != *..* ]] && port_file=$pf_path; has_pia=1 ;;
+                VPN_TELEMETRY_DIR=*) configured_state_dir=${kv#VPN_TELEMETRY_DIR=} ;;
+                VPN_TELEMETRY_RUNTIME_DIR=*) runtime_dir=${kv#VPN_TELEMETRY_RUNTIME_DIR=}; runtime_dir_set=1 ;;
+                PIA_*=*) has_pia=1 ;;
+            esac
+        done <<< "$env_lines"
+        if [[ $vpn_mode == static || ( -z $vpn_mode && $has_pia -eq 0 ) ]]; then
+            pf_enabled=false
+        else
+            case "$pf_flag" in
+                [Ff][Aa][Ll][Ss][Ee]) pf_enabled=false ;;
+                *) pf_enabled=true ;;
+            esac
         fi
     fi
-    [[ $(inspect '{{.State.Pid}}' "$name") == "$pid" ]] || exit 1
-fi
 
-if [[ $hs_state == '"fresh"' ]]; then handshake_fresh=true; fi
-healthy=false
-if [[ $handshake_fresh == true && $data_plane_healthy == true ]]; then healthy=true; fi
+    local have_wg_tools=0
+    if command -v nsenter >/dev/null 2>&1 && command -v wg >/dev/null 2>&1; then
+        have_wg_tools=1
+    fi
 
-if [[ $counter_state_read -eq 0 && -n $state_dir ]]; then
-    counter_state=$(read_counter_state "$state_dir")
-fi
-counter_state=$(jq -cn --argjson saved "$counter_state" --argjson rx "$rx" --argjson tx "$tx" '
-    if $rx == null or $tx == null then $saved
-    elif $saved.generation == null then
-        {generation:1,cumulative_rx_bytes:$rx,cumulative_tx_bytes:$tx,last_rx_bytes:$rx,last_tx_bytes:$tx}
-    else
-        ($rx < $saved.last_rx_bytes or $tx < $saved.last_tx_bytes) as $reset
-        | {generation:($saved.generation + (if $reset then 1 else 0 end)),
-           cumulative_rx_bytes:($saved.cumulative_rx_bytes + (if $reset then $rx else $rx - $saved.last_rx_bytes end)),
-           cumulative_tx_bytes:($saved.cumulative_tx_bytes + (if $reset then $tx else $tx - $saved.last_tx_bytes end)),
-           last_rx_bytes:$rx,last_tx_bytes:$tx}
-    end')
+    local uptime=null hs_state=null hs_age=null healthy=false rx=null tx=null
+    local handshake_fresh=false data_plane_healthy=true pf_lease_valid=null daemon_port_match=null
+    local state_dir="${TELEMETRY_STATE_DIR:-}"
+    local counter_state='{}'
+    local counter_state_read=0
+    local active_start=null
+    local shared=null port=null rss_kib=null fd_count=null
+    local hs_latest=0 live_state_raw="" live_read_err=0
+    local start_s ns v c hs_out ifaces container_root fallback stats other marker_dir marker native live
+    local native_pf native_port native_rev wireguard
 
-window_start=$(( now > window_s ? now - window_s : 0 ))
-transition_rows() {
-    if [[ -n $state_dir ]]; then
-        for journal in "$state_dir/telemetry-events.jsonl.1" "$state_dir/telemetry-events.jsonl"; do
-            read_safe_state "$journal" | sed 's/^/P /'
+    if [[ $status == running && $pid -gt 0 ]]; then
+        start_s=$(parse_rfc3339 "$start")
+        if [[ $start_s -ge 0 && $now -ge $start_s ]]; then
+            uptime=$((now - start_s))
+        fi
+        ns=$(readlink "$proc_root/$pid/ns/net")
+        [[ $ns != "$(readlink "$proc_root/self/ns/net")" ]] || return 1
+
+        if [[ -r "$proc_root/$pid/status" ]]; then
+            if v=$(awk '/^VmRSS:/ {print $2; exit}' "$proc_root/$pid/status") && [[ $v =~ ^[0-9]+$ ]]; then
+                rss_kib=$v
+            fi
+        fi
+        if [[ -d "$proc_root/$pid/fd" && -r "$proc_root/$pid/fd" ]]; then
+            if c=$(find "$proc_root/$pid/fd" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d '[:space:]') && [[ $c =~ ^[0-9]+$ ]]; then
+                fd_count=$c
+            fi
+        fi
+
+        if [[ $have_wg_tools -eq 1 ]]; then
+            if hs_out=$(timeout 10 nsenter -t "$pid" -n wg show wg0 latest-handshakes 2>/dev/null); then
+                hs_latest=$(printf '%s\n' "$hs_out" | awk '$2+0 > latest {latest=$2+0} END {printf "%.0f", latest+0}')
+                if [[ $hs_latest -eq 0 ]]; then
+                    live_state_raw=never; hs_state='"never"'; hs_age=null; healthy=false
+                elif (( hs_latest > now + 5 )); then
+                    live_state_raw=clock_skew; hs_state='"clock_skew"'; hs_age=null; healthy=false
+                elif (( now - hs_latest <= 180 )); then
+                    live_state_raw=fresh; hs_state='"fresh"'
+                    hs_age=$(( now > hs_latest ? now - hs_latest : 0 ))
+                    healthy=true
+                else
+                    live_state_raw=stale; hs_state='"stale"'
+                    hs_age=$(( now - hs_latest ))
+                    healthy=false
+                fi
+            else
+                if ifaces=$(timeout 10 nsenter -t "$pid" -n wg show interfaces 2>/dev/null) && ! printf '%s\n' "$ifaces" | grep -qw wg0; then
+                    live_state_raw=missing; hs_state='"missing"'; hs_age=null; healthy=false
+                else
+                    live_read_err=1
+                fi
+            fi
+        fi
+        container_root="$proc_root/$pid/root"
+        if [[ $runtime_dir != /* || $runtime_dir == *..* ]]; then
+            runtime_dir=/var/lib/vpn-sidecar
+            runtime_dir_set=0
+        fi
+        if [[ -z $state_dir ]]; then
+            if [[ $configured_state_dir != /* || $configured_state_dir == *..* ]]; then
+                configured_state_dir=${port_file%/*}
+            fi
+            state_dir="$container_root$configured_state_dir"
+            fallback="$container_root$runtime_dir"
+            if [[ "$fallback/telemetry-events.jsonl" -nt "$state_dir/telemetry-events.jsonl" ||
+                  ( ! -f "$state_dir/telemetry-events.jsonl" && ! -f "$state_dir/wg-counters.json" ) ]]; then
+                state_dir="$container_root$runtime_dir"
+            fi
+        fi
+        # Read persisted wg-counters.json before live /proc/<pid>/net/dev so a
+        # concurrent supervisor checkpoint between the two reads cannot look like a reset.
+        counter_state=$(read_counter_state "$state_dir")
+        counter_state_read=1
+        if [[ -r "$proc_root/$pid/net/dev" ]]; then
+            if stats=$(awk '
+                {
+                    sub(/^[[:space:]]+/, "")
+                    if ($0 ~ /^wg0:/) {
+                        sub(/^wg0:[[:space:]]*/, "")
+                        printf "%.0f %.0f", $1+0, $9+0
+                        exit
+                    }
+                }' "$proc_root/$pid/net/dev"); then
+                if [[ -n $stats ]]; then read -r rx tx <<< "$stats"; fi
+            fi
+        fi
+
+        if [[ $pf_enabled == true ]]; then
+            port=false
+            if [[ -s "$proc_root/$pid/root$port_file" ]]; then port=true; fi
+        fi
+        if other=$(inspect '{{.State.Pid}}' "$companion" 2>/dev/null) && [[ $other =~ ^[1-9][0-9]*$ ]]; then
+            shared=false
+            if [[ $(readlink "$proc_root/$other/ns/net" 2>/dev/null || true) == "$ns" ]]; then shared=true; fi
+        fi
+        for marker_dir in "$runtime_dir" $([[ $runtime_dir_set -eq 0 && -n ${port_file%/*} ]] && printf '%s\n' "${port_file%/*}"); do
+            marker="$container_root$marker_dir/data-plane-degraded"
+            if [[ -f $marker && ! -L $marker ]]; then
+                data_plane_healthy=false
+                break
+            fi
         done
+        if native=$(timeout 10 docker exec "$name" vpn-sidecar telemetry 2>/dev/null) &&
+            live=$(jq -er --argjson schema "$SCHEMA_VERSION" '
+                def b: . == null or type == "boolean";
+                select(.schema_version == $schema and (.handshake_fresh | type == "boolean")
+                    and (.data_plane_healthy | type == "boolean")
+                    and (.pf_enabled | b) and (.pf_lease_valid | b)
+                    and (.port_file_present | b) and (.daemon_port_match | b)
+                    and (.active_outage_started_unix_s | . == null or (type == "number" and . >= 0 and floor == .))
+                    and (.revision | type == "string" and (. == "unknown" or test("^[a-f0-9]{40}$"))))
+                | [.data_plane_healthy,.pf_enabled,.pf_lease_valid,.port_file_present,
+                    .daemon_port_match,.active_outage_started_unix_s,.revision] | map(tostring) | join(" ")
+            ' <<< "$native" 2>/dev/null); then
+            read -r data_plane_healthy native_pf pf_lease_valid native_port daemon_port_match active_start native_rev <<< "$live"
+            if [[ $pf_enabled == null || $native_pf != null ]]; then pf_enabled=$native_pf; fi
+            if [[ $port == null || $native_port != null ]]; then port=$native_port; fi
+            if [[ $rev == unknown ]]; then rev=$native_rev; fi
+            if [[ $active_start != null && $active_start -gt $now ]]; then active_start=$now; fi
+            if [[ $hs_state == null ]] && wireguard=$(jq -er '
+                def age: type == "number" and . >= 0 and floor == .;
+                select(
+                    (.handshake_fresh and .handshake_state == "fresh" and (.handshake_age_s | age and . <= 180))
+                    or ((.handshake_fresh|not) and .handshake_state == "stale" and (.handshake_age_s | age and . > 180))
+                    or ((.handshake_fresh|not) and (.handshake_state | IN("never","missing","clock_skew")) and .handshake_age_s == null)
+                )
+                | [.handshake_state,.handshake_age_s] | map(tostring) | join(" ")
+            ' <<< "$native"); then
+                read -r live_state_raw hs_age <<< "$wireguard"
+                hs_state="\"$live_state_raw\""
+                live_read_err=0
+                if [[ $hs_age != null && $hs_age -le $now ]]; then hs_latest=$((now - hs_age)); fi
+            fi
+        fi
+        [[ $(inspect '{{.State.Pid}}' "$name") == "$pid" ]] || return 1
     fi
-    # Read the retained window (including the prefix used to infer already open outages).
-    if ! timeout 60 docker logs --timestamps --until "$now" "$name" 2>&1 | sed 's/^/L /'; then
-        printf 'L invalid\n'
-    fi
-}
 
-transitions=$(transition_rows | jq -Rrc '
+    if [[ $hs_state == '"fresh"' ]]; then handshake_fresh=true; fi
+    healthy=false
+    if [[ $handshake_fresh == true && $data_plane_healthy == true ]]; then healthy=true; fi
+
+    if [[ $counter_state_read -eq 0 && -n $state_dir ]]; then
+        counter_state=$(read_counter_state "$state_dir")
+    fi
+    counter_state=$(jq -cn --argjson saved "$counter_state" --argjson rx "$rx" --argjson tx "$tx" '
+        if $rx == null or $tx == null then $saved
+        elif $saved.generation == null then
+            {generation:1,cumulative_rx_bytes:$rx,cumulative_tx_bytes:$tx,last_rx_bytes:$rx,last_tx_bytes:$tx}
+        else
+            ($rx < $saved.last_rx_bytes or $tx < $saved.last_tx_bytes) as $reset
+            | {generation:($saved.generation + (if $reset then 1 else 0 end)),
+               cumulative_rx_bytes:($saved.cumulative_rx_bytes + (if $reset then $rx else $rx - $saved.last_rx_bytes end)),
+               cumulative_tx_bytes:($saved.cumulative_tx_bytes + (if $reset then $tx else $tx - $saved.last_tx_bytes end)),
+               last_rx_bytes:$rx,last_tx_bytes:$tx}
+        end')
+
+    local window_start=$(( now > window_s ? now - window_s : 0 ))
+    transition_rows() {
+        local journal
+        if [[ -n $state_dir ]]; then
+            for journal in "$state_dir/telemetry-events.jsonl.1" "$state_dir/telemetry-events.jsonl"; do
+                read_safe_state "$journal" | sed 's/^/P /'
+            done
+        fi
+        # Read the retained window (including the prefix used to infer already open outages).
+        if ! timeout 60 docker logs --timestamps --until "$now" "$name" 2>&1 | sed 's/^/L /'; then
+            printf 'L invalid\n'
+        fi
+    }
+
+    local transitions
+    transitions=$(transition_rows | jq -Rrc '
     def nnint: type == "number" and . >= 0 and floor == .;
     def counts: . == null or nnint;
     def row($source; $stamp; $event):
@@ -616,6 +698,191 @@ jq -e '
     and ([.. | strings | test("[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+")] | any | not)
 ' --argjson schema "$SCHEMA_VERSION" --argjson window_cap "$window_s" "$tmp" >/dev/null
 
-chmod 0600 "$tmp"
-mv -f "$tmp" "$root/$day.json"
-trap - EXIT
+    chmod 0600 "$tmp"
+    mv -f "$tmp" "$out_file"
+    ACTIVE_TMP=""
+    if [[ -z "$SELFTEST_DIR" ]]; then
+        trap - EXIT
+    fi
+}
+
+run_selftest() {
+    local tmpdir="$1"
+    if [[ ! -d "$tmpdir" ]]; then
+        printf 'rusty-vpn-telemetry: selftest tmpdir does not exist: %s\n' "$tmpdir" >&2
+        exit 2
+    fi
+    local work="$tmpdir/work"
+    rm -rf "$work"
+    mkdir -p "$work"
+
+    local pass=0
+    local fail=0
+
+    setup_vpn_fixture() {
+        local fx="$1"
+        mkdir -p "$fx/bin" "$fx/proc/42/"{net,ns,fd,root/run/vpn} "$fx/proc/self/ns"
+        ln -s net42 "$fx/proc/42/ns/net"
+        ln -s net0 "$fx/proc/self/ns/net"
+        printf 'VmRSS:\t2048 kB\n' > "$fx/proc/42/status"
+        printf '#!/bin/bash\nexit 0\n' > "$fx/bin/flock"
+        cp "$fx/bin/flock" "$fx/bin/mountpoint"
+        printf '#!/bin/bash\nshift\nexec "$@"\n' > "$fx/bin/timeout"
+        cat > "$fx/bin/nsenter" <<'MOCK'
+#!/bin/bash
+printf 'redacted-key %s\n' "${MOCK_HS_TS:-1270}"
+MOCK
+        cp "$fx/bin/flock" "$fx/bin/wg"
+        cat > "$fx/bin/docker" <<'MOCK'
+#!/bin/bash
+case "$1:$2" in
+  logs:*) cat "$FIXTURE/logs" ;;
+  exec:*) cat "$FIXTURE/live.json" ;;
+  inspect:-f)
+    case "$3" in
+      *State.Status*) printf '42 running %s 1 %s %s %s\n' "${MOCK_HEALTH:-unhealthy}" "${MOCK_STARTED_AT:-1970-01-01T00:18:20Z}" "${MOCK_CREATED_AT:-1970-01-01T00:18:20Z}" "${MOCK_REV:-unknown}" ;;
+      *Config.Env*) printf 'VPN_MODE=pia\n' ;;
+      *) [[ "$4" != rusty-transmission ]] && printf '42\n' ;;
+    esac ;;
+esac
+MOCK
+        chmod +x "$fx/bin/"*
+    }
+
+    # Selftest 1: default daily mode compatibility + schema v3 + counter reset + perms
+    echo "[selftest 1] daily mode compatibility + counter reset + schema v3"
+    local t1="$work/t1"
+    setup_vpn_fixture "$t1"
+    printf '  wg0: 5 0 0 0 0 0 0 0 9 0 0 0 0 0 0 0\n' > "$t1/proc/42/net/dev"
+    local state1="$t1/proc/42/root/run/vpn"
+    printf '%s\n' '{"generation":2,"last_rx_bytes":30,"last_tx_bytes":50,"cumulative_rx_bytes":100,"cumulative_tx_bytes":150}' > "$state1/wg-counters.json"
+    local ev1='outage_transition {"started_unix_s":1100,"duration_s":80,"detection_delay_s":30,"trigger":"rx_stall","outcome":"recovered","reestablishes":2,"reestablish_failures":1,"pf_transient_failures":1,"pf_closed_failures":1}'
+    jq -cn --arg event "$ev1" '{ts:900,event:"coverage"}, {ts:1130,event:"re-establishing tunnel"}, {ts:1180,event:$event}' > "$state1/telemetry-events.jsonl.1"
+    printf '1970-01-01T00:19:20Z vpn-sidecar: wg0 RX stalled while TX active, re-establishing tunnel\n1970-01-01T00:19:40Z vpn-sidecar: handshake fresh, tunnel recovered\n1970-01-01T00:19:40Z vpn-sidecar: %s\n' "$ev1" > "$t1/logs"
+    printf '%s\n' '{"schema_version":3,"handshake_fresh":true,"data_plane_healthy":false,"pf_enabled":true,"pf_lease_valid":true,"port_file_present":true,"daemon_port_match":false,"active_outage_started_unix_s":1260,"revision":"unknown"}' > "$t1/live.json"
+    if (
+        export FIXTURE="$t1" TELEMETRY_PATH="$t1/bin:$PATH" TELEMETRY_PROC="$t1/proc"
+        export TELEMETRY_ROOT="$t1/out" TELEMETRY_MOUNT="$t1" TELEMETRY_APPDATA="$t1"
+        export TELEMETRY_LOCK="$t1/lock" TELEMETRY_NOW=1280 TELEMETRY_WINDOW_S=280 TELEMETRY_DAY=1970-01-01
+        MODE="daily"
+        run_collect
+    ) && [[ -f "$t1/out/1970-01-01.json" ]] \
+      && [[ "$(stat -f %Lp "$t1/out/1970-01-01.json" 2>/dev/null || stat -c %a "$t1/out/1970-01-01.json")" == "600" ]] \
+      && jq -e '.schema_version == 3 and .window_s == 280 and .generation == 3 and .cumulative_rx_bytes == 105 and .cumulative_tx_bytes == 159 and .transitions.open_outage and .transitions.unhealthy_secs_total == 100' "$t1/out/1970-01-01.json" >/dev/null; then
+        pass=$((pass + 1))
+    else
+        echo "FAIL [selftest 1]: daily mode assertion failed" >&2
+        fail=$((fail + 1))
+    fi
+
+    # Selftest 2: hourly mode across 2 hours with cross-hour outage + counter progression
+    echo "[selftest 2] hourly mode snapshots/YYYY-MM-DD/YYYY-MM-DDTHH.json + cross-hour outage"
+    local t2="$work/t2"
+    setup_vpn_fixture "$t2"
+    local state2="$t2/proc/42/root/run/vpn"
+    printf '  wg0: 200 0 0 0 0 0 0 0 300 0 0 0 0 0 0 0\n' > "$t2/proc/42/net/dev"
+    printf '%s\n' '{"generation":1,"last_rx_bytes":100,"last_tx_bytes":150,"cumulative_rx_bytes":1000,"cumulative_tx_bytes":1500}' > "$state2/wg-counters.json"
+    jq -cn '{ts:0,event:"coverage"}, {ts:3320,event:"re-establishing tunnel"}' > "$state2/telemetry-events.jsonl"
+    printf '1970-01-01T00:00:00Z vpn-sidecar: startup complete\n1970-01-01T00:55:20Z vpn-sidecar: handshake stale, re-establishing tunnel\n' > "$t2/logs"
+    printf '%s\n' '{"schema_version":3,"handshake_fresh":true,"data_plane_healthy":false,"pf_enabled":true,"pf_lease_valid":true,"port_file_present":true,"daemon_port_match":true,"active_outage_started_unix_s":3300,"revision":"unknown"}' > "$t2/live.json"
+    local h1_ok=0
+    if (
+        export FIXTURE="$t2" TELEMETRY_PATH="$t2/bin:$PATH" TELEMETRY_PROC="$t2/proc"
+        export TELEMETRY_ROOT="$t2/out" TELEMETRY_MOUNT="$t2" TELEMETRY_APPDATA="$t2"
+        export TELEMETRY_LOCK="$t2/lock" TELEMETRY_NOW=3600 TELEMETRY_DAY=1969-12-31
+        export MOCK_HS_TS=3590 MOCK_STARTED_AT="1970-01-01T00:00:00Z" MOCK_CREATED_AT="1970-01-01T00:00:00Z"
+        unset TELEMETRY_WINDOW_S
+        MODE="hourly"
+        run_collect
+    ) && [[ -f "$t2/out/snapshots/1970-01-01/1970-01-01T01.json" ]] \
+      && [[ "$(stat -f %Lp "$t2/out/snapshots/1970-01-01/1970-01-01T01.json" 2>/dev/null || stat -c %a "$t2/out/snapshots/1970-01-01/1970-01-01T01.json")" == "600" ]] \
+      && jq -e '.schema_version == 3 and .utc_date == "1970-01-01" and .window_s == 3600 and .generation == 1 and .cumulative_rx_bytes == 1100 and .cumulative_tx_bytes == 1650 and .transitions.open_outage and .transitions.unhealthy_secs_total == 300 and .transitions.last_outage_started_unix_s == 3300 and .transitions.last_outage_ended_unix_s == null' "$t2/out/snapshots/1970-01-01/1970-01-01T01.json" >/dev/null; then
+        h1_ok=1
+    fi
+
+    # Hour 02: container reset + recovery at 3900 (01:05:00Z)
+    printf '  wg0: 80 0 0 0 0 0 0 0 100 0 0 0 0 0 0 0\n' > "$t2/proc/42/net/dev"
+    printf '%s\n' '{"generation":1,"last_rx_bytes":200,"last_tx_bytes":300,"cumulative_rx_bytes":1100,"cumulative_tx_bytes":1650}' > "$state2/wg-counters.json"
+    local ev2='outage_transition {"started_unix_s":3300,"duration_s":600,"detection_delay_s":20,"trigger":"stale_handshake","outcome":"recovered","reestablishes":1,"reestablish_failures":0}'
+    jq -cn --arg event "$ev2" '{ts:0,event:"coverage"}, {ts:3320,event:"re-establishing tunnel"}, {ts:3900,event:$event}' > "$state2/telemetry-events.jsonl"
+    printf '1970-01-01T00:00:00Z vpn-sidecar: startup complete\n1970-01-01T00:55:20Z vpn-sidecar: handshake stale, re-establishing tunnel\n1970-01-01T01:05:00Z vpn-sidecar: handshake fresh, tunnel recovered\n1970-01-01T01:05:00Z vpn-sidecar: %s\n' "$ev2" > "$t2/logs"
+    printf '%s\n' '{"schema_version":3,"handshake_fresh":true,"data_plane_healthy":true,"pf_enabled":true,"pf_lease_valid":true,"port_file_present":true,"daemon_port_match":true,"active_outage_started_unix_s":null,"revision":"unknown"}' > "$t2/live.json"
+    local h2_ok=0
+    if (
+        export FIXTURE="$t2" TELEMETRY_PATH="$t2/bin:$PATH" TELEMETRY_PROC="$t2/proc"
+        export TELEMETRY_ROOT="$t2/out" TELEMETRY_MOUNT="$t2" TELEMETRY_APPDATA="$t2"
+        export TELEMETRY_LOCK="$t2/lock" TELEMETRY_NOW=7200 TELEMETRY_DAY=1969-12-31
+        export MOCK_HS_TS=7190 MOCK_HEALTH="healthy" MOCK_STARTED_AT="1970-01-01T00:00:00Z" MOCK_CREATED_AT="1970-01-01T00:00:00Z"
+        unset TELEMETRY_WINDOW_S
+        MODE="hourly"
+        run_collect
+    ) && [[ -f "$t2/out/snapshots/1970-01-01/1970-01-01T02.json" ]] \
+      && jq -e '.schema_version == 3 and .utc_date == "1970-01-01" and .window_s == 3600 and .generation == 2 and .cumulative_rx_bytes == 1180 and .cumulative_tx_bytes == 1750 and (.transitions.open_outage|not) and .transitions.unhealthy_secs_total == 300 and .transitions.last_outage_started_unix_s == 3600 and .transitions.last_outage_ended_unix_s == 3900' "$t2/out/snapshots/1970-01-01/1970-01-01T02.json" >/dev/null; then
+        h2_ok=1
+    fi
+    if (( h1_ok == 1 && h2_ok == 1 )); then
+        pass=$((pass + 1))
+    else
+        echo "FAIL [selftest 2]: h1_ok=$h1_ok h2_ok=$h2_ok" >&2
+        fail=$((fail + 1))
+    fi
+
+    # Selftest 3: preserve-last-good & zero IP leakage on validation failure
+    echo "[selftest 3] preserve-last-good on validation failure + symlink refusal"
+    local snap_h2="$t2/out/snapshots/1970-01-01/1970-01-01T02.json"
+    local preserve_ok=0
+    if [[ -f "$snap_h2" ]]; then
+        local before_cksum after_cksum
+        before_cksum="$(cksum "$snap_h2" | awk '{print $1":"$2}')"
+        # Force an invalid docker inspect output so collection fails before overwriting snap_h2
+        cat > "$t2/bin/docker" <<'MOCK'
+#!/bin/bash
+exit 1
+MOCK
+        chmod +x "$t2/bin/docker"
+        if ! (
+            export FIXTURE="$t2" TELEMETRY_PATH="$t2/bin:$PATH" TELEMETRY_PROC="$t2/proc"
+            export TELEMETRY_ROOT="$t2/out" TELEMETRY_MOUNT="$t2" TELEMETRY_APPDATA="$t2"
+            export TELEMETRY_LOCK="$t2/lock" TELEMETRY_NOW=7200
+            MODE="hourly"
+            run_collect
+        ) 2>/dev/null; then
+            after_cksum="$(cksum "$snap_h2" | awk '{print $1":"$2}')"
+            if [[ "$before_cksum" == "$after_cksum" ]]; then
+                preserve_ok=1
+            fi
+        fi
+    fi
+
+    # Symlink target refusal
+    ln -s "$t2/symlink_target" "$t2/out/snapshots/1970-01-01/1970-01-01T03.json"
+    local symlink_ok=0
+    if ! (
+        export FIXTURE="$t2" TELEMETRY_PATH="$t2/bin:$PATH" TELEMETRY_PROC="$t2/proc"
+        export TELEMETRY_ROOT="$t2/out" TELEMETRY_MOUNT="$t2" TELEMETRY_APPDATA="$t2"
+        export TELEMETRY_LOCK="$t2/lock" TELEMETRY_NOW=10800
+        MODE="hourly"
+        run_collect
+    ) 2>/dev/null && [[ ! -e "$t2/symlink_target" ]]; then
+        symlink_ok=1
+    fi
+    if (( preserve_ok == 1 && symlink_ok == 1 )); then
+        pass=$((pass + 1))
+    else
+        echo "FAIL [selftest 3]: preserve_ok=$preserve_ok symlink_ok=$symlink_ok" >&2
+        fail=$((fail + 1))
+    fi
+
+    rm -rf "$work"
+    echo "SELFTEST RESULT: $pass passed, $fail failed"
+    if (( fail > 0 )); then
+        return 1
+    fi
+    return 0
+}
+
+if [[ -n "$SELFTEST_DIR" ]]; then
+    run_selftest "$SELFTEST_DIR"
+else
+    run_collect
+fi

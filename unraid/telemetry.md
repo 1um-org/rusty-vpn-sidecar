@@ -1,10 +1,29 @@
-# Daily VPN diagnostics
+# VPN diagnostics
 
-Tower runs the [host collector](collect-telemetry.sh) at 23:00 local time through
-the Unraid cron fragment rusty-vpn-telemetry.cron. Run the installed script
-manually to refresh today's snapshot in /mnt/user/appdata/rusty-vpn-telemetry.
+Tower runs the [host collector](collect-telemetry.sh) on an hourly cadence via
+the Unraid Dynamix cron fragment `/boot/config/plugins/dynamix/rusty-vpn-telemetry.cron`
+(legacy daily mode runs at 23:00 local time). Run the installed script manually
+to refresh snapshots in `/mnt/user/appdata/rusty-vpn-telemetry`.
 The collector atomically replaces validated snapshots with mode 0600. A failed
 collection leaves the previous file in place.
+
+## Capture Modes & Layout
+
+- `--mode hourly`: writes UTC-keyed hourly snapshots to
+  `/mnt/user/appdata/rusty-vpn-telemetry/snapshots/YYYY-MM-DD/YYYY-MM-DDTHH.json`
+  with `window_s=3600` (overridable via `TELEMETRY_WINDOW_S`).
+- `--mode daily` (default, backwards-compatible): writes local-date daily
+  snapshots to `/mnt/user/appdata/rusty-vpn-telemetry/YYYY-MM-DD.json` with
+  `window_s=86400` (overridable via `TELEMETRY_WINDOW_S`).
+- `--selftest <tmpdir>`: runs self-contained mock verification for daily mode,
+  hourly cross-hour outage/counter continuity, preserve-last-good, and symlink
+  refusal.
+
+Recommended Tower hourly cron fragment (`/boot/config/plugins/dynamix/rusty-vpn-telemetry.cron`):
+
+```cron
+0 * * * * /bin/bash /boot/config/custom/rusty-vpn-telemetry.sh --mode hourly >/dev/null 2>&1
+```
 
 ## Schema 3
 
@@ -25,7 +44,7 @@ collection leaves the previous file in place.
   last_tx_bytes are the latest samples. cumulative_rx_bytes and
   cumulative_tx_bytes add byte deltas across generations.
 - transitions covers `[window_start_unix_s, window_end_unix_s]` (the previous
-  86,400 seconds by default), with effective retained coverage bounds
+  86,400 seconds in `--mode daily`, or 3,600 seconds in `--mode hourly`), with effective retained coverage bounds
   `log_coverage_start_unix_s` and `log_coverage_secs`. It includes
   stale episodes, recovered and open outages (plus `last_outage_started_unix_s`
   and `last_outage_ended_unix_s`), unhealthy seconds, the longest
